@@ -1,11 +1,15 @@
 [package]
-name = "md-editor"
-version = "0.2.2"
+name = "mo"
+version = "0.2.3"
 edition = "2021"
 
 [lib]
-name = "md_editor"
+name = "mo"
 path = "src/lib.rs"
+
+[[bin]]
+name = "Mo"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2.8.0", features = [] }
@@ -13,7 +17,8 @@ tauri-build = { version = "2.8.0", features = [] }
 [dependencies]
 # protocol-asset：markdown 里的相对路径图片要按"文档所在目录"解析，
 # 靠 Tauri 的 asset 协议把本地文件喂给 webview（见 tauri.conf.json 的 assetProtocol）。
-tauri = { version = "2.13.0", features = ["protocol-asset"] }# default-features=false 去掉 gtk3：gtk3 会拉 rfd→gtk-sys 0.18，与 tauri 2.13 的
+tauri = { version = "2.13.0", features = ["protocol-asset"] }
+# default-features=false 去掉 gtk3：gtk3 会拉 rfd→gtk-sys 0.18，与 tauri 2.13 的
 # gtk-sys 0.19 争 links="gtk-3"（cargo 解析期就冲突，Windows 上也报错）。
 # xdg-portal 走 D-Bus 桌面门户，X11/Wayland 都能用，是官方推荐的 Linux 路径。
 tauri-plugin-dialog = { version = "2.8.4", default-features = false, features = ["xdg-portal"] }

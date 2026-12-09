@@ -1,4 +1,4 @@
-# MarkEditor 发布流程
+# 墨 / Mo 发布流程
 #
 # 触发：push 一个 v* tag（例如 v0.1.0）
 # 流程：三平台出安装包 → 归一化文件名 → 上传成 artifact → 合并后创建 GitHub Release
@@ -124,7 +124,7 @@ jobs:
 
       - name: 校验签名（仅在配置了证书时）
         if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
-        run: codesign -dv --verbose=4 "src-tauri/target/release/bundle/macos/MarkEditor.app"
+        run: codesign -dv --verbose=4 "src-tauri/target/release/bundle/macos/Mo.app"
 
       # 产物名归一化成带版本号的格式（Release 里挂的是这些名字）
       - name: 归一化文件名
@@ -145,17 +145,17 @@ jobs:
             return fs.readdirSync(d).filter(f => f.toLowerCase().endsWith(ext));
           };
           const arch = f => (/aarch64|arm64/i.test(f) ? "aarch64" : "x64");
-          for (const f of pick("msi", ".msi")) fs.copyFileSync(path.join(src, "msi", f), path.join(out, "MarkEditor_" + ver + "_" + arch(f) + ".msi"));
-          for (const f of pick("nsis", ".exe").filter(f => !/uninstall/i.test(f))) fs.copyFileSync(path.join(src, "nsis", f), path.join(out, "MarkEditor_" + ver + "_" + arch(f) + "-setup.exe"));
-          for (const f of pick("dmg", ".dmg")) fs.copyFileSync(path.join(src, "dmg", f), path.join(out, "MarkEditor_" + ver + "_macOS_" + arch(f) + ".dmg"));
-          for (const f of pick("deb", ".deb")) fs.copyFileSync(path.join(src, "deb", f), path.join(out, "MarkEditor_" + ver + "_amd64.deb"));
-          for (const f of pick("appimage", ".appimage")) fs.copyFileSync(path.join(src, "appimage", f), path.join(out, "MarkEditor_" + ver + "_amd64.AppImage"));
+          for (const f of pick("msi", ".msi")) fs.copyFileSync(path.join(src, "msi", f), path.join(out, "Mo_" + ver + "_" + arch(f) + ".msi"));
+          for (const f of pick("nsis", ".exe").filter(f => !/uninstall/i.test(f))) fs.copyFileSync(path.join(src, "nsis", f), path.join(out, "Mo_" + ver + "_" + arch(f) + "-setup.exe"));
+          for (const f of pick("dmg", ".dmg")) fs.copyFileSync(path.join(src, "dmg", f), path.join(out, "Mo_" + ver + "_macOS_" + arch(f) + ".dmg"));
+          for (const f of pick("deb", ".deb")) fs.copyFileSync(path.join(src, "deb", f), path.join(out, "Mo_" + ver + "_amd64.deb"));
+          for (const f of pick("appimage", ".appimage")) fs.copyFileSync(path.join(src, "appimage", f), path.join(out, "Mo_" + ver + "_amd64.AppImage"));
           console.log(fs.readdirSync(out).join(" "));
           '
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MarkEditor-${{ matrix.os }}-${{ steps.ver.outputs.version }}
+          name: Mo-${{ matrix.os }}-${{ steps.ver.outputs.version }}
           path: dist/
           if-no-files-found: error
 
@@ -195,5 +195,5 @@ jobs:
         with:
           files: dist/*
           tag_name: ${{ github.ref_name }}
-          name: MarkEditor ${{ github.ref_name }}
+          name: Mo ${{ github.ref_name }}
           body_path: NOTES.md

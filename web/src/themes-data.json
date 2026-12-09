@@ -1,0 +1,376 @@
+[
+  {
+    "id": "xuan",
+    "en": "Xuan Paper",
+    "zh": "宣纸",
+    "kind": "light",
+    "serif": false,
+    "colors": {
+      "paper": "#fcfcfb",
+      "paperRaised": "#ffffff",
+      "ink": "#1e242b",
+      "inkSoft": "#4b545f",
+      "inkFaint": "#8d959f",
+      "hairline": "#e4e6e3",
+      "accent": "#1e7f6b",
+      "accentSoft": "#e1f0eb"
+    }
+  },
+  {
+    "id": "snow",
+    "en": "Snow",
+    "zh": "素雪",
+    "kind": "light",
+    "serif": false,
+    "colors": {
+      "paper": "#ffffff",
+      "paperRaised": "#ffffff",
+      "ink": "#161616",
+      "inkSoft": "#464646",
+      "inkFaint": "#8e8e8e",
+      "hairline": "#ececec",
+      "accent": "#1f47c9",
+      "accentSoft": "#e8edfc"
+    }
+  },
+  {
+    "id": "mist",
+    "en": "Mist",
+    "zh": "青岚",
+    "kind": "light",
+    "serif": false,
+    "colors": {
+      "paper": "#f8fafc",
+      "paperRaised": "#ffffff",
+      "ink": "#1f2933",
+      "inkSoft": "#485563",
+      "inkFaint": "#8792a0",
+      "hairline": "#dde3ea",
+      "accent": "#3d5aa9",
+      "accentSoft": "#e3e9f7"
+    }
+  },
+  {
+    "id": "lilac",
+    "en": "Lilac",
+    "zh": "丁香",
+    "kind": "light",
+    "serif": false,
+    "colors": {
+      "paper": "#faf9fc",
+      "paperRaised": "#ffffff",
+      "ink": "#24212f",
+      "inkSoft": "#4f4a60",
+      "inkFaint": "#918ba3",
+      "hairline": "#e6e3ee",
+      "accent": "#6a4fbb",
+      "accentSoft": "#ece6f8"
+    }
+  },
+  {
+    "id": "rouge",
+    "en": "Rouge",
+    "zh": "胭脂",
+    "kind": "light",
+    "serif": false,
+    "colors": {
+      "paper": "#fcf8f7",
+      "paperRaised": "#ffffff",
+      "ink": "#2e2326",
+      "inkSoft": "#5d4b50",
+      "inkFaint": "#a08e92",
+      "hairline": "#eddfdf",
+      "accent": "#b03a5b",
+      "accentSoft": "#f7e3e8"
+    }
+  },
+  {
+    "id": "celadon",
+    "en": "Celadon",
+    "zh": "豆青",
+    "kind": "light",
+    "serif": false,
+    "colors": {
+      "paper": "#eef3e6",
+      "paperRaised": "#f8faf3",
+      "ink": "#1f2a21",
+      "inkSoft": "#46544a",
+      "inkFaint": "#7e8e80",
+      "hairline": "#d9e2cd",
+      "accent": "#2c7050",
+      "accentSoft": "#d8e8d2"
+    }
+  },
+  {
+    "id": "letter",
+    "en": "Letter",
+    "zh": "素笺",
+    "kind": "light",
+    "serif": true,
+    "colors": {
+      "paper": "#f9f5ec",
+      "paperRaised": "#fffdf7",
+      "ink": "#33291f",
+      "inkSoft": "#5d5043",
+      "inkFaint": "#998b7a",
+      "hairline": "#e4dccb",
+      "accent": "#8a4b1f",
+      "accentSoft": "#f1e3d0"
+    }
+  },
+  {
+    "id": "mo",
+    "en": "Ink Night",
+    "zh": "墨夜",
+    "kind": "dark",
+    "serif": false,
+    "colors": {
+      "paper": "#1d2025",
+      "paperRaised": "#262a31",
+      "ink": "#dadde2",
+      "inkSoft": "#a9afb9",
+      "inkFaint": "#707884",
+      "hairline": "#2d3138",
+      "accent": "#63c4a8",
+      "accentSoft": "#1f3a32"
+    }
+  },
+  {
+    "id": "sea",
+    "en": "Deep Sea",
+    "zh": "沧海",
+    "kind": "dark",
+    "serif": false,
+    "colors": {
+      "paper": "#161c28",
+      "paperRaised": "#1f2634",
+      "ink": "#d5dceb",
+      "inkSoft": "#9fa9be",
+      "inkFaint": "#67738b",
+      "hairline": "#242c3c",
+      "accent": "#62b4f0",
+      "accentSoft": "#1b3049"
+    }
+  },
+  {
+    "id": "rime",
+    "en": "Rime",
+    "zh": "雾凇",
+    "kind": "dark",
+    "serif": false,
+    "colors": {
+      "paper": "#2b303a",
+      "paperRaised": "#333946",
+      "ink": "#d8dee9",
+      "inkSoft": "#aab3c2",
+      "inkFaint": "#7c8697",
+      "hairline": "#363c48",
+      "accent": "#8cc3d3",
+      "accentSoft": "#3a4b55"
+    }
+  },
+  {
+    "id": "dusk",
+    "en": "Dusk",
+    "zh": "暮山",
+    "kind": "dark",
+    "serif": false,
+    "colors": {
+      "paper": "#23202c",
+      "paperRaised": "#2d2938",
+      "ink": "#e1dce9",
+      "inkSoft": "#b3acc0",
+      "inkFaint": "#7b748a",
+      "hairline": "#343040",
+      "accent": "#e3a857",
+      "accentSoft": "#403320"
+    }
+  },
+  {
+    "id": "pine",
+    "en": "Pine",
+    "zh": "松烟",
+    "kind": "dark",
+    "serif": false,
+    "colors": {
+      "paper": "#1a211e",
+      "paperRaised": "#232b27",
+      "ink": "#d6ded7",
+      "inkSoft": "#a5b0a8",
+      "inkFaint": "#6d786f",
+      "hairline": "#2a332e",
+      "accent": "#a3cd8e",
+      "accentSoft": "#283a25"
+    }
+  },
+  {
+    "id": "lacquer",
+    "en": "Lacquer",
+    "zh": "玄漆",
+    "kind": "dark",
+    "serif": false,
+    "colors": {
+      "paper": "#151413",
+      "paperRaised": "#201e1c",
+      "ink": "#e6e1da",
+      "inkSoft": "#aea79f",
+      "inkFaint": "#716b65",
+      "hairline": "#272523",
+      "accent": "#ec6a4c",
+      "accentSoft": "#3a1f17"
+    }
+  },
+  {
+    "id": "lamplight",
+    "en": "Lamplight",
+    "zh": "灯下",
+    "kind": "dark",
+    "serif": true,
+    "colors": {
+      "paper": "#221d18",
+      "paperRaised": "#2c2620",
+      "ink": "#e6dccb",
+      "inkSoft": "#b5a994",
+      "inkFaint": "#807565",
+      "hairline": "#322b24",
+      "accent": "#db8d5f",
+      "accentSoft": "#45301f"
+    }
+  },
+  {
+    "id": "beitou",
+    "en": "Stele Rubbing",
+    "zh": "碑拓",
+    "kind": "light",
+    "serif": true,
+    "colors": {
+      "paper": "#f1ebe0",
+      "paperRaised": "#f8f3ea",
+      "ink": "#1a1814",
+      "inkSoft": "#4a433a",
+      "inkFaint": "#8f8578",
+      "hairline": "#ddd2c0",
+      "accent": "#a83228",
+      "accentSoft": "#f0ddd8"
+    }
+  },
+  {
+    "id": "chanyi",
+    "en": "Cicada Wing",
+    "zh": "蝉翼",
+    "kind": "light",
+    "serif": true,
+    "colors": {
+      "paper": "#faf8f3",
+      "paperRaised": "#fffcf7",
+      "ink": "#2a2824",
+      "inkSoft": "#58544c",
+      "inkFaint": "#9a9488",
+      "hairline": "#e8e2d6",
+      "accent": "#3d4f7a",
+      "accentSoft": "#e4e8f2"
+    }
+  },
+  {
+    "id": "zhusha",
+    "en": "Cinnabar",
+    "zh": "朱砂",
+    "kind": "light",
+    "serif": true,
+    "colors": {
+      "paper": "#faf6f0",
+      "paperRaised": "#fffdf9",
+      "ink": "#2b221f",
+      "inkSoft": "#5c4a44",
+      "inkFaint": "#a08a82",
+      "hairline": "#eadfd6",
+      "accent": "#c23b2e",
+      "accentSoft": "#f6e2de"
+    }
+  },
+  {
+    "id": "qingyan",
+    "en": "Inkstone",
+    "zh": "青砚",
+    "kind": "light",
+    "serif": false,
+    "colors": {
+      "paper": "#eef2f1",
+      "paperRaised": "#f7faf9",
+      "ink": "#1a2426",
+      "inkSoft": "#445255",
+      "inkFaint": "#7e8d90",
+      "hairline": "#d5dedd",
+      "accent": "#2f5f6b",
+      "accentSoft": "#d7e6e9"
+    }
+  },
+  {
+    "id": "suxi",
+    "en": "Su Scroll",
+    "zh": "苏帖",
+    "kind": "light",
+    "serif": true,
+    "colors": {
+      "paper": "#f6f0e4",
+      "paperRaised": "#fbf7ef",
+      "ink": "#2c2418",
+      "inkSoft": "#5a4d3a",
+      "inkFaint": "#9a8b72",
+      "hairline": "#e3d8c4",
+      "accent": "#7a4e1e",
+      "accentSoft": "#efe2ce"
+    }
+  },
+  {
+    "id": "jiaomo",
+    "en": "Scorched Ink",
+    "zh": "焦墨",
+    "kind": "dark",
+    "serif": true,
+    "colors": {
+      "paper": "#121110",
+      "paperRaised": "#1c1a18",
+      "ink": "#e8e2d6",
+      "inkSoft": "#b0a899",
+      "inkFaint": "#736b5f",
+      "hairline": "#2a2724",
+      "accent": "#c45a3a",
+      "accentSoft": "#3a2218"
+    }
+  },
+  {
+    "id": "hanbei",
+    "en": "Han Stele",
+    "zh": "汉碑",
+    "kind": "dark",
+    "serif": true,
+    "colors": {
+      "paper": "#2a2a28",
+      "paperRaised": "#343430",
+      "ink": "#d8d2c4",
+      "inkSoft": "#a9a395",
+      "inkFaint": "#757065",
+      "hairline": "#3c3c38",
+      "accent": "#b8a070",
+      "accentSoft": "#3a3424"
+    }
+  },
+  {
+    "id": "nijin",
+    "en": "Gold Paste",
+    "zh": "泥金",
+    "kind": "dark",
+    "serif": true,
+    "colors": {
+      "paper": "#141210",
+      "paperRaised": "#1f1c18",
+      "ink": "#ebe4d4",
+      "inkSoft": "#b5ac98",
+      "inkFaint": "#7a7364",
+      "hairline": "#2c2924",
+      "accent": "#c9a227",
+      "accentSoft": "#3a3214"
+    }
+  }
+]

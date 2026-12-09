@@ -17,6 +17,35 @@ use app::search::SearchHit;
 use app::settings::{Settings, SyncConfig};
 use doc::edit::EditOut;
 
+/// 系统显示名：中文环境「墨」，其他环境「Mo」。
+fn app_display_name() -> &'static str {
+    if prefers_chinese_locale() {
+        "墨"
+    } else {
+        "Mo"
+    }
+}
+
+fn prefers_chinese_locale() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            if s.contains("zh") {
+                return true;
+            }
+        }
+    }
+    ["LANG", "LC_ALL", "LC_MESSAGES"].iter().any(|key| {
+        std::env::var(key)
+            .map(|v| v.to_lowercase().starts_with("zh"))
+            .unwrap_or(false)
+    })
+}
+
 /// 应用状态：待打开的文件路径 + **所有打开着的文档**。
 ///
 /// M6/FA.3 起支持多标签：`docs` 按**标签页 id**（前端生成的字符串）存，
@@ -251,6 +280,16 @@ async fn sync_document(
     })
     .await
     .map_err(|e| format!("同步任务失败：{e}"))?
+}
+
+/// 反向链接：笔记库里谁链到了 target。
+#[tauri::command]
+fn find_backlinks(target: String) -> Result<Vec<app::notes::BacklinkHit>, String> {
+    let root = app::settings::load_settings().notes_root;
+    if root.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    app::notes::find_backlinks(&root, &target)
 }
 
 /// 笔记库：列出选中目录里的 Markdown。这些路径是用户自己选的目录，记入本会话授权。
@@ -495,6 +534,59 @@ async fn save_document_as(
     Ok(Some(saved))
 }
 
+/// 重命名当前文档（同目录改文件名；内容与授权一并迁移）。
+#[tauri::command]
+fn rename_document(
+    tab: String,
+    new_name: String,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    let name = new_name.trim();
+    if name.is_empty() {
+        return Err("文件名不能为空".to_string());
+    }
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err("文件名无效".to_string());
+    }
+    let old_path = with_doc(&state, &tab, |s| s.path.clone())?;
+    if old_path.is_empty() {
+        return Err("请先保存文档再重命名".to_string());
+    }
+    let old_key = require_grant(&state, &old_path)?;
+    let parent = Path::new(&old_key)
+        .parent()
+        .ok_or_else(|| "路径无效".to_string())?;
+    let mut dest = parent.join(name);
+    if dest.extension().is_none() {
+        dest.set_extension("md");
+    }
+    let dest_display = dest.to_string_lossy().to_string();
+    let new_key_preview = canonical_key(&dest_display)?;
+    if new_key_preview == old_key {
+        return Ok(old_key);
+    }
+    if dest.exists() {
+        return Err("同名文件已存在".to_string());
+    }
+    {
+        let docs = state.docs.lock().unwrap();
+        if docs
+            .iter()
+            .any(|(id, s)| *id != tab && s.path == new_key_preview)
+        {
+            return Err("目标文件已在其他标签打开".to_string());
+        }
+    }
+    std::fs::rename(&old_key, &dest).map_err(|e| format!("重命名失败：{e}"))?;
+    let new_key = grant(&state, &dest.to_string_lossy())?;
+    state.granted.lock().unwrap().remove(&old_key);
+    with_doc(&state, &tab, |s| {
+        s.path = new_key.clone();
+        Ok::<(), String>(())
+    })??;
+    Ok(new_key)
+}
+
 /// 读当前文档目录里的一张图。路径出了这个目录就拒绝，不经过 asset 协议。
 ///
 /// 回**原始字节**（`tauri::ipc::Response`）：`Vec<u8>` 默认会被序列化成 JSON 数字数组，
@@ -580,7 +672,7 @@ fn unique_pdf_path(base: PathBuf) -> PathBuf {
     base
 }
 
-/// PDF 直接落盘的位置：优先文档同目录同名 `.pdf`；未保存文档放「文档/MarkEditor」。
+/// PDF 直接落盘的位置：优先文档同目录同名 `.pdf`；未保存文档放「文档/墨」。
 #[cfg(target_os = "windows")]
 fn pdf_output_path(app: &tauri::AppHandle, doc_path: &str) -> Result<PathBuf, String> {
     if doc_path.is_empty() {
@@ -588,7 +680,7 @@ fn pdf_output_path(app: &tauri::AppHandle, doc_path: &str) -> Result<PathBuf, St
             .path()
             .document_dir()
             .map_err(|e| format!("取文档目录失败：{e}"))?
-            .join("MarkEditor");
+            .join("墨");
         std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败：{e}"))?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -803,6 +895,9 @@ type MenuGroup = (
     &'static str,
     &'static [(&'static str, &'static str, Option<&'static str>)],
 );
+/// 菜单骨架对齐 Typora：`文件 / 编辑 / 段落 / 显示 / 帮助`
+///（macOS 另有应用菜单与窗口菜单）。同步、历史、回收站归入「文件」；
+/// 设置进应用菜单（macOS）或「帮助」（其他平台）；不再单列「同步与历史」「系统」。
 const MENU: &[MenuGroup] = &[
     (
         "文件",
@@ -813,10 +908,23 @@ const MENU: &[MenuGroup] = &[
             ("save", "保存", Some("CmdOrCtrl+S")),
             ("save-as", "另存为…", Some("CmdOrCtrl+Shift+S")),
             ("save-all", "保存所有", Some("CmdOrCtrl+Alt+S")),
-            ("close-tab", "关闭标签", None),
+            ("", "", None),
+            ("reveal-in-finder", "在访达中显示", None),
+            ("copy-path", "复制路径", None),
+            ("rename", "重命名…", None),
+            ("edit-tags", "编辑标签…", None),
+            ("", "", None),
+            ("sync", "同步当前文档", None),
+            ("sync-root", "同步笔记目录", None),
+            ("", "", None),
+            ("history", "版本历史…", None),
+            ("trash", "回收站…", None),
+            ("trash-file", "移入回收站", None),
             ("", "", None),
             ("quick-export", "按默认格式导出", None),
             ("export", "导出…", None),
+            ("", "", None),
+            ("close-tab", "关闭标签", None),
         ],
     ),
     (
@@ -830,9 +938,6 @@ const MENU: &[MenuGroup] = &[
             ("paste", "粘贴", None),
             ("select-all", "全选", Some("CmdOrCtrl+A")),
             ("", "", None),
-            ("copy-plain", "复制为纯文本", None),
-            ("copy-html", "复制为 HTML", None),
-            ("", "", None),
             ("find", "查找…", Some("CmdOrCtrl+F")),
         ],
     ),
@@ -840,44 +945,74 @@ const MENU: &[MenuGroup] = &[
         "段落",
         &[
             ("p", "正文", None),
+            ("", "", None),
             ("h1", "标题 1", None),
             ("h2", "标题 2", None),
             ("h3", "标题 3", None),
             ("h4", "标题 4", None),
             ("h5", "标题 5", None),
             ("h6", "标题 6", None),
+            ("", "", None),
+            ("quote", "引用", None),
+            ("ul", "无序列表", None),
+            ("ol", "有序列表", None),
+            ("task", "任务列表", None),
+            ("", "", None),
+            ("code", "代码块", None),
+            ("math", "公式块", None),
+            ("callout", "警告框", None),
+            ("hr", "分割线", None),
+            ("table", "表格", None),
+        ],
+    ),
+    (
+        "格式",
+        &[
+            ("copy-plain", "复制为纯文本", None),
+            ("copy-html", "复制为 HTML", None),
         ],
     ),
     (
         "视图",
         &[
-            ("source", "源码模式", Some("CmdOrCtrl+E")),
-            ("outline", "大纲", Some("CmdOrCtrl+Shift+O")),
+            ("sidebar", "显示 / 隐藏侧边栏", None),
             ("library", "笔记库", None),
+            ("outline", "大纲", Some("CmdOrCtrl+Shift+O")),
+            ("", "", None),
+            ("source", "源码模式", Some("CmdOrCtrl+E")),
+            ("split", "分栏预览", Some("CmdOrCtrl+Alt+/")),
             ("reading-settings", "阅读设置…", None),
+            ("", "", None),
             ("focus", "专注模式", Some("F8")),
+            ("typewriter", "打字机模式", Some("F9")),
             ("read-only", "只读模式", None),
+            ("zen", "禅模式", Some("CmdOrCtrl+Shift+Enter")),
+            ("", "", None),
+            ("mindmap", "思维导图", Some("CmdOrCtrl+Alt+M")),
+            ("present", "演示模式", Some("F5")),
+            ("", "", None),
             ("fullscreen", "全屏", Some("F11")),
             ("zoom-in", "放大", Some("CmdOrCtrl+=")),
             ("zoom-out", "缩小", Some("CmdOrCtrl+-")),
             ("zoom-reset", "实际大小", Some("CmdOrCtrl+Alt+0")),
+            ("", "", None),
+            ("toggle-statusbar", "显示 / 隐藏状态栏", None),
+            ("word-count", "字数统计", None),
         ],
     ),
     (
-        "同步与历史",
+        "主题",
         &[
-            ("history", "版本历史…", None),
-            ("sync", "同步当前文档", None),
-            ("sync-root", "同步整个笔记目录", None),
-            ("trash", "回收站…", None),
-            ("trash-file", "当前文件移入回收站", None),
+            ("theme", "主题设置…", None),
+            ("code-theme", "代码主题…", None),
         ],
     ),
     (
-        "系统",
+        "帮助",
         &[
             ("command-palette", "命令面板…", Some("CmdOrCtrl+K")),
-            ("app-settings", "应用设置…", Some("CmdOrCtrl+,")),
+            // Windows / Linux：设置放这里。macOS 在应用菜单里挂同 id，构建时跳过本条以免重复。
+            ("app-settings", "设置…", Some("CmdOrCtrl+,")),
             ("default", "设为默认 Markdown 编辑器", None),
         ],
     ),
@@ -888,12 +1023,18 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
 
     let mut bar = MenuBuilder::new(app);
 
-    // macOS 的系统应用菜单：About / Services / Hide / Quit。
+    // macOS 应用菜单对齐 Typora：About / 设置 / Services / Hide / Quit。
     // 第一个 submenu 必须是应用菜单，否则会显示成普通的“文件”菜单。
+    // 显示名：中文环境「墨」，其他环境「Mo」。
     #[cfg(target_os = "macos")]
     {
-        let app_menu = SubmenuBuilder::new(app, "MarkEditor")
+        let settings = MenuItemBuilder::with_id("app-settings", "设置…")
+            .accelerator("CmdOrCtrl+,")
+            .build(app)?;
+        let app_menu = SubmenuBuilder::new(app, app_display_name())
             .about(None)
+            .separator()
+            .item(&settings)
             .separator()
             .services()
             .separator()
@@ -906,9 +1047,33 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
         bar = bar.item(&app_menu);
     }
 
+    // 与 web/src/code-themes-data.json 对齐的常用代码主题（原生子菜单；更多仍走设置）。
+    const CODE_THEME_ITEMS: &[(&str, &str)] = &[
+        ("auto", "跟随界面"),
+        ("github", "竹简 · GitHub"),
+        ("quiet", "晨雾 · Quiet"),
+        ("solarized-light", "素笺 · Solarized Light"),
+        ("xcode", "霜华 · Xcode"),
+        ("one-light", "清昼 · One Light"),
+        ("rose-dawn", "桃霞 · Rosé Pine Dawn"),
+        ("github-dark", "玄墨 · GitHub Dark"),
+        ("monokai", "焦墨 · Monokai"),
+        ("dracula", "紫夜 · Dracula"),
+        ("nord", "北溟 · Nord"),
+        ("one-dark", "夜窗 · One Dark"),
+        ("tokyo-night", "江户 · Tokyo Night"),
+        ("solarized-dark", "暮色 · Solarized Dark"),
+        ("ayu-mirage", "蜃楼 · Ayu Mirage"),
+    ];
+
     for (title, items) in MENU {
         let mut group = SubmenuBuilder::new(app, *title);
         for (id, label, accel) in *items {
+            // macOS 的设置已在应用菜单，这里跳过，避免同一 id 挂两次。
+            #[cfg(target_os = "macos")]
+            if *id == "app-settings" {
+                continue;
+            }
             group = match *id {
                 "" => group.separator(),
                 // 剪切/粘贴前端没有实现，交给系统预置项：点它 = 给当前焦点发 Ctrl+X / Ctrl+V。
@@ -925,6 +1090,14 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
                     group.item(&item.build(app)?)
                 }
             };
+        }
+        if *title == "主题" {
+            let mut code_sub = SubmenuBuilder::new(app, "切换代码主题");
+            for (id, label) in CODE_THEME_ITEMS {
+                let item = MenuItemBuilder::with_id(format!("set-code-theme:{id}"), *label).build(app)?;
+                code_sub = code_sub.item(&item);
+            }
+            group = group.item(&code_sub.build()?);
         }
         bar = bar.item(&group.build()?);
     }
@@ -1007,6 +1180,7 @@ pub fn run() {
             footnote_block,
             save_document,
             save_document_as,
+            rename_document,
             history_list,
             history_read,
             history_delete,
@@ -1016,6 +1190,7 @@ pub fn run() {
             sync_root,
             pick_sync_root,
             list_notes,
+            find_backlinks,
             set_note_meta,
             create_note,
             pick_notes_root,

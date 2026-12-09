@@ -15,9 +15,12 @@ use tauri::ipc::{IpcResponse, InvokeResponseBody};
 /// Default **手写**（见下面的 impl）：派生 Default 会造出空主题（非法值）。
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Settings {
-    /// "light" | "dark" | "auto"
+    /// "light" | "dark" | "auto" | 命名主题 id
     #[serde(default)]
     pub theme: String,
+    /// 代码高亮主题 id（auto | github | monokai …）
+    #[serde(default)]
+    pub code_theme: String,
     /// 正文字号（px），0 表示用默认
     #[serde(default)]
     pub font_size: f32,
@@ -53,6 +56,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "light".to_string(),
+            code_theme: "auto".to_string(),
             font_size: 0.0,
             image_folder: String::new(),
             autosave_secs: 0,
@@ -213,8 +217,56 @@ impl Settings {
     /// 清洗读到的值：非法主题回退 light，字号超出 12..=48 回退 0，
     /// 自动保存上限 3600 秒，最近文件最多 20 条。
     fn sanitize(&mut self) {
-        if !matches!(self.theme.as_str(), "light" | "dark" | "auto") {
-            self.theme = "light".to_string();
+        // light/dark/auto 或命名主题 id（宣纸等）；未知值回退 auto。
+        let ok = matches!(self.theme.as_str(), "light" | "dark" | "auto")
+            || matches!(
+                self.theme.as_str(),
+                "xuan"
+                    | "snow"
+                    | "mist"
+                    | "lilac"
+                    | "rouge"
+                    | "celadon"
+                    | "letter"
+                    | "mo"
+                    | "sea"
+                    | "rime"
+                    | "dusk"
+                    | "pine"
+                    | "lacquer"
+                    | "lamplight"
+                    | "beitou"
+                    | "chanyi"
+                    | "zhusha"
+                    | "qingyan"
+                    | "suxi"
+                    | "jiaomo"
+                    | "hanbei"
+                    | "nijin"
+            );
+        if !ok {
+            self.theme = "auto".to_string();
+        }
+        let code_ok = matches!(
+            self.code_theme.as_str(),
+            "auto"
+                | "github"
+                | "quiet"
+                | "solarized-light"
+                | "xcode"
+                | "one-light"
+                | "rose-dawn"
+                | "github-dark"
+                | "monokai"
+                | "dracula"
+                | "nord"
+                | "one-dark"
+                | "tokyo-night"
+                | "solarized-dark"
+                | "ayu-mirage"
+        );
+        if !code_ok {
+            self.code_theme = "auto".to_string();
         }
         if !(12.0..=48.0).contains(&self.font_size) {
             self.font_size = 0.0;
@@ -341,7 +393,7 @@ mod tests {
         std::fs::write(&p, r#"{"theme":"rainbow","font_size":999,"autosave_secs":99999}"#).unwrap();
 
         let s = load_settings_from(&p);
-        assert_eq!(s.theme, "light");
+        assert_eq!(s.theme, "auto");
         assert_eq!(s.font_size, 0.0);
         assert_eq!(s.autosave_secs, 3600);
 

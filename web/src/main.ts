@@ -20,8 +20,34 @@ import {
   normToRaw,
   rawToNorm,
 } from './proxy'
-import { caretRect, domToSource, pointToSource, sourceRangeRects, sourceToDom, srcRange } from './caret'
+import {
+  caretRect,
+  deepestSrcEl,
+  domToSource,
+  isInlineMarkEl,
+  pointToSource,
+  sourceRangeRects,
+  sourceToDom,
+  srcRange,
+} from './caret'
 import { BLOCK_COMMANDS, findTarget, rewrite, type BlockCommand } from './paragraph'
+import { createSlashMenu, detectSlash, filterSlashItems, type SlashMatch } from './slash-menu'
+import { tryListEnter } from './list-enter'
+import {
+  createWikilinkMenu,
+  detectWikilink,
+  filterWikiNotes,
+  wikiInsertText,
+  type WikiItem,
+  type WikiMatch,
+} from './wikilink-menu'
+import { applyNamedTheme, themeLabel } from './themes'
+import { applyCodeTheme, codeThemeLabel, CODE_THEMES } from './code-themes'
+import { revealItemInDir } from '@tauri-apps/plugin-opener'
+import { createBacklinksPanel } from './backlinks'
+import type { BacklinkHit } from './backlinks'
+import { createMindmapView } from './mindmap'
+import { createPresentView, slidesFromDoc } from './present'
 import { renderMath, runMathSelfTest } from './render-math'
 import { renderDiagrams, runDiagramSelfTest } from './render-diagram'
 import { elementToPng, makeExportStage, runExportSelfTest } from './exporter'
@@ -43,6 +69,7 @@ import {
   type Settings,
   type SettingsPrefs,
   type ReadingView,
+  type SidebarTab,
   type TabInfo,
   type TrashEntryInfo,
   type WindowMode,
@@ -157,13 +184,55 @@ overlay.id = 'overlay'
 const caretEl = document.createElement('div')
 caretEl.className = 'md-caret'
 overlay.appendChild(caretEl)
+/** 组字预编辑幽灵：代理 textarea 透明，必须单独画出来。 */
+const preeditEl = document.createElement('span')
+preeditEl.className = 'md-ime-preedit'
+preeditEl.hidden = true
+overlay.appendChild(preeditEl)
 content.appendChild(overlay)
+
+/** 已确认、等 patch 的实心字（空 = 无）。 */
+let imePendingText = ''
+/** pending 在 paintBase 规范化源码上的起点。 */
+let imePendingAt = 0
+/** 组字中的预编辑串（空 = 未组字）。 */
+let imeComposingText = ''
+/** 预编辑起点（无 pending 时）；有 pending 时组字接在 pending 后。 */
+let imeComposingAt = 0
+/**
+ * 与当前活动块 DOM 对齐的源码。组字/pending 定位必须用它，
+ * 不能用已超前的 activeRaw（否则 sourceToDom 对不上旧 DOM）。
+ */
+let paintBaseRaw = ''
+/** 组字期推迟的 DOM 补丁（避免候选窗被 innerHTML 抖掉）。 */
+let deferredPatch: EditOut | null = null
+
+function imeOverlayText(): string {
+  return imePendingText + imeComposingText
+}
+
+function imeOverlayAt(): number {
+  return imePendingText ? imePendingAt : imeComposingAt
+}
+
+function imeHasOverlay(): boolean {
+  return !!(imePendingText || imeComposingText)
+}
 
 /** 源码编辑模式（逃生开关）：一块覆盖全屏的纯 textarea。 */
 const srcMode = document.createElement('textarea')
 srcMode.id = 'srcmode'
 srcMode.spellcheck = false
-document.body.appendChild(srcMode)
+srcMode.setAttribute('aria-label', 'Markdown 源码')
+{
+  const mainpane = document.querySelector('#mainpane')
+  const scrollerEl = document.querySelector('#scroller')
+  if (mainpane && scrollerEl) mainpane.insertBefore(srcMode, scrollerEl)
+  else document.body.appendChild(srcMode)
+}
+
+type ViewMode = 'wysiwyg' | 'source' | 'split'
+let viewMode: ViewMode = 'wysiwyg'
 
 let v: Virtualizer
 let activeBlock = -1
@@ -198,7 +267,7 @@ let dirty = false
 /** 自动同步进行中：防止同步触发保存、保存又触发同步。 */
 let autoSyncing = false
 /** 标题里的块数等信息（换文档后要重算）。 */
-let titleBase = 'MarkEditor'
+let titleBase = '墨'
 /** 自检要的全量样本。日常按键不往这里堆。 */
 const latencies: number[] = []
 /** 状态栏用的固定窗口。 */
@@ -210,6 +279,7 @@ function noteLatency(ms: number) {
   if (collectAllLat) latencies.push(ms)
   latWindow.push(ms)
   if (latWindow.length > LAT_WIN) latWindow.shift()
+  if (!showDiag) paintStats()
 }
 /** 光标定位偏差（px）：代理 textarea 位置 vs 渲染层 caret 矩形。 */
 let caretDev = { dx: 0, dy: 0 }
@@ -250,14 +320,18 @@ function restore(t: Tab) {
   activeBlock = t.activeBlock
   activeRaw = t.activeRaw
   activeNorm = t.activeNorm
+  paintBaseRaw = t.activeRaw
   caretRaw = t.caretRaw
   titleBase = t.titleBase
   wholeDoc = t.whole
+  clearImeOverlay(false)
+  deferredPatch = null
 }
 
 // --- 应用设置（M6.5）---------------------------------------------------
 let settings: Settings = {
   theme: 'light',
+  code_theme: 'auto',
   font_size: 0,
   image_folder: '',
   autosave_secs: 0,
@@ -280,14 +354,20 @@ let settings: Settings = {
   notes_root: '',
 }
 
-// --- 前端本地偏好（窗口模式 / 版心 / 拼写 / 粘贴上传 / 大纲）-------------
+// --- 前端本地偏好（侧栏 / 版心 / 拼写 / 粘贴上传）-----------------------
 const PREF = {
   mode: 'md-window-mode',
   col: 'md-col-width',
   spell: 'md-spellcheck',
   upload: 'md-paste-upload',
   outline: 'md-show-outline',
+  sidebar: 'md-show-sidebar',
+  sidebarTab: 'md-sidebar-tab',
+  sidebarWidth: 'md-sidebar-width',
   export: 'md-export-format',
+  startup: 'md-startup',
+  recordRecent: 'md-record-recent',
+  statusbar: 'md-show-statusbar',
 }
 
 function loadPrefs(): SettingsPrefs {
@@ -300,17 +380,33 @@ function loadPrefs(): SettingsPrefs {
   }
   const mode = read(PREF.mode)
   const col = Number(read(PREF.col))
+  const tab = read(PREF.sidebarTab)
+  const width = Number(read(PREF.sidebarWidth))
+  // 旧「极简」用户默认收起侧栏；其余默认打开。
+  const sidebarRaw = read(PREF.sidebar)
+  const showSidebar =
+    sidebarRaw === null ? mode !== 'minimal' : sidebarRaw !== '0'
+  const startup = read(PREF.startup)
   return {
     mode: mode === 'minimal' || mode === 'detailed' ? mode : 'detailed',
     colWidth: col === 680 || col === 744 || col === 820 ? col : 744,
     spellcheck: read(PREF.spell) === '1',
     autoUpload: read(PREF.upload) !== '0',
     showOutline: read(PREF.outline) !== '0',
+    showSidebar,
+    sidebarTab:
+      tab === 'outline' || tab === 'search' || tab === 'files' || tab === 'backlinks'
+        ? tab
+        : 'files',
+    sidebarWidth: width >= 180 && width <= 480 ? width : 260,
     exportFormat: (['html', 'pdf', 'png'] as const).includes(
       read(PREF.export) as 'html' | 'pdf' | 'png',
     )
       ? (read(PREF.export) as 'html' | 'pdf' | 'png')
       : 'html',
+    startup: startup === 'blank' ? 'blank' : 'last',
+    recordRecent: read(PREF.recordRecent) !== '0',
+    showStatusbar: read(PREF.statusbar) !== '0',
   }
 }
 
@@ -321,16 +417,24 @@ function savePrefs(): void {
     localStorage.setItem(PREF.spell, prefs.spellcheck ? '1' : '0')
     localStorage.setItem(PREF.upload, prefs.autoUpload ? '1' : '0')
     localStorage.setItem(PREF.outline, prefs.showOutline ? '1' : '0')
+    localStorage.setItem(PREF.sidebar, prefs.showSidebar ? '1' : '0')
+    localStorage.setItem(PREF.sidebarTab, prefs.sidebarTab)
+    localStorage.setItem(PREF.sidebarWidth, String(prefs.sidebarWidth))
     localStorage.setItem(PREF.export, prefs.exportFormat)
+    localStorage.setItem(PREF.startup, prefs.startup)
+    localStorage.setItem(PREF.recordRecent, prefs.recordRecent ? '1' : '0')
+    localStorage.setItem(PREF.statusbar, prefs.showStatusbar ? '1' : '0')
   } catch {
     /* 隐私模式等场景忽略 */
   }
 }
 
 let prefs: SettingsPrefs = loadPrefs()
-// 先落模式再做别的：避免启动瞬间闪一下“详细模式的大纲”。
-document.documentElement.dataset.mode = prefs.mode
+document.documentElement.dataset.sidebar = prefs.showSidebar ? '1' : '0'
+document.documentElement.dataset.sidebarTab = prefs.sidebarTab
+document.documentElement.dataset.statusbar = prefs.showStatusbar ? '1' : '0'
 document.documentElement.style.setProperty('--md-col-w', `${prefs.colWidth}px`)
+document.documentElement.style.setProperty('--sidebar-w', `${prefs.sidebarWidth}px`)
 
 // --- 当前文档的阅读排版 --------------------------------------------------
 // 阅读字号/版心不是全局设置：按文件路径记住，切换标签时各自恢复。
@@ -400,8 +504,53 @@ function docLabel(): string {
 }
 
 
+// 侧栏/模式视图：在 main() 之前创建，避免 await 恢复时踩 TDZ（WebKit HMR 下曾报 backlinksPanel）。
+const sidebarSearchEl = (() => {
+  const el = document.createElement('div')
+  el.id = 'sidebar-search'
+  el.hidden = true
+  el.innerHTML = `
+    <div class="panel-title">搜索</div>
+    <input type="search" placeholder="在当前文档中查找…" aria-label="在当前文档中查找" />
+    <div class="panel-empty">输入关键词后回车，打开查找面板。跨文件搜索后续再补。</div>
+  `
+  const input = el.querySelector('input')!
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    void openSearch()
+    const q = input.value.trim()
+    if (!q) return
+    const panelInput = document.querySelector<HTMLInputElement>('#search-panel .panel-input')
+    if (panelInput) {
+      panelInput.value = q
+      panelInput.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  })
+  return el
+})()
+const outlinePanel = createOutlinePanel((block) => void jumpTo(block, 0))
+const backlinksPanel = createBacklinksPanel((path, line) => {
+  void (async () => {
+    await openDoc(path, true)
+    if (line && line > 0) await jumpToDocLine(line)
+  })()
+})
+const mindmapView = createMindmapView()
+const presentView = createPresentView()
+const library = createLibrary({
+  onOpen: (path) => void openDoc(path, true),
+  onToggleStar: (note) => void updateNote(note, { starred: !note.starred }),
+  onPickRoot: () => void pickNotesRoot(),
+  onCreate: () => void createLibraryNote(),
+  onTrash: () => trashPanel.show(),
+  onTags: (note, tags) => void updateNote(note, { tags }),
+})
+
 const proxy = new Proxy(overlay, {
-  onInput: (value, _sel) => {
+  onInput: (value, sel) => {
+    // 确认瞬间先画 pending，再异步 edit——避免透明 textarea 造成闪空。
+    setPendingFromCommit(value)
     const tab = tid()
     const block = activeBlock
     const whole = wholeDoc
@@ -409,10 +558,38 @@ const proxy = new Proxy(overlay, {
     const t0 = lastKeyDown > 0 && now - lastKeyDown < 200 ? lastKeyDown : now
     lastKeyDown = 0
     lastEdit = enqueueTabEdit(tab, () => commitInput(tab, block, whole, value, t0))
+    const caret = Number.isFinite(sel) ? sel : (proxy.ta.selectionStart ?? value.length)
+    refreshSlashMenu(value, caret)
+    void refreshWikilinkMenu(value, caret)
   },
   onKey: (e) => onKey(e),
   onSelection: () => {
+    // 组字期 textarea 选区含预编辑长度，不能用来推文档 caret。
+    if (proxy.ime.isComposing) {
+      drawCaret()
+      return
+    }
     caretRaw = normToRaw(activeRaw, proxy.ta.selectionStart ?? 0)
+    drawCaret()
+    const caret = proxy.ta.selectionStart ?? 0
+    refreshSlashMenu(activeNorm, caret)
+    void refreshWikilinkMenu(activeNorm, caret)
+  },
+  onComposing: (composing) => {
+    caretEl.classList.toggle('composing', composing)
+    if (!composing) {
+      imeComposingText = ''
+      flushDeferredPatch()
+    }
+    drawCaret()
+  },
+  onPreedit: (text, at) => {
+    imeComposingText = text
+    if (!imePendingText) {
+      imeComposingAt = at
+      const base = paintBaseRaw || activeRaw
+      caretRaw = normToRaw(base, Math.min(at, normalizeSource(base).length))
+    }
     drawCaret()
   },
 })
@@ -426,8 +603,11 @@ async function main() {
   applySettings()
 
   const pending = await invoke<string[]>('take_pending_paths')
-  // 队列只在启动时填一次；刷新页面后从这里兜底，保持文档不变
-  const path = pending[0] ?? sessionStorage.getItem('md-path')
+  // 外部打开请求优先；HMR/刷新用 sessionStorage；冷启动按「通用 → 启动」。
+  const path =
+    pending[0] ??
+    sessionStorage.getItem('md-path') ??
+    (prefs.startup === 'last' ? settings.recent[0] ?? null : null)
 
   const t0 = performance.now()
   v = new Virtualizer(
@@ -442,6 +622,7 @@ async function main() {
         await renderMath(el)
         await renderDiagrams(el)
         await resolveLocalImages(el, i)
+        enhanceWikilinks(el)
         // 公式和图表的盒子要算进块高，否则下一块会盖上来。
         // 高度变了才重量。重量很贵（要读全量布局）——每次按键都重量的话，
         // "按键→上屏"的 P95 会从 3 ms 顶到 50 ms 以上（实测踩过）。
@@ -491,10 +672,12 @@ async function main() {
   if (path) lastSavedAt = Date.now()
 
   wireInput()
-  // 面板定位：大纲和设置是工作区的一部分（设置是停靠/浮层），其余仍是 body 级浮层。
-  const workarea = document.querySelector<HTMLElement>('#workarea')!
-  workarea.insertBefore(outlinePanel.el, scroller)
-  workarea.insertBefore(library.el, outlinePanel.el)
+  // 侧栏面板槽：文件 / 大纲 / 搜索互斥；其余仍是 body 级浮层。
+  const sidebarPanelHost = document.querySelector<HTMLElement>('#sidebar-panel')!
+  sidebarPanelHost.appendChild(library.el)
+  sidebarPanelHost.appendChild(outlinePanel.el)
+  sidebarPanelHost.appendChild(sidebarSearchEl)
+  sidebarPanelHost.appendChild(backlinksPanel.el)
   void refreshLibrary()
   document.body.appendChild(settingsPanel.el)
   document.body.appendChild(readingPanel.el)
@@ -506,11 +689,15 @@ async function main() {
   document.body.appendChild(uploadPanel.el)
   document.body.appendChild(commandPalette.el)
   document.body.appendChild(ctxMenu.el)
+  wireSidebarChrome()
+  wireWelcome()
   applyPrefs()
   syncSrcButtons()
   updateDocInfo()
+  updateWelcome()
+  shellReady = true
   syncTopbarHeight()
-  // 窗口模式切换 / 侧栏开合会改滚动容器尺寸 → 虚拟滚动器要重新算视口。
+  // 侧栏开合会改滚动容器尺寸 → 虚拟滚动器要重新算视口。
   new ResizeObserver(() => v?.update()).observe(scroller)
   // 窗口尺寸变了（含最大化 / 拖边）：宽度变了要重新校准折行与高度。
   let resizeTimer = 0
@@ -608,6 +795,13 @@ async function main() {
       renderStats(`自检抛异常：${String(e)}`)
     }
   }
+  // ?ui=themes|mindmap|present|backlinks → 验收入口（不依赖前台快捷键）
+  const uiShot = params.get('ui')
+  if (uiShot === 'themes') void openSettings('appearance')
+  else if (uiShot === 'mindmap') void openMindmap()
+  else if (uiShot === 'present') void openPresent()
+  else if (uiShot === 'backlinks') setSidebarTab('backlinks')
+
   // ?verify=1 → 总验收：滚动 + 编辑 + 定位（含"滚动中输入"）
   if (params.has('verify')) {
     const W = window as unknown as { __verifyStage?: string }
@@ -689,7 +883,7 @@ async function openDoc(path: string, newTab: boolean): Promise<DocMeta> {
     activeRaw: '',
     activeNorm: '',
     caretRaw: 0,
-    titleBase: `MarkEditor ${meta.block_count}块`,
+    titleBase: `墨 · ${meta.block_count}块`,
     rev: 0,
     fullRaw: '',
     whole: false,
@@ -719,7 +913,7 @@ async function newDoc(): Promise<DocMeta> {
     activeRaw: '',
     activeNorm: '',
     caretRaw: 0,
-    titleBase: 'MarkEditor 空文档',
+    titleBase: '墨 · 空文档',
     rev: 0,
     fullRaw: '',
     whole: false,
@@ -731,6 +925,7 @@ async function newDoc(): Promise<DocMeta> {
   tabs.push(t)
   await gotoTab(id)
   beginEmptyEdit()
+  if (shellReady) updateWelcome(true)
   return meta
 }
 
@@ -773,6 +968,7 @@ async function gotoTab(id: string): Promise<void> {
   library.setActive(docPath)
   updateCrumb()
   void refreshOutline()
+  if (prefs.showSidebar && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
   if (srcModeOn) {
     srcRaw = await invoke<string>('get_document_text', { tab: id })
     srcNorm = normalizeSource(srcRaw)
@@ -915,7 +1111,7 @@ async function onCloseRequested() {
   }
 }
 
-/** 状态栏的基础信息（M1 的测量结果），只在自检 / 验收时显示。 */
+/** 状态栏的基础信息（M1 的测量结果）；`?diag` 时展开完整串，平时压成右下角精简指标。 */
 let baseParts: string[] = []
 let statsExtra = ''
 let statsTimer = 0
@@ -929,13 +1125,31 @@ function humanStatus(): string {
   return bits.join('  ·  ')
 }
 
+/** 中间栏：索引 / 首屏 / 总 / 按键。 */
+function compactTimingText(): string {
+  const bits: string[] = []
+  if (baseParts[3]) bits.push(baseParts[3].replace(/^取索引/, '索引'))
+  if (baseParts[4]) bits.push(compactFirstPaint(baseParts[4]))
+  if (baseParts[5]) bits.push(baseParts[5])
+  bits.push(latWindow.length > 0 ? `按键 ${median(latWindow).toFixed(1)} ms` : '按键 —')
+  return bits.join(' · ')
+}
+
+/** `首屏 12.3 ms（布局 8.1 ms）` → 状态栏精简成 `首屏 12.3 ms`。 */
+function compactFirstPaint(s: string): string {
+  const m = /^首屏\s+([\d.]+)\s*ms/.exec(s)
+  return m ? `首屏 ${m[1]} ms` : s
+}
+
 function paintStats(): void {
   const bar = document.querySelector('#statusbar')
   bar?.classList.toggle('diag', showDiag)
   if (showDiag) {
     stats.textContent = [...baseParts, ...(statsExtra ? [statsExtra] : [])].join(' | ')
+    if (ui.statusPerf) ui.statusPerf.textContent = ''
   } else {
     stats.textContent = statsExtra || ''
+    if (ui.statusPerf) ui.statusPerf.textContent = compactTimingText()
   }
   bar?.classList.toggle('flash', !showDiag && !!statsExtra)
 }
@@ -954,18 +1168,16 @@ function renderStats(extra?: string) {
 // --- 窗口模式 / 上下文栏 / 文档信息 ------------------------------------
 
 const ui = {
-  ctxBar: document.querySelector<HTMLElement>('#contextbar'),
-  crumb: document.querySelector<HTMLElement>('#ctx-crumb'),
-  chars: document.querySelector<HTMLElement>('#ctx-chars'),
-  line: document.querySelector<HTMLElement>('#ctx-line'),
-  saved: document.querySelector<HTMLElement>('#ctx-saved'),
-  savedText: document.querySelector<HTMLElement>('#ctx-saved-text'),
-  saveState: document.querySelector<HTMLElement>('#save-state'),
-  modeButtons: [...document.querySelectorAll<HTMLButtonElement>('#window-mode button')],
-  srcButtons: {
-    edit: document.querySelector<HTMLButtonElement>('#ctx-edit'),
-    source: document.querySelector<HTMLButtonElement>('#ctx-source'),
-  },
+  statusSaved: document.querySelector<HTMLElement>('#status-saved'),
+  statusChars: document.querySelector<HTMLButtonElement>('#status-chars'),
+  statusLine: document.querySelector<HTMLElement>('#status-line'),
+  statusPerf: document.querySelector<HTMLElement>('#status-perf'),
+  statusFocus: document.querySelector<HTMLButtonElement>('#status-focus'),
+  statusTypewriter: document.querySelector<HTMLButtonElement>('#status-typewriter'),
+  statusZen: document.querySelector<HTMLButtonElement>('#status-zen'),
+  sourceBtn: document.querySelector<HTMLButtonElement>('#icon-source'),
+  splitBtn: document.querySelector<HTMLButtonElement>('#icon-split'),
+  welcome: document.querySelector<HTMLElement>('#welcome'),
 }
 
 let lastSavedAt = 0
@@ -1000,15 +1212,7 @@ function fmtTime(ts: number): string {
 }
 
 function updateCrumb(): void {
-  if (!ui.crumb) return
-  const card = document.querySelector('#library .lib-card.on .lib-card-title')
-  const titled = card?.textContent?.trim()
-  const file = docPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || ''
-  const stem = file.replace(/\.(md|markdown|mdown)$/i, '')
-  ui.crumb.textContent = ''
-  const name = document.createElement('b')
-  name.textContent = titled || stem || '未命名'
-  ui.crumb.appendChild(name)
+  /* 外壳对齐 Inkora：标签已显示文件名，不再单独展示标题。 */
 }
 
 function lineOfCaret(): number {
@@ -1019,34 +1223,35 @@ function lineOfCaret(): number {
 }
 
 function updateDirtyUI(): void {
-  if (ui.line) ui.line.textContent = `第 ${lineOfCaret()} 行`
-  if (ui.savedText) {
-    ui.savedText.textContent = dirty
-      ? '有未保存的修改'
+  if (ui.statusSaved) {
+    ui.statusSaved.textContent = dirty
+      ? '已编辑'
       : lastSavedAt > 0
         ? `已保存 · ${fmtTime(lastSavedAt)}`
         : '已保存'
   }
-  ui.saved?.classList.toggle('dirty', dirty)
-  if (ui.saveState) ui.saveState.textContent = `${lastCharText} · ${dirty ? '未保存' : '已保存'}`
+  if (ui.statusChars) ui.statusChars.textContent = lastCharText
+  if (ui.statusLine) ui.statusLine.textContent = `第 ${lineOfCaret()} 行`
   outlinePanel.setCurrent(activeBlock >= 0 ? activeBlock : (v?.viewportBlock() ?? 0))
-  if (!showDiag && !statsExtra) paintStats()
+  if (!showDiag) paintStats()
+  updateWelcome()
 }
 
 function updateDocInfo(): void {
   if (typeof v === 'undefined') return
   const chars = docChars()
   lastCharText = `${chars.toLocaleString('zh-CN')} 字`
-  if (ui.chars) ui.chars.textContent = lastCharText
+  if (ui.statusChars) ui.statusChars.textContent = lastCharText
   updateDirtyUI()
-  updateCrumb()
 }
 
 /** 状态栏的文档信息（KB / 块 / 挂载元素）：切标签、打开新文档、编辑后刷新。 */
 function updateDocStats(): void {
-  if (typeof v === 'undefined' || baseParts.length < 3) return
+  if (typeof v === 'undefined') return
   const t = cur()
   if (!t) return
+  // 启动早期 / 切标签时 baseParts 可能还没灌过首屏基线，至少保证右下角三项有值。
+  while (baseParts.length < 3) baseParts.push('')
   baseParts[0] = `${Math.round((t.byteLen || 0) / 1024)} KB`
   baseParts[1] = `${v.metaCount()} 块`
   baseParts[2] = `挂载 ${v.mountedCount()} 块 / ${elementsOf()} 元素`
@@ -1059,7 +1264,7 @@ function updateDocStats(): void {
 
 /** 详细模式下刷新大纲（没有显示就跳过）。 */
 async function refreshOutline(): Promise<void> {
-  if (prefs.mode !== 'detailed' || !prefs.showOutline) return
+  if (!prefs.showSidebar || prefs.sidebarTab !== 'outline') return
   try {
     const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() })
     outlinePanel.setItems(items)
@@ -1070,9 +1275,17 @@ async function refreshOutline(): Promise<void> {
 }
 
 function syncSrcButtons(): void {
-  const on = typeof srcModeOn !== 'undefined' && srcModeOn
-  ui.srcButtons.edit?.classList.toggle('on', !on)
-  ui.srcButtons.source?.classList.toggle('on', on)
+  const sourceOn = viewMode === 'source'
+  const splitOn = viewMode === 'split'
+  if (ui.sourceBtn) {
+    ui.sourceBtn.classList.toggle('on', sourceOn)
+    ui.sourceBtn.setAttribute('aria-pressed', sourceOn ? 'true' : 'false')
+  }
+  if (ui.splitBtn) {
+    ui.splitBtn.classList.toggle('on', splitOn)
+    ui.splitBtn.setAttribute('aria-pressed', splitOn ? 'true' : 'false')
+  }
+  document.documentElement.dataset.view = viewMode
 }
 
 /** 版心宽度 / 字号变了才需要整篇重新估高；模式切换只是视口尺寸变。 */
@@ -1088,32 +1301,149 @@ function relayoutSoon(): void {
 }
 
 function applyPrefs(): void {
-  document.documentElement.dataset.mode = prefs.mode
+  document.documentElement.dataset.sidebar = prefs.showSidebar ? '1' : '0'
+  document.documentElement.dataset.sidebarTab = prefs.sidebarTab
+  document.documentElement.dataset.statusbar = prefs.showStatusbar ? '1' : '0'
+  // 兼容设置停靠等仍读 data-mode 的样式。
+  document.documentElement.dataset.mode = prefs.showSidebar ? 'detailed' : 'minimal'
+  document.documentElement.style.setProperty('--sidebar-w', `${prefs.sidebarWidth}px`)
   document.documentElement.style.setProperty('--content-inset', '80px')
-  for (const b of ui.modeButtons) {
-    const on = b.dataset.mode === prefs.mode
-    b.classList.toggle('on', on)
-    b.setAttribute('aria-pressed', on ? 'true' : 'false')
-  }
-  if (ui.ctxBar) ui.ctxBar.hidden = prefs.mode === 'minimal'
   proxy.ta.spellcheck = prefs.spellcheck
   srcMode.spellcheck = prefs.spellcheck
-  outlinePanel.setOpen(prefs.mode === 'detailed' && prefs.showOutline)
-  library.setOpen(prefs.mode === 'detailed')
+  applySidebarPanels()
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-rail .rail-btn[data-tab]')) {
+    const on = prefs.showSidebar && b.dataset.tab === prefs.sidebarTab
+    b.setAttribute('aria-selected', on ? 'true' : 'false')
+  }
   updateDocInfo()
   requestAnimationFrame(() => v?.update())
   void refreshOutline()
 }
 
+function applySidebarPanels(): void {
+  const open = prefs.showSidebar
+  library.setOpen(open && prefs.sidebarTab === 'files')
+  outlinePanel.setOpen(open && prefs.sidebarTab === 'outline')
+  sidebarSearchEl.hidden = !(open && prefs.sidebarTab === 'search')
+  backlinksPanel.setOpen(open && prefs.sidebarTab === 'backlinks')
+  if (open && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
+}
+
+function setSidebarTab(tab: SidebarTab): void {
+  prefs.sidebarTab = tab
+  prefs.showSidebar = true
+  if (tab === 'outline') prefs.showOutline = true
+  savePrefs()
+  applyPrefs()
+}
+
+function toggleSidebar(): void {
+  prefs.showSidebar = !prefs.showSidebar
+  savePrefs()
+  applyPrefs()
+}
+
 function setMode(mode: WindowMode): void {
-  if (prefs.mode === mode) return
+  // 兼容旧命令：极简 = 收起侧栏，详细 = 打开侧栏。
   prefs.mode = mode
+  prefs.showSidebar = mode === 'detailed'
   savePrefs()
   applyPrefs()
 }
 
 function toggleMode(): void {
-  setMode(prefs.mode === 'detailed' ? 'minimal' : 'detailed')
+  setMode(prefs.showSidebar ? 'minimal' : 'detailed')
+}
+
+
+function wireSidebarChrome(): void {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-rail .rail-btn[data-tab]')) {
+    b.addEventListener('click', () => {
+      const tab = b.dataset.tab as SidebarTab
+      if (!tab) return
+      if (prefs.showSidebar && prefs.sidebarTab === tab) toggleSidebar()
+      else setSidebarTab(tab)
+    })
+  }
+  document.querySelector('#sidebar-toggle')?.addEventListener('click', () => toggleSidebar())
+  const split = document.querySelector<HTMLElement>('#sidebar-split')
+  if (!split) return
+  let dragging = false
+  split.addEventListener('pointerdown', (e) => {
+    if (!prefs.showSidebar) return
+    dragging = true
+    split.classList.add('dragging')
+    split.setPointerCapture(e.pointerId)
+    e.preventDefault()
+  })
+  split.addEventListener('pointermove', (e) => {
+    if (!dragging) return
+    const rail = 44
+    const x = e.clientX
+    const next = Math.max(180, Math.min(480, x - rail))
+    prefs.sidebarWidth = next
+    document.documentElement.style.setProperty('--sidebar-w', `${next}px`)
+    v?.update()
+  })
+  const endDrag = (e: PointerEvent) => {
+    if (!dragging) return
+    dragging = false
+    split.classList.remove('dragging')
+    try { split.releasePointerCapture(e.pointerId) } catch { /* */ }
+    savePrefs()
+    relayoutSoon()
+  }
+  split.addEventListener('pointerup', endDrag)
+  split.addEventListener('pointercancel', endDrag)
+}
+
+/** 欢迎页只在冷启动空文档出现；点过新建/打开/开始编辑后本会话不再弹出。 */
+let welcomeDismissed = false
+/** 首屏挂好之后，后续 newDoc / 点入编辑才 dismiss 欢迎页。 */
+let shellReady = false
+
+function wireWelcome(): void {
+  const host = ui.welcome
+  if (!host) return
+  host.querySelector('[data-welcome="new"]')?.addEventListener('click', () => {
+    const t = cur()
+    const alreadyEmpty = !!t && !t.path && !t.dirty && (typeof v === 'undefined' || v.metaCount() === 0 || docChars() === 0)
+    const go = alreadyEmpty ? Promise.resolve() : newDoc()
+    void go.then(() => {
+      updateWelcome(true)
+      proxy.ta.focus()
+      beginEmptyEdit()
+    })
+  })
+  host.querySelector('[data-welcome="open"]')?.addEventListener('click', () => void doOpen())
+  host.querySelector('[data-welcome="folder"]')?.addEventListener('click', () => {
+    void pickNotesRoot().then(() => {
+      setSidebarTab('files')
+      updateWelcome()
+    })
+  })
+}
+
+function updateWelcome(forceHide = false): void {
+  const host = ui.welcome
+  if (!host) return
+  if (forceHide) {
+    welcomeDismissed = true
+    host.hidden = true
+    document.getElementById('scroller')?.classList.toggle('welcome-hidden', false)
+    return
+  }
+  if (welcomeDismissed) {
+    host.hidden = true
+    document.getElementById('scroller')?.classList.toggle('welcome-hidden', false)
+    return
+  }
+  const t = cur()
+  const emptyUntitled =
+    !!t && !t.path && !t.dirty && (typeof v === 'undefined' || v.metaCount() === 0 || docChars() === 0)
+  const show = !t || emptyUntitled
+  host.hidden = !show
+  document.getElementById('scroller')?.classList.toggle('welcome-hidden', show)
 }
 
 /** 标签栏。 */
@@ -1137,14 +1467,12 @@ function renderTabBar() {
 
 /** 应用设置到界面（主题、自动保存）。阅读字号/版心由当前文档的 reading 控制。 */
 function applySettings() {
-  const theme =
-    settings.theme === 'auto'
-      ? window.matchMedia('(prefers-color-scheme: dark)').matches
-        ? 'dark'
-        : 'light'
-      : settings.theme || 'light'
-  document.documentElement.dataset.theme = theme
+  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+  applyNamedTheme(document.documentElement, settings.theme || 'auto', prefersDark)
+  const uiDark = document.documentElement.dataset.theme === 'dark'
+  applyCodeTheme(document.documentElement, settings.code_theme || 'auto', uiDark)
   applyAutosave()
+  paintCodeThemeMenu()
 }
 
 // --- 自动保存 -----------------------------------------------------------
@@ -1180,7 +1508,7 @@ async function runAutosave() {
 
 /** 记住最近打开的文件。 */
 function rememberRecent(path: string) {
-  if (!path) return
+  if (!path || !prefs.recordRecent) return
   settings.recent = [path, ...settings.recent.filter((p) => p !== path)].slice(0, 20)
   void invoke('save_settings', { settings })
 }
@@ -1202,6 +1530,13 @@ function wireInput() {
     if (fnref) {
       e.preventDefault()
       void jumpToFootnote(fnref)
+      return
+    }
+    // 双链：点 [[标题]] 打开对应笔记。
+    const wiki = t.closest?.('a.md-wikilink') as HTMLAnchorElement | null
+    if (wiki) {
+      e.preventDefault()
+      void openWikilink(wiki.dataset.wiki || wiki.textContent || '')
       return
     }
     // 外链（M3.2）：解析出来的引用式链接要能点开。
@@ -1246,7 +1581,7 @@ function wireInput() {
     })()
   })
   document.addEventListener('mousemove', (e) => {
-    if (!dragging || e.buttons !== 1 || srcModeOn || wholeDoc) return
+    if (!dragging || e.buttons !== 1 || viewMode === 'source' || wholeDoc) return
     const el = document.elementFromPoint(e.clientX, e.clientY)
     const hit = el?.closest?.('.blk') as HTMLElement | null
     if (!hit) return
@@ -1275,25 +1610,36 @@ function wireInput() {
   document.addEventListener('mouseup', () => {
     dragging = false
   })
-  // 右键：段落命令菜单。Shift+右键 → 放行**原生**菜单（复制粘贴等还在）。
+  // 右键：正文 → 段落命令；侧栏笔记卡 → 中文快捷菜单。
+  // 其余壳层拦截 WebView 英文「Reload / Inspect Element」。
+  // Shift+右键在输入框内放行原生复制粘贴菜单。
   //
   // 监听挂在 document 的**捕获**阶段：实测 WebView2 派发的 contextmenu
-  // 不冒泡（`bubbles === false`）→ 挂在 #content 的冒泡阶段收不到事件，
-  // 菜单永远不弹。捕获阶段一定能收到。
+  // 不冒泡（`bubbles === false`）→ 挂在 #content 的冒泡阶段收不到事件。
   document.addEventListener(
     'contextmenu',
     (e) => {
       const t = e.target as HTMLElement
-      if (!t.closest?.('#content')) return // 只在正文区接管
-      if (e.shiftKey) return
-      e.preventDefault()
-      const blk = t.closest?.('.blk') as HTMLElement | null
-      const index = blk ? Number(blk.dataset.index) : NaN
-      void (async () => {
-        // 先把光标落到右键的那块里，菜单里的命令才知道改谁
-        if (Number.isFinite(index)) await activateAt(index, e.clientX, e.clientY)
-        ctxMenu.show(e.clientX, e.clientY)
-      })()
+      if (e.shiftKey && t.closest?.('input, textarea, [contenteditable="true"]')) return
+      const noteCard = t.closest?.('.lib-card') as HTMLElement | null
+      if (noteCard?.dataset.path) {
+        e.preventDefault()
+        showLibraryContextMenu(e.clientX, e.clientY, noteCard.dataset.path)
+        return
+      }
+      if (t.closest?.('#content')) {
+        e.preventDefault()
+        const blk = t.closest?.('.blk') as HTMLElement | null
+        const index = blk ? Number(blk.dataset.index) : NaN
+        void (async () => {
+          if (Number.isFinite(index)) await activateAt(index, e.clientX, e.clientY)
+          ctxMenu.show(e.clientX, e.clientY)
+        })()
+        return
+      }
+      if (t.closest?.('#app, #sidebar, #library, #topbar, #statusbar, #more-menu')) {
+        e.preventDefault()
+      }
     },
     true,
   )
@@ -1320,28 +1666,24 @@ function wireInput() {
   document.querySelector('#btn-search')!.addEventListener('click', () => void openSearch())
   document.querySelector('#btn-outline')!.addEventListener('click', () => void toggleOutline())
   document.querySelector('#btn-export')!.addEventListener('click', () => void openExport())
-  document.querySelector('#btn-settings')!.addEventListener('click', () => void openSettings())
+  document.querySelector('#btn-settings')!.addEventListener('click', () => void openSettings('appearance'))
   document.querySelector('#btn-theme')!.addEventListener('click', () => void toggleTheme())
+  document.querySelector('#btn-mindmap')!.addEventListener('click', () => void openMindmap())
+  document.querySelector('#btn-present')!.addEventListener('click', () => void openPresent())
   document.querySelector('#srcmode-btn')!.addEventListener('click', () => void toggleSourceMode())
   document.querySelector('#setdefault-btn')!.addEventListener('click', () => void setDefaultApp())
 
-  // 新顶栏的图标入口。
-  document.querySelector('#icon-search')!.addEventListener('click', () => void openSearch())
-  document.querySelector('#icon-reading')!.addEventListener('click', (e) => {
-    e.stopPropagation()
-    toggleReadingPanel()
-  })
-  document.querySelector('#icon-history')!.addEventListener('click', () => void openHistory())
-  document.querySelector('#icon-settings')!.addEventListener('click', () => void openSettings())
-  document.querySelector('#icon-theme')!.addEventListener('click', () => void toggleTheme())
-
-  // 窗口模式。
-  document.querySelector('#mode-minimal')!.addEventListener('click', () => setMode('minimal'))
-  document.querySelector('#mode-detailed')!.addEventListener('click', () => setMode('detailed'))
-
-  // 上下文栏的编辑 / 源码。
-  document.querySelector('#ctx-edit')!.addEventListener('click', () => void toggleSourceMode(false))
-  document.querySelector('#ctx-source')!.addEventListener('click', () => void toggleSourceMode(true))
+  // 顶栏：源码切换。
+  ui.sourceBtn?.addEventListener('click', () => void toggleSourceMode())
+  ui.statusFocus?.addEventListener('click', () => toggleFocusMode())
+  ui.statusTypewriter?.addEventListener('click', () => toggleTypewriterMode())
+  ui.statusZen?.addEventListener('click', () => toggleZenMode())
+  ui.statusChars?.addEventListener('click', () => void openSearch())
+  ui.splitBtn?.addEventListener('click', () => void toggleSplitPreview())
+  applyFocusMark()
+  applyTypewriterChrome()
+  applyZenChrome()
+  syncSrcButtons()
 
   // 「更多」菜单。
   const moreBtn = document.querySelector<HTMLButtonElement>('#icon-more')!
@@ -1372,6 +1714,24 @@ function wireInput() {
       case 'save-all':
         void saveAll()
         break
+      case 'reveal-in-finder':
+        void revealInFinder()
+        break
+      case 'copy-path':
+        void copyDocPath()
+        break
+      case 'rename':
+        void renameCurrentDoc()
+        break
+      case 'edit-tags':
+        void openSettings('general')
+        break
+      case 'toggle-statusbar':
+        toggleStatusbar()
+        break
+      case 'word-count':
+        showWordCount()
+        break
       case 'close-tab':
         if (curId) await_closeTab(curId)
         break
@@ -1397,6 +1757,15 @@ function wireInput() {
       case 'h4':
       case 'h5':
       case 'h6':
+      case 'quote':
+      case 'ul':
+      case 'ol':
+      case 'task':
+      case 'code':
+      case 'math':
+      case 'callout':
+      case 'hr':
+      case 'table':
         void runBlockCommand(cmd as BlockCommand)
         break
       case 'copy-plain':
@@ -1408,11 +1777,20 @@ function wireInput() {
       case 'focus':
         toggleFocusMode()
         break
+      case 'typewriter':
+        toggleTypewriterMode()
+        break
+      case 'zen':
+        toggleZenMode()
+        break
       case 'read-only':
         void setReadOnly(!readOnly)
         break
       case 'fullscreen':
         void toggleFullscreen()
+        break
+      case 'split':
+        void toggleSplitPreview()
         break
       case 'zoom-in':
         void applyZoom(viewZoom + 0.1)
@@ -1436,11 +1814,26 @@ function wireInput() {
         void toggleOutline()
         break
       case 'library':
-        if (prefs.mode !== 'detailed') setMode('detailed')
+        setSidebarTab('files')
         library.el.querySelector<HTMLElement>('#lib-nav')?.focus()
+        break
+      case 'sidebar':
+        toggleSidebar()
         break
       case 'reading-settings':
         toggleReadingPanel()
+        break
+      case 'theme':
+        void openSettings('appearance')
+        break
+      case 'code-theme':
+        void openSettings('appearance')
+        break
+      case 'mindmap':
+        void openMindmap()
+        break
+      case 'present':
+        void openPresent()
         break
       case 'app-settings':
         void openSettings()
@@ -1466,9 +1859,22 @@ function wireInput() {
       case 'default':
         void setDefaultApp()
         break
+      default:
+        if (cmd?.startsWith('set-code-theme:')) {
+          void applyCodeThemeId(cmd.slice('set-code-theme:'.length))
+        }
+        break
     }
   }
+  paintCodeThemeMenu()
   moreMenu.addEventListener('click', (e) => {
+    const themeBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-code-theme]')
+    if (themeBtn?.dataset.codeTheme) {
+      e.stopPropagation()
+      setMenu(false)
+      void applyCodeThemeId(themeBtn.dataset.codeTheme)
+      return
+    }
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-cmd]')
     if (!btn) return
     setMenu(false)
@@ -1490,21 +1896,32 @@ function wireInput() {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return
     setMenu(false)
-    if (commandPalette.visible) commandPalette.close()
+    if (slashMenu.open) slashMenu.hide()
+    else if (wikilinkMenu.open) wikilinkMenu.hide()
+    else if (mindmapView.visible || presentView.visible) closeModeViews()
+    else if (commandPalette.visible) commandPalette.close()
     else if (exportPanel.visible) exportPanel.close()
     else if (searchPanel.visible) searchPanel.close()
     else if (historyPanel.visible) historyPanel.close()
     else if (trashPanel.visible) trashPanel.close()
     else if (readingPanel.visible) closeReadingPanel()
     else if (settingsPanel.visible) settingsPanel.requestClose()
+    else if (zenMode) toggleZenMode(false)
     else if (fullscreen) void toggleFullscreen()
   })
 
-  // F8 = 专注模式（Typora 的键位）、F11 = 全屏。这两个键不带 Ctrl。
+  // F5 演示、F8 专注、F9 打字机、F11 全屏。
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'F8') {
+    if (e.key === 'F5') {
+      e.preventDefault()
+      if (presentView.visible) presentView.close()
+      else void openPresent()
+    } else if (e.key === 'F8') {
       e.preventDefault()
       toggleFocusMode()
+    } else if (e.key === 'F9') {
+      e.preventDefault()
+      toggleTypewriterMode()
     } else if (e.key === 'F11') {
       e.preventDefault()
       void toggleFullscreen()
@@ -1589,6 +2006,22 @@ function wireInput() {
       void toggleSourceMode()
       return
     }
+    if (k === '/' && e.altKey) {
+      e.preventDefault()
+      void toggleSplitPreview()
+      return
+    }
+    if (k === 'm' && e.altKey) {
+      e.preventDefault()
+      if (mindmapView.visible) mindmapView.close()
+      else void openMindmap()
+      return
+    }
+    if (k === 'enter' && e.shiftKey) {
+      e.preventDefault()
+      toggleZenMode()
+      return
+    }
     if (k === ',') {
       e.preventDefault()
       void openSettings()
@@ -1643,13 +2076,17 @@ async function activateBlock(
   const blk = v.nodeAt(index)
   if (!blk) return
   if (!keepSpan) clearSpan()
+  clearInlineReveal()
   activeBlock = index
   activeRaw = src
   activeNorm = normalizeSource(src)
+  paintBaseRaw = src
   caretRaw = Math.max(0, Math.min(caret, activeRaw.length))
   wholeDoc = false
   const t = cur()
   if (t) t.whole = false
+  clearImeOverlay(false)
+  deferredPatch = null
   proxy.setValue(activeNorm, rawToNorm(activeRaw, caretRaw))
   // `focus=false`：查找面板在用的时候**不能抢焦点** ——
   // 焦点一走，用户接着打的字就打到文档里去了（查找框里打字却改到了正文）。
@@ -1762,6 +2199,7 @@ function beginEmptyEdit() {
   }
   proxy.setValue('', 0)
   proxy.ta.focus({ preventScroll: true })
+  if (shellReady && ui.welcome && !ui.welcome.hidden) updateWelcome(true)
 }
 
 /**
@@ -1800,8 +2238,17 @@ async function commitInput(tab: string, block: number, whole: boolean, value: st
   applyEdit(out, false, tab, value)
   editTimings.push(tInvoke - now, performance.now() - tInvoke)
   noteLatency(performance.now() - t0)
-  if (tab === curId && showDiag) {
-    renderStats(`按键→上屏 ${median(latWindow).toFixed(1)} ms (n=${latWindow.length})`)
+  if (tab === curId) {
+    if (showDiag) {
+      renderStats(`按键→上屏 ${median(latWindow).toFixed(1)} ms (n=${latWindow.length})`)
+    } else {
+      paintStats()
+    }
+  }
+  if (tab === curId) {
+    const caret = rawToNorm(activeRaw, caretRaw)
+    refreshSlashMenu(activeNorm, caret)
+    void refreshWikilinkMenu(activeNorm, caret)
   }
 }
 
@@ -1876,20 +2323,29 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
     renderTabBar()
     return
   }
+  // 组字期禁止重挂活动块 DOM（候选窗会抖）；元数据仍更新，HTML 延后。
+  const deferDom = proxy.ime.isComposing && !keepCaret
+  // patch 会拆掉旧节点；先丢掉行内展开，避免持有游离 DOM。
+  if (!deferDom) clearInlineReveal()
   if (out.full) {
     // 整篇重建：块表整体替换，HTML 由虚拟滚动器按视口重新取
     // （Rust 端不再为 4 万块逐块渲染——那要 5 秒）。
-    v.setBlocks(out.meta)
+    if (deferDom) deferredPatch = out
+    else v.setBlocks(out.meta)
   } else {
     // 块表与索引平移（编辑可能拆块/并块）。
     v.spliceBlocks(out.win_from, out.win_old_len, out.meta)
     // 窗口之外的块：全局 UTF-16 起点平移（内容没变，但位置动了）。
     v.shiftU16(out.win_from + out.win_new_len, out.u16_delta)
-    // 窗口内的块一起重渲染（批量：一次重排、一次重建偏移表）。
-    v.patchBlocks(out.win_from, out.html)
-    // 定义变了（改了 URL、加了脚注引用…）→ 引用它的块要重新渲染，
-    // 否则链接还指着旧 URL、脚注编号还是旧的。
-    if (out.defs_changed) void v.refreshMounted()
+    if (deferDom) {
+      deferredPatch = out
+    } else {
+      // 窗口内的块一起重渲染（批量：一次重排、一次重建偏移表）。
+      v.patchBlocks(out.win_from, out.html)
+      // 定义变了（改了 URL、加了脚注引用…）→ 引用它的块要重新渲染，
+      // 否则链接还指着旧 URL、脚注编号还是旧的。
+      if (out.defs_changed) void v.refreshMounted()
+    }
   }
   dirty = true
   updateTitle()
@@ -1914,6 +2370,14 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   if (expectInput === undefined || proxy.ta.value === expectInput) {
     proxy.ime.writeBack(activeNorm)
     proxy.ta.setSelectionRange(rawToNorm(activeRaw, caretRaw), rawToNorm(activeRaw, caretRaw))
+  }
+  if (!deferDom) {
+    paintBaseRaw = activeRaw
+    if (expectInput === undefined || proxy.ta.value === expectInput) {
+      clearImeOverlay(false)
+    } else {
+      setPendingFromCommit(proxy.ta.value)
+    }
   }
   drawCaret()
   updateDirtyUI()
@@ -2151,10 +2615,26 @@ function onKey(e: KeyboardEvent): boolean {
     void replaceSpan(text)
     return true
   }
+  // 列表续写：非组字 Enter。组字 Enter 由 ImeGuard preventDefault（选词，不换行）。
+  if (
+    e.key === 'Enter' &&
+    !e.shiftKey &&
+    !mod &&
+    !e.altKey &&
+    viewMode !== 'source' &&
+    !wholeDoc &&
+    activeBlock >= 0 &&
+    !proxy.ime.isComposing &&
+    e.keyCode !== 229
+  ) {
+    if (applyListEnter()) return true
+  }
+  if (!mod && !e.altKey && handleSlashKey(e)) return true
+  if (!mod && !e.altKey && handleWikilinkKey(e)) return true
   if (
     !mod &&
     !e.altKey &&
-    !srcModeOn &&
+    viewMode !== 'source' &&
     !wholeDoc &&
     activeBlock >= 0 &&
     !proxy.ime.isComposing &&
@@ -2174,6 +2654,21 @@ function onKey(e: KeyboardEvent): boolean {
     return true
   }
   return false
+}
+
+/** 列表项内 Enter → 同级续写或空项退出；成功则已提交编辑。 */
+function applyListEnter(): boolean {
+  const caret = proxy.ta.selectionStart ?? 0
+  if (proxy.ta.selectionEnd !== caret) return false
+  const fix = tryListEnter(proxy.ta.value, caret)
+  if (!fix) return false
+  proxy.setValue(fix.value, fix.sel)
+  const tab = tid()
+  const block = activeBlock
+  const whole = wholeDoc
+  const t0 = performance.now()
+  lastEdit = enqueueTabEdit(tab, () => commitInput(tab, block, whole, fix.value, t0))
+  return true
 }
 
 async function doUndo() {
@@ -2196,73 +2691,299 @@ async function doRedo() {
   await lastEdit
 }
 
+function clearImeOverlay(clearComposingClass = true): void {
+  imePendingText = ''
+  imePendingAt = 0
+  imeComposingText = ''
+  imeComposingAt = 0
+  preeditEl.hidden = true
+  preeditEl.textContent = ''
+  preeditEl.classList.remove('pending')
+  proxy.ta.style.width = '1px'
+  if (clearComposingClass) caretEl.classList.remove('composing')
+}
+
+/** @deprecated 兼容自检旧名 */
+function clearImePreedit(): void {
+  clearImeOverlay()
+}
+
+/** 确认后立刻画待落盘字（与当前 DOM 对齐的 paintBase 上定位）。 */
+function setPendingFromCommit(value: string): void {
+  const baseNorm = normalizeSource(paintBaseRaw || activeRaw)
+  // 组字中 value 尾部是预编辑，只把组字起点之前的当成已确认。
+  const committed = proxy.ime.isComposing ? value.slice(0, proxy.ime.composeStart) : value
+  const d = diff(baseNorm, committed)
+  if (!d || !d.text) {
+    if (!proxy.ime.isComposing) {
+      imePendingText = ''
+      imePendingAt = 0
+      imeComposingText = ''
+    }
+    drawCaret()
+    return
+  }
+  imePendingText = d.text
+  imePendingAt = d.start
+  if (!proxy.ime.isComposing) imeComposingText = ''
+  if (!proxy.ime.isComposing) caretEl.classList.remove('composing')
+  drawCaret()
+}
+
+function flushDeferredPatch(): void {
+  const out = deferredPatch
+  if (!out || proxy.ime.isComposing) return
+  deferredPatch = null
+  if (out.full) {
+    v.setBlocks(out.meta)
+  } else {
+    v.patchBlocks(out.win_from, out.html)
+    if (out.defs_changed) void v.refreshMounted()
+  }
+  paintBaseRaw = activeRaw
+  // 可能已有下一笔确认字的 pending：按当前 value 重算，勿直接清空。
+  if (proxy.ta.value !== normalizeSource(paintBaseRaw)) {
+    setPendingFromCommit(proxy.ta.value)
+  } else {
+    clearImeOverlay(false)
+    drawCaret()
+  }
+}
+
+/** 代理框 / 幽灵字跟活动块字体对齐，候选窗与字宽才不偏。 */
+function syncProxyFont(blk: HTMLElement): void {
+  const cs = getComputedStyle(blk)
+  const font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize}/${cs.lineHeight} ${cs.fontFamily}`
+  proxy.ta.style.font = font
+  proxy.ta.style.letterSpacing = cs.letterSpacing
+  preeditEl.style.font = font
+  preeditEl.style.letterSpacing = cs.letterSpacing
+}
+
+/** 光标进入行内样式时展开 markdown 标记（所见即所得：离开再收起）。 */
+let revealEl: HTMLElement | null = null
+let revealHtml = ''
+let revealBlock = -1
+
+function clearInlineReveal(): void {
+  if (!revealEl) return
+  if (revealEl.isConnected) {
+    revealEl.innerHTML = revealHtml
+    revealEl.classList.remove('md-inline-reveal')
+  }
+  revealEl = null
+  revealHtml = ''
+  revealBlock = -1
+}
+
+/** @returns 是否改动了 DOM（调用方需在改动后重测光标）。 */
+function syncInlineReveal(): boolean {
+  if (wholeDoc || activeBlock < 0 || proxy.ime.isComposing || imeHasOverlay()) {
+    if (revealEl) {
+      clearInlineReveal()
+      return true
+    }
+    return false
+  }
+  const blk = v?.nodeAt(activeBlock)
+  if (!blk) {
+    if (revealEl) {
+      clearInlineReveal()
+      return true
+    }
+    return false
+  }
+  if (revealBlock >= 0 && revealBlock !== activeBlock) {
+    clearInlineReveal()
+  }
+  const el = deepestSrcEl(blk, caretRaw)
+  if (!el || el === blk || !isInlineMarkEl(el)) {
+    if (revealEl) {
+      clearInlineReveal()
+      return true
+    }
+    return false
+  }
+  const r = srcRange(el)
+  // data-src 是半开区间 [s, e)：光标落在 e 上 = 已离开，必须收起。
+  if (!r || caretRaw < r.s || caretRaw >= r.e) {
+    if (revealEl) {
+      clearInlineReveal()
+      return true
+    }
+    return false
+  }
+  const raw = activeRaw.slice(r.s, r.e)
+  // 已展开：保持源码文本（含标记）。
+  if (revealEl === el) {
+    if ((el.textContent ?? '') !== raw) {
+      el.replaceChildren(...revealNodes(raw, contentVisible(el)))
+      return true
+    }
+    return false
+  }
+  const visible = contentVisible(el)
+  // 源码与可见文本相同 → 没有可展开的标记。
+  if (!visible || raw === visible || raw === (el.textContent ?? '')) {
+    if (revealEl) {
+      clearInlineReveal()
+      return true
+    }
+    return false
+  }
+  clearInlineReveal()
+  revealEl = el as HTMLElement
+  revealHtml = el.innerHTML
+  revealBlock = activeBlock
+  el.classList.add('md-inline-reveal')
+  el.replaceChildren(...revealNodes(raw, visible))
+  return true
+}
+
+/** 行内元素的「正文」：展开前取全部可见字；展开后跳过 `.md-mark`。 */
+function contentVisible(el: Element): string {
+  if (el.classList.contains('md-inline-reveal')) {
+    let s = ''
+    for (const n of el.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) s += n.textContent ?? ''
+    }
+    return s
+  }
+  const parts: string[] = []
+  const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  while (w.nextNode()) {
+    const t = w.currentNode as Text
+    if (t.data.trim() !== '') parts.push(t.data)
+  }
+  return parts.join('')
+}
+
+/** 把源码拆成「标记 / 正文」节点，标记用 `.md-mark` 弱化显示。 */
+function revealNodes(raw: string, visible: string): Node[] {
+  const nodes: Node[] = []
+  if (!visible || !raw.includes(visible)) {
+    nodes.push(document.createTextNode(raw))
+    return nodes
+  }
+  const i = raw.indexOf(visible)
+  const pre = raw.slice(0, i)
+  const post = raw.slice(i + visible.length)
+  if (pre) {
+    const m = document.createElement('span')
+    m.className = 'md-mark'
+    m.textContent = pre
+    nodes.push(m)
+  }
+  nodes.push(document.createTextNode(visible))
+  if (post) {
+    const m = document.createElement('span')
+    m.className = 'md-mark'
+    m.textContent = post
+    nodes.push(m)
+  }
+  return nodes
+}
+
 /** 画光标，并把代理 textarea 挪到光标处（IME 候选窗的锚点）。 */
 function drawCaret() {
   applyFocusMark()
   const blk = v?.nodeAt(activeBlock)
   if (!blk || wholeDoc) {
+    clearInlineReveal()
     caretEl.style.display = 'none'
+    preeditEl.hidden = true
     return
   }
-  const rect = caretRect(blk, activeRaw, caretRaw)
+  syncProxyFont(blk)
+  // 组字/pending 时 DOM 可能尚未含新字，必须用 paintBase 定位。
+  const overlayPaint = imeHasOverlay()
+  // 所见即所得：进入行内样式展开 `**` 等标记，离开收起；须在测光标前完成。
+  if (!overlayPaint) syncInlineReveal()
+  else if (revealEl) clearInlineReveal()
+  const srcForCaret = overlayPaint ? paintBaseRaw || activeRaw : activeRaw
+  const offForCaret = overlayPaint
+    ? normToRaw(srcForCaret, Math.min(imeOverlayAt(), normalizeSource(srcForCaret).length))
+    : caretRaw
+  // 组字期禁止改 DOM（零宽探针会抖候选窗）。
+  const rect = caretRect(blk, srcForCaret, offForCaret, !overlayPaint)
   if (!rect) {
     caretEl.style.display = 'none'
+    preeditEl.hidden = true
     return
   }
   const host = overlay.getBoundingClientRect()
-  caretEl.style.display = 'block'
-  caretEl.style.left = `${rect.left - host.left}px`
-  caretEl.style.top = `${rect.top - host.top}px`
-  caretEl.style.height = `${rect.height || 16}px`
-  proxy.place(rect, host)
-  // 定位偏差：代理 textarea 的左上角 vs 渲染层 caret 矩形的左上角。
+  const left = rect.left - host.left
+  const top = rect.top - host.top
+  const height = rect.height || 16
+
+  // 待落盘实心字 + 组字幽灵：贴在插入点；光标画在文字**右侧**（不能叠在首字上）。
+  if (overlayPaint) {
+    const text = imeOverlayText()
+    preeditEl.hidden = false
+    preeditEl.classList.toggle('pending', !!imePendingText && !imeComposingText)
+    preeditEl.textContent = text
+    preeditEl.style.left = `${left}px`
+    preeditEl.style.top = `${top}px`
+    preeditEl.style.height = `${height}px`
+    preeditEl.style.lineHeight = `${height}px`
+    const w = Math.max(preeditEl.offsetWidth, 8)
+    caretEl.style.display = 'block'
+    caretEl.style.left = `${left + w}px`
+    caretEl.style.top = `${top}px`
+    caretEl.style.height = `${height}px`
+    // 候选窗锚在预编辑末尾（1px），覆盖整段预编辑宽度仅用于占位测量。
+    proxy.ta.style.width = '1px'
+    proxy.place(new DOMRect(rect.left + w, rect.top, 1, height), host)
+  } else {
+    preeditEl.hidden = true
+    preeditEl.textContent = ''
+    preeditEl.classList.remove('pending')
+    caretEl.style.display = 'block'
+    caretEl.style.left = `${left}px`
+    caretEl.style.top = `${top}px`
+    caretEl.style.height = `${height}px`
+    proxy.ta.style.width = '1px'
+    proxy.place(rect, host)
+  }
+
+  // 定位偏差：代理 textarea vs 渲染层 caret（组字期比的是末尾锚点）。
   const ta = proxy.ta.getBoundingClientRect()
-  caretDev = { dx: Math.abs(ta.left - rect.left), dy: Math.abs(ta.top - rect.top) }
+  const caretBox = caretEl.getBoundingClientRect()
+  caretDev = {
+    dx: Math.abs(ta.left - caretBox.left),
+    dy: Math.abs(ta.top - caretBox.top),
+  }
   void drawSpan()
+  keepTypewriter(rect)
 }
 
-// --- 源码模式（逃生开关）------------------------------------------------
+// --- 视图：所见即所得 / 源码 / 分栏预览 ---------------------------------
 
 let srcRaw = ''
 let srcNorm = ''
+/** 源码窗是否打开（纯源码或分栏左侧）。兼容旧判断。 */
 let srcModeOn = false
 
-async function toggleSourceMode(on?: boolean) {
-  const want = on ?? !srcModeOn
-  if (want === srcModeOn) {
-    syncSrcButtons()
-    return
+async function loadSourcePane(): Promise<void> {
+  const tab = tid()
+  await editTail.get(tab)
+  srcRaw = await invoke<string>('get_document_text', { tab })
+  srcNorm = normalizeSource(srcRaw)
+  const t = tabs.find((x) => x.id === tab)
+  if (t) {
+    t.fullRaw = srcRaw
+    t.whole = false
   }
-  srcModeOn = want
-  syncSrcButtons()
-  if (srcModeOn) {
-    const tab = tid()
-    await editTail.get(tab)
-    srcRaw = await invoke<string>('get_document_text', { tab })
-    srcNorm = normalizeSource(srcRaw)
-    const t = tabs.find((x) => x.id === tab)
-    if (t) {
-      t.fullRaw = srcRaw
-      t.whole = false
-    }
-    wholeDoc = false
-    srcMode.value = srcNorm
-    srcMode.style.display = 'block'
-    scroller.style.display = 'none'
-    srcMode.focus()
-    srcMode.setSelectionRange(0, 0)
-    srcMode.scrollTop = 0
-    updateDocInfo()
-    return
-  }
-  srcMode.style.display = 'none'
-  scroller.style.display = ''
+  wholeDoc = false
+  srcMode.value = srcNorm
+}
+
+async function leaveSourceOnlyState(): Promise<void> {
   const meta = await invoke<DocMeta>('doc_meta', { tab: tid() })
   v.setBlocks(meta.blocks)
   const t = cur()
   if (t) t.blocks = meta.blocks
   await v.whenSettled()
-  // 源码模式里块的边界可能已经变了。退出后不沿用旧块源码，下一次按键不会拿旧块去差分。
   activeBlock = -1
   activeRaw = ''
   activeNorm = ''
@@ -2276,7 +2997,58 @@ async function toggleSourceMode(on?: boolean) {
     t.whole = false
   }
   docCharsCache = -1
+}
+
+async function setViewMode(mode: ViewMode): Promise<void> {
+  const prev = viewMode
+  if (mode === prev) {
+    syncSrcButtons()
+    return
+  }
+  viewMode = mode
+  srcModeOn = mode === 'source' || mode === 'split'
+  syncSrcButtons()
+  slashMenu.hide()
+  wikilinkMenu.hide()
+
+  if (mode === 'source') {
+    await loadSourcePane()
+    srcMode.focus()
+    srcMode.setSelectionRange(0, 0)
+    srcMode.scrollTop = 0
+    updateDocInfo()
+    return
+  }
+
+  if (mode === 'split') {
+    await loadSourcePane()
+    if (prev === 'source') await leaveSourceOnlyState()
+    updateDocInfo()
+    requestAnimationFrame(() => v?.update())
+    return
+  }
+
+  // wysiwyg
+  if (prev === 'source') await leaveSourceOnlyState()
+  else if (prev === 'split') {
+    // 分栏里可能改过源码：块表已由 applyEdit 更新，只需清掉源码窗焦点态
+    docCharsCache = -1
+  }
   updateDocInfo()
+  requestAnimationFrame(() => {
+    v?.update()
+    proxy.ta.focus({ preventScroll: true })
+  })
+}
+
+async function toggleSourceMode(on?: boolean): Promise<void> {
+  const want = on ?? viewMode !== 'source'
+  await setViewMode(want ? 'source' : 'wysiwyg')
+}
+
+async function toggleSplitPreview(on?: boolean): Promise<void> {
+  const want = on ?? viewMode !== 'split'
+  await setViewMode(want ? 'split' : 'wysiwyg')
 }
 
 // --- 打开 / 保存（M0.6）-------------------------------------------------
@@ -2323,11 +3095,111 @@ async function doSaveAs(): Promise<boolean> {
   }
 }
 
+async function revealInFinder(): Promise<void> {
+  if (!docPath) {
+    renderStats('请先保存文档')
+    return
+  }
+  try {
+    await revealItemInDir(docPath)
+    renderStats('已在访达中显示')
+  } catch (e) {
+    renderStats(`打开访达失败：${String(e)}`)
+  }
+}
+
+async function copyDocPath(): Promise<void> {
+  if (!docPath) {
+    renderStats('请先保存文档')
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(docPath)
+    renderStats('已复制路径')
+  } catch (e) {
+    renderStats(`复制失败：${String(e)}`)
+  }
+}
+
+async function renameCurrentDoc(): Promise<void> {
+  const t = cur()
+  if (!t?.path) {
+    renderStats('请先保存文档再重命名')
+    return
+  }
+  const current = t.path.split(/[\\/]/).pop() || '未命名.md'
+  const next = window.prompt('重命名', current)
+  if (next == null) return
+  const name = next.trim()
+  if (!name || name === current) return
+  try {
+    const p = await invoke<string>('rename_document', { tab: t.id, newName: name })
+    const oldPath = t.path
+    t.path = p
+    if (oldPath && oldPath !== p) {
+      delete readingViews[oldPath]
+      if (prefs.recordRecent) {
+        settings.recent = [p, ...settings.recent.filter((x) => x !== oldPath && x !== p)].slice(0, 20)
+        void invoke('save_settings', { settings })
+      }
+    }
+    if (t.id === curId) docPath = p
+    sessionStorage.setItem('md-path', p)
+    rememberReading(p, t.reading)
+    updateTitle()
+    renderTabBar()
+    rememberRecent(p)
+    void refreshLibrary()
+    renderStats(`已重命名 · ${p.split(/[\\/]/).pop()}`)
+  } catch (e) {
+    renderStats(`重命名失败：${String(e)}`)
+  }
+}
+
+async function applyCodeThemeId(id: string): Promise<void> {
+  settings.code_theme = id
+  applySettings()
+  await invoke('save_settings', { settings })
+  paintCodeThemeMenu()
+  renderStats(`代码主题：${codeThemeLabel(id)}`)
+}
+
+function paintCodeThemeMenu(): void {
+  const host = document.querySelector('#code-theme-menu-items')
+  if (!host) return
+  host.replaceChildren()
+  for (const theme of CODE_THEMES) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.role = 'menuitem'
+    btn.dataset.codeTheme = theme.id
+    btn.textContent = `${theme.zh} · ${theme.en}`
+    if ((settings.code_theme || 'auto') === theme.id) btn.classList.add('is-active')
+    host.appendChild(btn)
+  }
+}
+
+function toggleStatusbar(): void {
+  prefs.showStatusbar = !prefs.showStatusbar
+  savePrefs()
+  applyPrefs()
+  renderStats(prefs.showStatusbar ? '状态栏：开' : '状态栏：关')
+}
+
+function showWordCount(): void {
+  const chars = docChars()
+  const blocks = typeof v !== 'undefined' ? v.metaCount() : 0
+  const name = docPath ? docPath.split(/[\\/]/).pop()! : '未命名'
+  renderStats(`${name} · ${chars.toLocaleString('zh-CN')} 字 · ${blocks} 块`)
+  updateDocInfo()
+}
+
 /** Ctrl+O：打开另一个文件（**新标签页**）。 */
 async function doOpen() {
   const path = await invoke<string | null>('pick_open_path')
   if (!path) return
   await openDoc(path, true)
+  updateWelcome(true)
 }
 
 /**
@@ -2522,24 +3394,84 @@ async function jumpTo(block: number, globalU16: number, focus = true) {
   await activateBlock(block, src, local, focus)
 }
 
-// --- M6.2 大纲 ----------------------------------------------------------
+// --- M6.2 大纲 / 反向链接 / 导图演示 ------------------------------------
 
-const outlinePanel = createOutlinePanel((block) => void jumpTo(block, 0))
+async function refreshBacklinks(): Promise<void> {
+  const path = cur()?.path || docPath
+  if (!path) {
+    backlinksPanel.setEmpty('先打开一篇有路径的文档，才能查反向链接。')
+    return
+  }
+  if (!settings.notes_root) {
+    backlinksPanel.setEmpty('先在侧栏选择笔记目录。')
+    return
+  }
+  try {
+    const hits = await invoke<BacklinkHit[]>('find_backlinks', { target: path })
+    const label = path.split(/[\\/]/).pop() || path
+    backlinksPanel.setItems(hits, label)
+  } catch (e) {
+    backlinksPanel.setEmpty(`扫描失败：${String(e)}`)
+  }
+}
 
-const library = createLibrary({
-  onOpen: (path) => void openDoc(path, true),
-  onToggleStar: (note) => void updateNote(note, { starred: !note.starred }),
-  onPickRoot: () => void pickNotesRoot(),
-  onCreate: () => void createLibraryNote(),
-  onTrash: () => trashPanel.show(),
-  onTags: (note, tags) => void updateNote(note, { tags }),
-})
+/** 按 1-based 行号跳到对应块（反向链接定位）。 */
+async function jumpToDocLine(line1: number): Promise<void> {
+  try {
+    await v.whenSettled()
+    const n = v.metaCount()
+    if (n === 0) return
+    let block = 0
+    for (let i = 0; i < n; i++) {
+      const m = v.metaAt(i)
+      if (!m) continue
+      if (m.start_line <= line1) block = i
+      else break
+    }
+    const meta = v.metaAt(block)
+    await jumpTo(block, meta?.u16_start ?? 0, true)
+  } catch (e) {
+    renderStats(`定位失败：${String(e)}`)
+  }
+}
+
+async function openMindmap(): Promise<void> {
+  try {
+    const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() })
+    mindmapView.open(
+      items.map((o) => ({ level: o.level, text: o.text, block: o.block })),
+      (block) => {
+        mindmapView.close()
+        void jumpTo(block, 0)
+      },
+    )
+  } catch (e) {
+    renderStats(`导图失败：${String(e)}`)
+  }
+}
+
+async function openPresent(): Promise<void> {
+  try {
+    const text = await invoke<string>('get_document_text', { tab: tid() })
+    const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() })
+    presentView.open(slidesFromDoc(text, items))
+  } catch (e) {
+    renderStats(`演示失败：${String(e)}`)
+  }
+}
+
+function closeModeViews(): void {
+  if (mindmapView.visible) mindmapView.close()
+  if (presentView.visible) presentView.close()
+}
 
 async function refreshLibrary() {
   library.setRoot(settings.notes_root || '')
   library.setActive(docPath)
+  wikiNotesAt = 0
   if (!settings.notes_root) {
     library.setNotes([])
+    wikiNotesCache = []
     updateCrumb()
     return
   }
@@ -2578,14 +3510,59 @@ async function updateNote(note: NoteCard, patch: { tags?: string[]; starred?: bo
   await refreshLibrary()
   library.setActive(docPath || card.path)
   updateCrumb()
+  if (settingsPanel.visible) settingsPanel.refreshDocTags()
+}
+
+function showLibraryContextMenu(x: number, y: number, path: string): void {
+  const note = library.findByPath(path)
+  if (!note) return
+  document.querySelector('.lib-ctx-menu')?.remove()
+  const menu = document.createElement('div')
+  menu.className = 'menu lib-ctx-menu'
+  menu.setAttribute('role', 'menu')
+  const add = (label: string, run: () => void, danger = false) => {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.role = 'menuitem'
+    b.textContent = label
+    if (danger) b.className = 'danger'
+    b.onclick = () => {
+      menu.remove()
+      run()
+    }
+    menu.appendChild(b)
+  }
+  add('打开', () => void openDoc(path, true))
+  add(note.starred ? '取消星标' : '加星标', () => void updateNote(note, { starred: !note.starred }))
+  add('编辑标签…', () => {
+    void openDoc(path, true).then(() => void openSettings('general'))
+  })
+  add('移入回收站', () => {
+    void (async () => {
+      await openDoc(path, true)
+      await trashCurrentFile()
+    })()
+  }, true)
+  document.body.appendChild(menu)
+  const pad = 8
+  const rect = menu.getBoundingClientRect()
+  menu.style.left = `${Math.min(x, window.innerWidth - rect.width - pad)}px`
+  menu.style.top = `${Math.min(y, window.innerHeight - rect.height - pad)}px`
+  const close = (ev: Event) => {
+    if (ev.target instanceof Node && menu.contains(ev.target)) return
+    menu.remove()
+    document.removeEventListener('mousedown', close, true)
+  }
+  setTimeout(() => document.addEventListener('mousedown', close, true), 0)
 }
 
 async function toggleOutline() {
-  if (prefs.mode === 'minimal') {
-    prefs.mode = 'detailed'
-    prefs.showOutline = true
+  if (prefs.showSidebar && prefs.sidebarTab === 'outline') {
+    prefs.showSidebar = false
   } else {
-    prefs.showOutline = !prefs.showOutline
+    prefs.sidebarTab = 'outline'
+    prefs.showSidebar = true
+    prefs.showOutline = true
   }
   savePrefs()
   applyPrefs()
@@ -2644,7 +3621,7 @@ async function doExport(kind: 'html' | 'pdf' | 'png') {
 /**
  * 直接导出 PDF：把整篇摆到 `#content` 的打印舞台，切到浅色 + 打印布局，
  * 让 WebView2 的 PrintToPdf 直接写盘（不弹系统打印框）。路径由 Rust 决定：
- * 文档同目录同名 `.pdf`；未保存文档放「文档/MarkEditor/未命名-时间戳.pdf」。
+ * 文档同目录同名 `.pdf`；未保存文档放「文档/墨/未命名-时间戳.pdf」。
  */
 async function preparePrintStage(): Promise<{ stage: HTMLElement; cleanup: () => void }> {
   const htmls = await invoke<string[]>('get_blocks_html', {
@@ -2722,10 +3699,23 @@ async function exportDocumentPng(): Promise<Uint8Array> {
 // --- M6.4 主题 ----------------------------------------------------------
 
 async function toggleTheme() {
-  settings.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+  // 快速在「当前浅/深」命名主题间切换；完整列表在设置里。
+  const cur = settings.theme
+  const lightIds = ['xuan', 'snow', 'mist', 'lilac', 'rouge', 'celadon', 'letter']
+  const darkIds = ['mo', 'sea', 'rime', 'dusk', 'pine', 'lacquer', 'lamplight']
+  const isDark = document.documentElement.dataset.theme === 'dark'
+  if (cur === 'auto') {
+    settings.theme = isDark ? 'xuan' : 'mo'
+  } else if (isDark) {
+    const i = darkIds.indexOf(cur)
+    settings.theme = i >= 0 ? darkIds[(i + 1) % darkIds.length]! : 'mo'
+  } else {
+    const i = lightIds.indexOf(cur)
+    settings.theme = i >= 0 ? lightIds[(i + 1) % lightIds.length]! : 'xuan'
+  }
   applySettings()
   await invoke('save_settings', { settings })
-  renderStats(`主题：${settings.theme}`)
+  renderStats(`主题：${themeLabel(settings.theme)}`)
 }
 
 // --- M6.5 设置 ----------------------------------------------------------
@@ -2744,12 +3734,40 @@ const settingsPanel = createSettingsPage({
     settings.theme = theme
     applySettings()
   },
+  onCodeThemePreview: (codeTheme) => {
+    settings.code_theme = codeTheme
+    applySettings()
+    renderStats(`代码主题：${codeThemeLabel(codeTheme)}`)
+  },
   onOpenExport: () => void openExport(),
   onQuickExport: (kind) => void doExport(kind),
   onOpenTrash: () => trashPanel.show(),
   onTestS3: (cfg) => testS3Config(cfg),
   onTestSync: (cfg) => invoke<string>('s3_sync_test', { config: cfg }),
   onPickSyncRoot: () => invoke<string | null>('pick_sync_root'),
+  onPickNotesRoot: () => invoke<string | null>('pick_notes_root'),
+  onGetDocTags: () => {
+    if (!docPath) return null
+    const note = library.findByPath(docPath)
+    const title = docPath.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '当前笔记'
+    return { path: docPath, title: note?.title || title, tags: note?.tags ? [...note.tags] : [] }
+  },
+  onSetDocTags: async (tags) => {
+    if (!docPath) {
+      renderStats('请先保存文档再添加标签')
+      return
+    }
+    const note = library.findByPath(docPath) ?? {
+      path: docPath,
+      title: docPath.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '未命名',
+      preview: '',
+      modified_ms: 0,
+      tags: [],
+      starred: false,
+    }
+    await updateNote(note, { tags })
+    settingsPanel.refreshDocTags()
+  },
 })
 
 let readingDockPreferred = localStorage.getItem(READING_DOCK_KEY) === '1'
@@ -2803,33 +3821,53 @@ const trashPanel = createTrashPanel({
 })
 
 const baseCommands: CommandItem[] = [
-  { id: 'settings', group: '应用', label: '应用设置', hint: 'Ctrl+,', run: () => void openSettings() },
-  { id: 'reading', group: '应用', label: '阅读设置（当前文档）', run: openReadingPanel },
-  { id: 'theme', group: '应用', label: '切换明暗主题', run: () => void toggleTheme() },
-  { id: 'mode', group: '应用', label: '切换极简/详细模式', hint: 'Ctrl+Shift+M', run: toggleMode },
-  { id: 'library', group: '视图', label: '笔记库', run: () => { if (prefs.mode !== 'detailed') setMode('detailed'); library.el.querySelector<HTMLElement>('#lib-nav')?.focus() } },
+  { id: 'settings', group: '帮助', label: '设置', hint: 'Ctrl+,', run: () => void openSettings() },
+  { id: 'reading', group: '视图', label: '阅读设置（当前文档）', run: openReadingPanel },
+  { id: 'mode', group: '视图', label: '显示 / 隐藏侧边栏', hint: 'Ctrl+Shift+M', run: toggleSidebar },
+  { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.el.querySelector<HTMLElement>('#lib-nav')?.focus() } },
   { id: 'new', group: '文件', label: '新建文档', hint: 'Ctrl+N', run: () => void newDoc() },
   { id: 'open', group: '文件', label: '打开文档', hint: 'Ctrl+O', run: () => void doOpen() },
   { id: 'save', group: '文件', label: '保存', hint: 'Ctrl+S', run: () => void doSave() },
   { id: 'save-as', group: '文件', label: '另存为', hint: 'Ctrl+Shift+S', run: () => void doSaveAs() },
   { id: 'save-all', group: '文件', label: '保存所有', hint: 'Ctrl+Alt+S', run: () => void saveAll() },
-  { id: 'copy-plain', group: '编辑', label: '复制为纯文本', run: () => void copyPlainText() },
-  { id: 'copy-html', group: '编辑', label: '复制为 HTML', run: () => void copyHtml() },
+  { id: 'reveal-in-finder', group: '文件', label: '在访达中显示', run: () => void revealInFinder() },
+  { id: 'copy-path', group: '文件', label: '复制路径', run: () => void copyDocPath() },
+  { id: 'rename', group: '文件', label: '重命名…', run: () => void renameCurrentDoc() },
+  { id: 'edit-tags', group: '文件', label: '编辑标签…', run: () => void openSettings('general') },
+  { id: 'history', group: '文件', label: '版本历史', run: () => void openHistory() },
+  { id: 'trash', group: '文件', label: '回收站', run: () => trashPanel.show() },
+  { id: 'sync', group: '文件', label: '同步当前文档', run: () => void syncCurrent() },
+  { id: 'sync-root', group: '文件', label: '同步笔记目录', run: () => void syncRoot() },
+  { id: 'trash-file', group: '文件', label: '移入回收站', run: () => void trashCurrentFile() },
+  { id: 'export', group: '文件', label: '导出…', run: () => void openExport() },
+  { id: 'quick-export', group: '文件', label: '按默认格式导出', run: () => void doExport(prefs.exportFormat) },
+  { id: 'copy-plain', group: '格式', label: '复制为纯文本', run: () => void copyPlainText() },
+  { id: 'copy-html', group: '格式', label: '复制为 HTML', run: () => void copyHtml() },
+  { id: 'search', group: '编辑', label: '查找 / 替换', hint: 'Ctrl+F', run: () => void openSearch() },
+  { id: 'source', group: '视图', label: '切换源码模式', hint: 'Ctrl+E', run: () => void toggleSourceMode() },
+  { id: 'split', group: '视图', label: '分栏预览', hint: 'Ctrl+Alt+/', run: () => void toggleSplitPreview() },
+  { id: 'outline', group: '视图', label: '大纲', hint: 'Ctrl+Shift+O', run: () => void toggleOutline() },
   { id: 'focus', group: '视图', label: '专注模式', hint: 'F8', run: toggleFocusMode },
+  { id: 'typewriter', group: '视图', label: '打字机模式', hint: 'F9', run: toggleTypewriterMode },
+  { id: 'zen', group: '视图', label: '禅模式', hint: 'Ctrl+Shift+Enter', run: () => toggleZenMode() },
+  { id: 'mindmap', group: '视图', label: '思维导图', hint: 'Ctrl+Alt+M', run: () => void openMindmap() },
+  { id: 'present', group: '视图', label: '演示模式', hint: 'F5', run: () => void openPresent() },
+  { id: 'toggle-statusbar', group: '视图', label: '显示 / 隐藏状态栏', run: toggleStatusbar },
+  { id: 'word-count', group: '视图', label: '字数统计', run: showWordCount },
+  { id: 'theme', group: '主题', label: '主题设置…', run: () => void openSettings('appearance') },
+  { id: 'code-theme', group: '主题', label: '代码主题设置…', run: () => void openSettings('appearance') },
+  ...CODE_THEMES.map((theme) => ({
+    id: `set-code-theme:${theme.id}`,
+    group: '主题',
+    label: `代码主题：${theme.zh}`,
+    run: () => void applyCodeThemeId(theme.id),
+  })),
   { id: 'read-only', group: '视图', label: '只读模式', run: () => void setReadOnly(!readOnly) },
   { id: 'fullscreen', group: '视图', label: '全屏', hint: 'F11', run: () => void toggleFullscreen() },
   { id: 'zoom-in', group: '视图', label: '放大', hint: 'Ctrl+=', run: () => void applyZoom(viewZoom + 0.1) },
   { id: 'zoom-out', group: '视图', label: '缩小', hint: 'Ctrl+-', run: () => void applyZoom(viewZoom - 0.1) },
   { id: 'zoom-reset', group: '视图', label: '实际大小（100%）', hint: 'Ctrl+Alt+0', run: () => void applyZoom(1) },
-  { id: 'search', group: '编辑', label: '查找 / 替换', hint: 'Ctrl+F', run: () => void openSearch() },
-  { id: 'source', group: '编辑', label: '切换源码模式', hint: 'Ctrl+E', run: () => void toggleSourceMode() },
-  { id: 'outline', group: '编辑', label: '大纲', hint: 'Ctrl+Shift+O', run: () => void toggleOutline() },
-  { id: 'history', group: '同步与历史', label: '版本历史', run: () => void openHistory() },
-  { id: 'trash', group: '同步与历史', label: '回收站', run: () => trashPanel.show() },
-  { id: 'sync', group: '同步与历史', label: '同步当前文档', run: () => void syncCurrent() },
-  { id: 'sync-root', group: '同步与历史', label: '同步整个笔记目录', run: () => void syncRoot() },
-  { id: 'trash-file', group: '同步与历史', label: '当前文件移入回收站', run: () => void trashCurrentFile() },
-  { id: 'default', group: '系统', label: '设为默认 Markdown 编辑器', run: () => void setDefaultApp() },
+  { id: 'default', group: '帮助', label: '设为默认 Markdown 编辑器', run: () => void setDefaultApp() },
 ]
 
 const commandPalette = createCommandPalette(baseCommands)
@@ -2883,17 +3921,17 @@ function openCommandPalette(): void {
   })
 
   for (const [category, label] of [
-    ['appearance', '外观与工作区'],
+    ['general', '通用'],
+    ['appearance', '外观'],
     ['editor', '编辑器'],
-    ['files', '文件与图片'],
-    ['sync', '同步'],
-    ['history', '版本与回收站'],
+    ['images', '图像'],
+    ['files', '文件'],
     ['export', '导出'],
   ] as const) {
     staticAndContext.push({
       id: `settings-${category}`,
       group: '设置直达',
-      label: `应用设置：${label}`,
+      label: `设置：${label}`,
       run: () => openSettingsCategory(category),
     })
   }
@@ -2930,12 +3968,13 @@ function readingButton(): HTMLButtonElement | null {
 function positionReadingPanel(): void {
   if (readingDocked) return
   const btn = readingButton()
-  if (!btn) return
-  const rect = btn.getBoundingClientRect()
-  const context = document.querySelector<HTMLElement>('#contextbar')
-  const top = context && !context.hidden ? context.getBoundingClientRect().bottom + 10 : rect.bottom + 8
+  const topbar = document.querySelector<HTMLElement>('#topbar')
+  const top = (btn?.getBoundingClientRect().bottom ?? topbar?.getBoundingClientRect().bottom ?? 48) + 8
+  const right = btn
+    ? Math.max(12, Math.round(window.innerWidth - btn.getBoundingClientRect().right))
+    : 16
   readingPanel.el.style.top = `${Math.round(top)}px`
-  readingPanel.el.style.right = `${Math.max(12, Math.round(window.innerWidth - rect.right))}px`
+  readingPanel.el.style.right = `${right}px`
 }
 
 function readingDockEl(): HTMLElement {
@@ -3236,6 +4275,10 @@ function applyFocusMark(): void {
   const root = document.getElementById('content')
   if (!root) return
   root.classList.toggle('focus-mode', focusMode)
+  if (ui.statusFocus) {
+    ui.statusFocus.classList.toggle('on', focusMode)
+    ui.statusFocus.textContent = focusMode ? '专注模式：开' : '专注模式：关'
+  }
   for (const el of root.querySelectorAll<HTMLElement>('.blk.focus')) el.classList.remove('focus')
   if (focusMode && !wholeDoc) v?.nodeAt(activeBlock)?.classList.add('focus')
 }
@@ -3244,7 +4287,282 @@ function toggleFocusMode(): void {
   focusMode = !focusMode
   localStorage.setItem(FOCUS_KEY, focusMode ? '1' : '0')
   applyFocusMark()
-  renderStats(focusMode ? '专注模式：开' : '专注模式：关')
+}
+
+const TYPEWRITER_KEY = 'md-typewriter'
+const ZEN_KEY = 'md-zen-mode'
+let typewriterMode = localStorage.getItem(TYPEWRITER_KEY) === '1'
+let zenMode = false
+let zenPrevSidebar: boolean | null = null
+
+function applyTypewriterChrome(): void {
+  if (ui.statusTypewriter) {
+    ui.statusTypewriter.classList.toggle('on', typewriterMode)
+    ui.statusTypewriter.textContent = typewriterMode ? '打字机：开' : '打字机：关'
+  }
+}
+
+function toggleTypewriterMode(): void {
+  typewriterMode = !typewriterMode
+  localStorage.setItem(TYPEWRITER_KEY, typewriterMode ? '1' : '0')
+  applyTypewriterChrome()
+  if (typewriterMode) drawCaret()
+}
+
+/** 打字机：把当前光标行滚到视口中部。 */
+function keepTypewriter(rect: DOMRect): void {
+  if (!typewriterMode || viewMode === 'source') return
+  const mid = scroller.clientHeight * 0.45
+  const host = scroller.getBoundingClientRect()
+  const y = rect.top - host.top + scroller.scrollTop
+  const next = Math.max(0, y - mid)
+  if (Math.abs(scroller.scrollTop - next) > 2) scroller.scrollTop = next
+}
+
+function applyZenChrome(): void {
+  document.documentElement.dataset.zen = zenMode ? '1' : '0'
+  if (ui.statusZen) {
+    ui.statusZen.classList.toggle('on', zenMode)
+    ui.statusZen.textContent = zenMode ? '禅：开' : '禅：关'
+    ui.statusZen.title = zenMode ? '禅模式：开（Esc 退出）' : '禅模式 (Ctrl+Shift+Enter)'
+  }
+  requestAnimationFrame(() => v?.update())
+}
+
+function toggleZenMode(on?: boolean): void {
+  const want = on ?? !zenMode
+  if (want === zenMode) {
+    applyZenChrome()
+    return
+  }
+  if (want) {
+    zenPrevSidebar = prefs.showSidebar
+    if (prefs.showSidebar) {
+      prefs.showSidebar = false
+      savePrefs()
+      applyPrefs()
+    }
+    zenMode = true
+  } else {
+    zenMode = false
+    if (zenPrevSidebar != null) {
+      prefs.showSidebar = zenPrevSidebar
+      zenPrevSidebar = null
+      savePrefs()
+      applyPrefs()
+    }
+  }
+  applyZenChrome()
+}
+
+/** 斜杠菜单：过滤段落命令并在光标旁弹出。 */
+const slashMenu = createSlashMenu((cmd, match) => {
+  void applySlashCommand(cmd, match)
+})
+
+/** `[[` 双链补全。 */
+let wikiNotesCache: WikiItem[] = []
+let wikiNotesAt = 0
+const wikilinkMenu = createWikilinkMenu((item, match) => {
+  void applyWikilink(item, match)
+})
+
+async function ensureWikiNotes(): Promise<WikiItem[]> {
+  if (!settings.notes_root) {
+    wikiNotesCache = []
+    return wikiNotesCache
+  }
+  const now = Date.now()
+  if (wikiNotesCache.length > 0 && now - wikiNotesAt < 8000) return wikiNotesCache
+  try {
+    const notes = await invoke<NoteCard[]>('list_notes')
+    wikiNotesCache = notes.map((n) => ({
+      title: n.title || n.path.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || n.path,
+      path: n.path,
+      hint: n.path.split(/[\\/]/).slice(-2).join('/'),
+    }))
+    wikiNotesAt = now
+  } catch {
+    wikiNotesCache = []
+  }
+  return wikiNotesCache
+}
+
+async function refreshWikilinkMenu(normSrc: string, normCaret: number): Promise<void> {
+  if (viewMode === 'source' || readOnly || proxy.ime.isComposing || slashMenu.open) {
+    wikilinkMenu.hide()
+    return
+  }
+  const match = detectWikilink(normSrc, normCaret)
+  if (!match) {
+    wikilinkMenu.hide()
+    return
+  }
+  const notes = await ensureWikiNotes()
+  const items = filterWikiNotes(notes, match.query)
+  const blk = v?.nodeAt(activeBlock)
+  const rect = blk ? caretRect(blk, activeRaw, caretRaw) : null
+  const anchor = rect
+    ? { left: rect.left, top: rect.top, height: rect.height || 16 }
+    : (() => {
+        const host = scroller.getBoundingClientRect()
+        return { left: host.left + 48, top: host.top + 48, height: 20 }
+      })()
+  wikilinkMenu.show(anchor, match, items)
+}
+
+function handleWikilinkKey(e: KeyboardEvent): boolean {
+  if (!wikilinkMenu.open) return false
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    wikilinkMenu.move(1)
+    return true
+  }
+  if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    wikilinkMenu.move(-1)
+    return true
+  }
+  if (e.key === 'Enter' || e.key === 'Tab') {
+    e.preventDefault()
+    const match = wikilinkMenu.match
+    if (!match) return true
+    const item = wikilinkMenu.current()
+    if (item) void applyWikilink(item, match)
+    else {
+      const title = match.query.trim() || '未命名'
+      void applyWikilink({ title, path: '' }, match)
+    }
+    return true
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    wikilinkMenu.hide()
+    return true
+  }
+  return false
+}
+
+async function applyWikilink(item: WikiItem, match: WikiMatch): Promise<void> {
+  wikilinkMenu.hide()
+  if (viewMode === 'source') return
+  await lastEdit
+  const tab = tid()
+  const text = wikiInsertText(item.title)
+  lastEdit = enqueueTabEdit(tab, async () => {
+    if (activeBlock >= 0 && !wholeDoc) {
+      const meta = blockMeta(tab, activeBlock)
+      if (!meta) return
+      const src = activeRaw
+      const norm = normalizeSource(src)
+      const caret = Math.min(norm.length, match.start + 2 + match.query.length)
+      const m = detectWikilink(norm, caret) ?? match
+      const start = meta.u16_start + normToRaw(src, m.start)
+      const end = meta.u16_start + normToRaw(src, m.start + 2 + m.query.length)
+      const out = await invoke<EditOut>('edit', { tab, start, end, text })
+      applyEdit(out, false, tab)
+      await syncSourceView(tab)
+    } else {
+      const full = await invoke<string>('get_document_text', { tab })
+      const norm = normalizeSource(full)
+      const caret = Math.min(norm.length, match.start + 2 + match.query.length)
+      const m = detectWikilink(norm, caret) ?? (detectWikilink(norm, norm.length) ?? match)
+      const start = normToRaw(full, m.start)
+      const end = normToRaw(full, m.start + 2 + m.query.length)
+      const out = await invoke<EditOut>('edit', { tab, start, end, text })
+      applyEdit(out, false, tab)
+      await syncSourceView(tab)
+    }
+  })
+  await lastEdit
+}
+
+function refreshSlashMenu(normSrc: string, normCaret: number): void {
+  if (viewMode === 'source' || readOnly || proxy.ime.isComposing) {
+    slashMenu.hide()
+    return
+  }
+  const match = detectSlash(normSrc, normCaret)
+  if (!match) {
+    slashMenu.hide()
+    return
+  }
+  wikilinkMenu.hide()
+  const items = filterSlashItems(match.query)
+  const blk = v?.nodeAt(activeBlock)
+  const rect = blk ? caretRect(blk, activeRaw, caretRaw) : null
+  if (!rect) {
+    // 空文档：锚到编辑区中上部
+    const host = scroller.getBoundingClientRect()
+    slashMenu.show({ left: host.left + 48, top: host.top + 48, height: 20 }, match, items)
+    return
+  }
+  slashMenu.show({ left: rect.left, top: rect.top, height: rect.height || 16 }, match, items)
+}
+
+function handleSlashKey(e: KeyboardEvent): boolean {
+  if (!slashMenu.open) return false
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    slashMenu.move(1)
+    return true
+  }
+  if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    slashMenu.move(-1)
+    return true
+  }
+  if (e.key === 'Enter' || e.key === 'Tab') {
+    const item = slashMenu.current()
+    const match = slashMenu.match
+    if (item && match) {
+      e.preventDefault()
+      void applySlashCommand(item.cmd, match)
+      return true
+    }
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    slashMenu.hide()
+    return true
+  }
+  return false
+}
+
+async function applySlashCommand(cmd: BlockCommand, match: SlashMatch): Promise<void> {
+  slashMenu.hide()
+  if (viewMode === 'source') return
+  await lastEdit
+  const tab = tid()
+  // 斜杠触发时整行就是 `/query`：一次 edit 换成目标块模板。
+  const text = rewrite(cmd, [''])
+  lastEdit = enqueueTabEdit(tab, async () => {
+    if (activeBlock >= 0 && !wholeDoc) {
+      const meta = blockMeta(tab, activeBlock)
+      if (!meta) return
+      const src = activeRaw
+      const norm = normalizeSource(src)
+      const caret = Math.min(norm.length, match.start + 1 + match.query.length)
+      const m = detectSlash(norm, caret) ?? match
+      const start = meta.u16_start + normToRaw(src, m.start)
+      const end = meta.u16_start + normToRaw(src, m.start + 1 + m.query.length)
+      const out = await invoke<EditOut>('edit', { tab, start, end, text })
+      applyEdit(out, false, tab)
+      await syncSourceView(tab)
+    } else {
+      const full = await invoke<string>('get_document_text', { tab })
+      const norm = normalizeSource(full)
+      const caret = Math.min(norm.length, match.start + 1 + match.query.length)
+      const m = detectSlash(norm, caret) ?? (detectSlash(norm, norm.length) ?? match)
+      const start = normToRaw(full, m.start)
+      const end = normToRaw(full, m.start + 1 + m.query.length)
+      const out = await invoke<EditOut>('edit', { tab, start, end, text })
+      applyEdit(out, true, tab)
+      await syncSourceView(tab)
+    }
+  })
+  await lastEdit
+  proxy.ta.focus({ preventScroll: true })
 }
 
 async function applyZoom(z: number): Promise<void> {
@@ -3371,7 +4689,7 @@ async function copyHtml(): Promise<void> {
  * 光标映射全都自动生效，不需要另建历史机制。
  */
 async function runBlockCommand(cmd: BlockCommand) {
-  if (srcModeOn) {
+  if (viewMode === 'source') {
     renderStats('源码模式下不支持段落命令')
     return
   }
@@ -3446,6 +4764,69 @@ function assetImage(src: string): boolean {
  * 缓存 URL 的话重新挂载就会拿到一个已失效的地址（图片变裂图）。
  */
 const imgBytes = new Map<string, Uint8Array<ArrayBuffer>>()
+
+/** 把渲染结果里的 `[[标题]]` 文本换成可点双链。跳过 code/pre。 */
+function enhanceWikilinks(el: HTMLElement): void {
+  const skip = new Set(['CODE', 'PRE', 'A', 'SCRIPT', 'STYLE'])
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  const nodes: Text[] = []
+  let node: Node | null
+  while ((node = walker.nextNode())) {
+    const text = node as Text
+    const parent = text.parentElement
+    if (!parent || skip.has(parent.tagName) || parent.closest('code, pre, a')) continue
+    if (!/\[\[[^\]]+\]\]/.test(text.nodeValue ?? '')) continue
+    nodes.push(text)
+  }
+  const re = /\[\[([^\]|#\n]+?)(?:\|([^\]]+))?\]\]/g
+  for (const text of nodes) {
+    const parent = text.parentNode
+    if (!parent || !text.isConnected) continue
+    const value = text.nodeValue ?? ''
+    const frag = document.createDocumentFragment()
+    let last = 0
+    re.lastIndex = 0
+    let m: RegExpExecArray | null
+    let hit = false
+    while ((m = re.exec(value))) {
+      const title = m[1]!.trim()
+      if (!title) continue
+      hit = true
+      if (m.index > last) frag.appendChild(document.createTextNode(value.slice(last, m.index)))
+      const a = document.createElement('a')
+      a.className = 'md-wikilink'
+      a.href = '#'
+      a.dataset.wiki = title
+      a.textContent = (m[2] || title).trim()
+      a.title = `打开「${title}」`
+      frag.appendChild(a)
+      last = m.index + m[0].length
+    }
+    if (!hit) continue
+    if (last < value.length) frag.appendChild(document.createTextNode(value.slice(last)))
+    parent.replaceChild(frag, text)
+  }
+}
+
+async function openWikilink(title: string): Promise<void> {
+  const q = title.trim()
+  if (!q) return
+  if (!settings.notes_root) {
+    renderStats('先在侧栏选择笔记目录，才能打开双链。')
+    return
+  }
+  const notes = await ensureWikiNotes()
+  const lower = q.toLowerCase()
+  const hit =
+    notes.find((n) => n.title.toLowerCase() === lower) ||
+    notes.find((n) => (n.path.split(/[\\/]/).pop() || '').replace(/\.md$/i, '').toLowerCase() === lower) ||
+    notes.find((n) => n.title.toLowerCase().includes(lower))
+  if (!hit?.path) {
+    renderStats(`未找到笔记「${q}」`)
+    return
+  }
+  await openDoc(hit.path, true)
+}
 
 async function resolveLocalImages(el: HTMLElement, index?: number): Promise<void> {
   const imgs = el.querySelectorAll<HTMLImageElement>('img[src]')
@@ -3671,7 +5052,7 @@ async function setDefaultApp() {
   if (os === 'windows') {
     try {
       // Win11 支持深链到本应用的条目；Win10 会忽略查询串，打开通用页面。
-      await openUrl('ms-settings:defaultapps?registeredAppUser=MarkEditor')
+      await openUrl('ms-settings:defaultapps?registeredAppUser=墨')
     } catch (e) {
       renderStats(`打不开系统设置页：${String(e)}`)
     }
@@ -3680,7 +5061,7 @@ async function setDefaultApp() {
   renderStats(
     os === 'macos'
       ? 'macOS：在 Finder 里选中 .md → ⌘I →「打开方式」→「更改全部…」'
-      : 'Linux：在系统「默认应用」里把 MarkEditor 设为 Markdown 的打开方式',
+      : 'Linux：在系统「默认应用」里把「墨」设为 Markdown 的打开方式',
   )
 }
 
@@ -3778,7 +5159,10 @@ async function runSelfTest(): Promise<string> {
   activeBlock = target
   activeRaw = src
   activeNorm = normalizeSource(src)
+  paintBaseRaw = src
   caretRaw = 0
+  clearImeOverlay(false)
+  deferredPatch = null
   proxy.setValue(activeNorm, 0)
   drawCaret()
 
@@ -3814,6 +5198,18 @@ async function runSelfTest(): Promise<string> {
   ta.dispatchEvent(kd4)
   assert('T4 非组字状态 Enter 不被拦截', !kd4.defaultPrevented)
 
+  // --- T4b 组字预编辑幽灵：update 出现；value 未变时 end 后应清空（无 pending）---
+  paintBaseRaw = activeRaw
+  ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+  ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: '墨' }))
+  assert('T4b 组字期预编辑节点可见', !preeditEl.hidden && preeditEl.textContent === '墨')
+  ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '墨' }))
+  await Promise.resolve()
+  await Promise.resolve()
+  const t4bClear =
+    !!preeditEl.hidden || (preeditEl.textContent ?? '') === '' || !imeHasOverlay()
+  assert('T4b 组字结束且 value 未变时预编辑清空', t4bClear)
+
   // --- T5 代理 textarea 定位到渲染层 caret（偏差 < 1 px）---
   caretRaw = Math.min(2, activeRaw.length)
   proxy.setValue(activeNorm, rawToNorm(activeRaw, caretRaw))
@@ -3834,6 +5230,35 @@ async function runSelfTest(): Promise<string> {
     pMark !== null && pMark.off === 0,
     `off=${pMark?.off}`,
   )
+  // 半开区间：端点 e 仍可映射到元素末尾（测光标），但所见即所得展开必须视为已离开。
+  assert(
+    'M3.3 data-src 端点仍能 deepest 到行内元素（caret 用）',
+    deepestSrcEl(host, 6)?.tagName === 'STRONG',
+  )
+  // WebKit 字形盒：末字偏移必须落到右缘，不能叠在末字上。
+  {
+    const cjk = document.createElement('div')
+    cjk.style.cssText = 'position:fixed;left:-9999px;top:0;font:16px/24px sans-serif'
+    cjk.textContent = '哇的哇大哇'
+    document.body.appendChild(cjk)
+    const text = cjk.firstChild as Text
+    const end = text.data.length
+    const fakePos = { node: text, off: end }
+    const range = document.createRange()
+    range.setStart(fakePos.node, fakePos.off)
+    range.collapse(true)
+    const rawBox = range.getBoundingClientRect()
+    const fixed = caretRect(cjk, text.data, end)
+    document.body.removeChild(cjk)
+    assert('M3.3b 中文末字光标有矩形', !!fixed && fixed.height > 0)
+    if (rawBox.width > 0.5 && fixed) {
+      assert(
+        'M3.3b 中文末字光标在右缘而非叠字',
+        Math.abs(fixed.left - rawBox.right) < 1 || fixed.left >= rawBox.left + rawBox.width - 1,
+        `fixed.left=${fixed.left.toFixed(2)} raw=[${rawBox.left.toFixed(2)},${rawBox.right.toFixed(2)}]`,
+      )
+    }
+  }
   // 规则 2：块里没有可渲染文本（如 `---`）→ 整块没有 caret 位置。
   const host2 = document.createElement('div')
   host2.innerHTML = '<hr data-src="0:3">'

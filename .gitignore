@@ -35,3 +35,10 @@ md-bench/
 
 # 本地下载的多端安装包（发布产物不重复进仓库）
 release-assets/
+
+# 本机验收截图（体积大，不进仓库）
+docs/verify-r1/
+docs/verify-r2/
+docs/inkora-ref/
+docs/menu-*.png
+docs/menu-*.jpg

@@ -18,6 +18,10 @@ export type ProxyHandlers = {
   onKey?: (e: KeyboardEvent) => boolean
   /** textarea 的选区变了（方向键 / Home / End）→ 重画光标。 */
   onSelection?: () => void
+  /** 组字态变化。 */
+  onComposing?: (composing: boolean) => void
+  /** 预编辑串（空 = 清空幽灵）；at = 组字起点（textarea 偏移）。 */
+  onPreedit?: (text: string, at: number) => void
 }
 
 export class Proxy {
@@ -38,6 +42,8 @@ export class Proxy {
 
     this.ime = new ImeGuard(ta, {
       onCommit: (v, sel) => h.onInput(v, sel),
+      onComposing: (c) => h.onComposing?.(c),
+      onPreedit: (text, at) => h.onPreedit?.(text, at),
     })
 
     ta.addEventListener('keydown', (e) => {

@@ -1,15 +1,15 @@
-# MarkEditor
+# 墨 / Mo
 
 [![CI](https://github.com/laoertongxue/MarkEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/laoertongxue/MarkEditor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/laoertongxue/MarkEditor)](https://github.com/laoertongxue/MarkEditor/releases/latest)
 
-> **Typora 级所见即所得 Markdown 编辑器** —— 源码原样写回，块级虚拟化，大文件不卡。
+> **墨（Mo）** — Typora 级所见即所得 Markdown 编辑器：源码原样写回，块级虚拟化，大文件不卡。
 > Tauri 2 + Rust（comrak）+ 系统 WebView，支持 Windows / macOS / Linux。
 
-*A Typora-style WYSIWYG Markdown editor. Block-level virtualization keeps the DOM small, so
+*Mo (墨) is a Typora-style WYSIWYG Markdown editor. Block-level virtualization keeps the DOM small, so
 multi-megabyte documents open instantly — and your Markdown is written back byte-for-byte.*
 
-![MarkEditor 主界面](docs/screenshot.png)
+![墨 主界面](docs/screenshot.png)
 
 ## 下载
 
@@ -36,36 +36,24 @@ multi-megabyte documents open instantly — and your Markdown is written back by
 
 **编辑**
 
-- 所见即所得：代理 textarea（Monaco 式）+ 渲染层自绘 caret，输入法候选窗不跑偏
+- 所见即所得：渲染层排版；光标进入加粗 / 链接等行内样式时展开 Markdown 标记，离开自动收起（Inkora 式）
+- 代理 textarea + 自绘 caret；中文输入法组字 / 选词有预编辑与待落盘层，减少确认闪空
 - **源码为准**：保存时**原样写回字节**，不重排格式——`git diff` 干净，可与 agent 协作
+- `/` 斜杠命令插入段落；`[[` 双链选择器；列表 Enter 续项 / 空项退出
 - 段落命令：`Ctrl+0..6` = 正文 / 标题 1–6，外加引用、列表、任务、代码块、公式块、警告框、分割线、表格
-- 右键菜单（21 项）；Shift+右键放行原生菜单
-- 查找替换：`Ctrl+F` / `Ctrl+H`，支持上一个 / 下一个 / 替换 / 全部替换
-- **专注模式**（`F8`）：当前块高亮，其余压暗；**只读模式**：在 Rust 侧统一拦住所有会改文档的调用
-- **视图缩放** `Ctrl+=` / `Ctrl+-`、`Ctrl+Alt+0` 回 100%（走 WebView zoom，不影响虚拟滚动的测量）；**全屏** `F11`
-- **保存所有** `Ctrl+Alt+S`；**复制为纯文本 / 复制为 HTML**（HTML 走剪贴板 `text/html`，粘到 Word / 邮件里是排好版的）
-- 多标签页、自动保存、大纲面板、明暗主题、字号缩放
-- **应用设置是独立整页**：外观、编辑器、文件、同步、版本、导出分区导航，有未保存状态
-- **当前文档的阅读排版独立在顶栏 Aa**：可浮动在 Aa 下方，也可停靠到编辑区右侧；停靠宽度可拖动并记住，窗口窄于 900px 自动切回浮动，字号/版心按文件记住，不进入应用设置
-- S3 图片上传在设置里可直接测试预签名连接，只测服务不产生测试文件
-- **本地版本历史**：保存前自动留快照，可预览、与当前对比、恢复、删除；保留数量和天数可配；恢复先进入编辑器，可撤销
-- **文件回收站**：当前文件可软删除到应用回收站，支持恢复和彻底删除；恢复时原路径被占用会生成带“恢复 时间”的新文件
-- **S3 文件同步**：设置里单独配置 S3 API、同步根目录和远端前缀；可同步当前文档或整个笔记目录，支持保存后自动同步；本地与远端一致时直传，本地未改会取回远端，双方都改则生成 `*.s3-remote-*.md` 冲突副本
-- 已移除设置里的最近打开列表，打开入口仍走 `Ctrl+O` / 文件对话框
+- 查找替换：`Ctrl+F` / `Ctrl+H`；**专注** `F8`、**打字机** `F9`、**禅**、只读、视图缩放、全屏
+- **保存所有**；**复制为纯文本 / HTML**；多标签、自动保存、大纲、命名主题与代码主题
+- **应用设置整页**：通用 / 外观 / 编辑器 / 图像 / 文件 / 导出；阅读排版在顶栏 Aa（可停靠）
+- **本地版本历史**、**文件回收站**、**S3 图床与笔记同步**（含冲突副本与删除传播）
+- 思维导图、演示模式、反向链接面板；笔记库标签筛选
 
 **界面**
 
-- **极简模式**：只留 46px 顶栏和多标签，专注写作
-- **详细模式**：+ 上下文栏（路径/字数/行号/保存时间）、左侧大纲、左侧笔记库、右侧阅读排版停靠、底部
-  「文档信息 | 性能信息」状态栏；两种模式共用同一套正文排版，切换不跳
-- 多标签：活动标签关闭、未保存圆点、`+` 新建、标签多了横向滚动
-- `Ctrl+Shift+M` 切模式，`Ctrl+E` 切源码，`Esc` 关面板
-- **原生菜单栏**：Windows 为文件 / 编辑 / 段落 / 视图 / 同步与历史 / 系统；macOS 额外有应用菜单（关于/服务/隐藏/退出）与窗口菜单；条目与「更多」菜单共用同一套命令分发。
-  编辑类（撤销 / 重做 / 剪切 / 复制 / 粘贴 / 全选 / 查找）和段落命令**刻意不注册加速键**，
-  免得把输入框里的 `Ctrl+Z/C/V/A/F` 抢走
-- 更多菜单按「文件 / 编辑 / 视图 / 同步与历史 / 系统」分组，避免把低频项混成一条长列表
-- `Ctrl/Cmd+K` 打开可搜索命令面板：应用设置（可直达分区）、阅读设置、同步、历史、回收站、标签切换、最近打开和当前文档标题跳转都能直接搜到
-- 键盘焦点使用统一 `:focus-visible` 样式；应用设置支持 Esc 保存退出和“有未保存更改”提示
+- 显示名：中文 **墨**、英文 **Mo**（macOS Dock / 安装包走本地化显示名；仓库与 bundle id 仍为 MarkEditor）
+- 左侧可调宽侧栏：文件 / 大纲 / 搜索 / 反向链接；顶栏多标签 + 源码 / 分栏 / 更多
+- 状态栏：文档状态 | 耗时指标 | 专注 / 打字机 / 禅
+- **原生菜单栏**：文件 / 编辑 / 段落 / 格式 / 视图 / 主题 / 帮助（macOS 另有应用菜单与窗口菜单）；与更多菜单、命令面板共用命令分发
+- `Ctrl/Cmd+K` 命令面板；键盘焦点统一 `:focus-visible`
 
 **渲染**
 
@@ -154,19 +142,19 @@ scripts/            本地打包辅助脚本
 
 ## 项目状态
 
-已实现并验收：虚拟化、源码为准编辑、IME、语法高亮、KaTeX / Mermaid、图片、S3、
-大纲、搜索替换、自动保存、段落命令与右键菜单、双模式界面、多标签、直接 PDF。
+**v0.2.3**：品牌统一为墨 / Mo；中文输入与行内所见即所得（标记进出展开）；斜杠命令 / 双链 /
+列表 Enter；主题与代码主题；思维导图 / 演示 / 反向链接；macOS Dock 本地化显示名。
+
+另已验收：虚拟化、源码为准、语法高亮、KaTeX / Mermaid、图床与 S3 同步、大纲、查找替换、
+自动保存、段落命令、多标签、版本历史与回收站、直接 PDF（Windows）。
 
 当前已知限制：
 
-- macOS / Linux 安装包由 GitHub Actions 构建，本机未直接验证
-- 原生菜单栏的 Windows 菜单已确认挂在窗口上并有 6 个顶级菜单；macOS 应用菜单/窗口菜单未在 macOS 实机验证（本机无 macOS 运行环境，交叉编译缺 cc 工具链），菜单项点击行为尚未逐项点过；视图缩放、全屏只在 Windows 实测；
-  剪切 / 粘贴依赖系统合成的 `Ctrl+X` / `Ctrl+V`，焦点不在编辑区时可能无反应
+- 安装包由 GitHub Actions 构建；macOS 开发态本机可跑，正式 `.dmg` 仍以 Release 产物为准
+- 剪切 / 粘贴依赖系统合成的 `Ctrl/Cmd+X` / `V`，焦点不在编辑区时可能无反应
 - 直接落盘 PDF 仅 Windows（WebView2）
-- 三平台真实输入法的人工验证未做（自动项全过）
 - PNG 导出对超长文档可能触及浏览器画布上限
-- S3 需要自建预签名服务
-- 产物未签名
+- S3 需要自建或自备兼容端点；产物默认未签名
 
 ## License
 

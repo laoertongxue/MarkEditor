@@ -125,7 +125,7 @@ function nodeToDomOffset(el: Element, node: Node, off: number): number {
 }
 
 /** 包含该源码偏移的**最深**元素（带 `data-src`）。 */
-function deepest(root: HTMLElement, offset: number): Element | null {
+export function deepestSrcEl(root: HTMLElement, offset: number): Element | null {
   let best: Element | null = null
   let bestLen = Infinity
   const all = [root, ...Array.from(root.querySelectorAll('[data-src]'))]
@@ -140,6 +140,16 @@ function deepest(root: HTMLElement, offset: number): Element | null {
     }
   }
   return best
+}
+
+/** @deprecated 内部旧名 */
+function deepest(root: HTMLElement, offset: number): Element | null {
+  return deepestSrcEl(root, offset)
+}
+
+/** 行内可展开源码标记的标签（Inkora：光标进入时显示 `**` / `*` / `` ` ``）。 */
+export function isInlineMarkEl(el: Element): boolean {
+  return /^(STRONG|B|EM|I|CODE|DEL|S|A)$/i.test(el.tagName)
 }
 
 /** 源码偏移（块内 UTF-16）→ DOM 位置。 */
@@ -252,14 +262,77 @@ export function sourceRangeRects(
   return [...range.getClientRects()]
 }
 
-/** 源码偏移处的光标屏幕矩形。 */
+/** 可复用的零宽探针（插进 DOM 测光标，比 WebKit 折叠 Range 准）。 */
+const caretProbe = document.createElement('span')
+caretProbe.textContent = '\u200b'
+caretProbe.setAttribute('data-md-caret-probe', '1')
+caretProbe.style.cssText =
+  'display:inline;padding:0;margin:0;border:0;outline:0;position:relative;line-height:inherit;font:inherit;'
+
+/**
+ * 源码偏移处的光标屏幕矩形。
+ * @param allowMutate 允许短暂插入零宽探针（组字期必须 false，以免抖候选窗）。
+ */
 export function caretRect(
   root: HTMLElement,
   src: string,
   offset: number,
+  allowMutate = true,
 ): DOMRect | null {
   const pos = sourceToDom(root, src, offset)
   if (!pos) return null
+
+  const fromPrevChar = (): DOMRect | null => {
+    if (pos.node.nodeType !== Node.TEXT_NODE || pos.off <= 0) return null
+    const data = pos.node.data
+    const off = Math.min(pos.off, data.length)
+    let start = off - 1
+    if (start > 0) {
+      const c = data.charCodeAt(start)
+      if (c >= 0xdc00 && c <= 0xdfff) start -= 1
+    }
+    const probe = document.createRange()
+    try {
+      probe.setStart(pos.node, start)
+      probe.setEnd(pos.node, off)
+      const pr = probe.getBoundingClientRect()
+      if (pr.height > 0 || pr.width > 0) {
+        return new DOMRect(pr.right, pr.top, 0, pr.height || 16)
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+
+  const fromZwsp = (): DOMRect | null => {
+    if (!allowMutate || pos.node.nodeType !== Node.TEXT_NODE) return null
+    const text = pos.node
+    const parent = text.parentNode
+    if (!parent) return null
+    const off = Math.max(0, Math.min(pos.off, text.data.length))
+    let split = false
+    try {
+      if (off === 0) parent.insertBefore(caretProbe, text)
+      else if (off >= text.data.length) parent.insertBefore(caretProbe, text.nextSibling)
+      else {
+        const after = text.splitText(off)
+        parent.insertBefore(caretProbe, after)
+        split = true
+      }
+      const pr = caretProbe.getBoundingClientRect()
+      if (pr.height > 0 || pr.width >= 0) {
+        return new DOMRect(pr.left, pr.top, 0, pr.height || 16)
+      }
+    } catch {
+      return null
+    } finally {
+      if (caretProbe.parentNode) caretProbe.parentNode.removeChild(caretProbe)
+      if (split && text.parentNode) text.parentNode.normalize()
+    }
+    return null
+  }
+
   const range = document.createRange()
   try {
     range.setStart(pos.node, pos.off)
@@ -271,6 +344,26 @@ export function caretRect(
   if (!rect || rect.height === 0) {
     const rs = range.getClientRects()
     if (rs.length) rect = rs[0]
+  }
+  // WebKit 折叠 Range 带着字宽 → 叠在字形上。优先零宽探针，其次前一字右缘。
+  if (rect && rect.width > 0.5) {
+    const zw = fromZwsp()
+    if (zw) return zw
+    const prev = fromPrevChar()
+    if (prev) return prev
+    const atStart = pos.node.nodeType === Node.TEXT_NODE && pos.off === 0
+    return new DOMRect(atStart ? rect.left : rect.right, rect.top, 0, rect.height)
+  }
+  // 节点末尾即使 width≈0，CJK 仍可能偏左：再用探针钉死。
+  if (
+    pos.node.nodeType === Node.TEXT_NODE &&
+    pos.off >= pos.node.data.length &&
+    pos.off > 0
+  ) {
+    const zw = fromZwsp()
+    if (zw) return zw
+    const prev = fromPrevChar()
+    if (prev) return prev
   }
   return rect
 }

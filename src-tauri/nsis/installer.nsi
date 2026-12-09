@@ -151,7 +151,7 @@ Var VersionCompareResult
 !include "shortcuts.nsh"
 
 Name "${PRODUCTNAME}"
-BrandingText "MarkEditor"
+BrandingText "墨 / Mo"
 OutFile "${OUTFILE}"
 
 ; We don't actually use this value as default install path,
@@ -286,11 +286,11 @@ Page custom MarkEditorOptionsPage MarkEditorOptionsLeave
 ; because the installation page has useful info that can be used debug any issues with the installer.
 !define MUI_FINISHPAGE_NOAUTOCLOSE
 ; 桌面快捷方式在上一页的安装选项里选；完成页不再重复放一个复选框。
-!define MUI_FINISHPAGE_TITLE "MarkEditor 安装完成"
+!define MUI_FINISHPAGE_TITLE "墨 安装完成"
 !define MUI_FINISHPAGE_TEXT "Markdown 已经就位。源码原样写回，块级虚拟化让大文件也保持流畅。"
 ; Show run app after installation.
 !define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_TEXT "运行 MarkEditor"
+!define MUI_FINISHPAGE_RUN_TEXT "运行墨"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -303,7 +303,7 @@ Page custom MarkEditorOptionsPage MarkEditorOptionsLeave
 Function FinishPageShow
   ; MUI 的 RUN_TEXT 在部分语言/模板分支下会被语言字符串覆盖；这里直接改控件文字。
   ${If} $mui.FinishPage.Run != 0
-    SendMessage $mui.FinishPage.Run ${WM_SETTEXT} 0 "STR:运行 MarkEditor"
+    SendMessage $mui.FinishPage.Run ${WM_SETTEXT} 0 "STR:运行墨"
   ${EndIf}
 FunctionEnd
 Function RunMainBinary
@@ -430,7 +430,7 @@ FunctionEnd
 ; MarkEditor：给指定扩展名加"用 MarkEditor 打开"右键菜单（Win10 直接可见；
 ; Win11 在"显示更多选项"里，这是未做稀疏包时唯一可靠的旧式菜单）。
 !macro MarkEditorContextMenu EXT
-  WriteRegStr SHCTX "Software\Classes\SystemFileAssociations\${EXT}\shell\MarkEditor" "" "用 MarkEditor 打开"
+  WriteRegStr SHCTX "Software\Classes\SystemFileAssociations\${EXT}\shell\MarkEditor" "" "用墨打开"
   WriteRegStr SHCTX "Software\Classes\SystemFileAssociations\${EXT}\shell\MarkEditor" "Icon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr SHCTX "Software\Classes\SystemFileAssociations\${EXT}\shell\MarkEditor\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
 !macroend
@@ -827,7 +827,7 @@ Function MarkEditorOptionsPage
   ${If} $PassiveMode = 1
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "安装选项" "选择 MarkEditor 与系统的集成方式"
+  !insertmacro MUI_HEADER_TEXT "安装选项" "选择墨与系统的集成方式"
 
   nsDialogs::Create 1018
   Pop $hOptPage
@@ -859,7 +859,7 @@ Function MarkEditorOptionsPage
     ${NSD_Check} $hOptAssoc
   ${EndIf}
 
-  ${NSD_CreateCheckbox} 90u 66u 190u 13u "右键菜单：用 MarkEditor 打开"
+  ${NSD_CreateCheckbox} 90u 66u 190u 13u "右键菜单：用墨打开"
   Pop $hOptContext
   ${If} $OptContext = 1
     ${NSD_Check} $hOptContext

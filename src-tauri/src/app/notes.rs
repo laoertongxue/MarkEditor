@@ -243,6 +243,141 @@ pub fn set_meta(root: &str, path: &str, tags: Vec<String>, starred: bool) -> Res
     Ok(card(Path::new(&key), &key, all.get(&key)))
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct BacklinkHit {
+    pub path: String,
+    pub title: String,
+    pub excerpt: String,
+    pub line: u32,
+}
+
+/// 扫描笔记库：谁用 Markdown 链接或 `[[wikilink]]` 链到了 `target`。
+pub fn find_backlinks(root: &str, target: &str) -> Result<Vec<BacklinkHit>, String> {
+    let root_key = canonical_key(root)?;
+    let target_key = canonical_key(target).unwrap_or_else(|_| target.replace('\\', "/"));
+    let target_name = Path::new(&target_key)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let target_stem = Path::new(&target_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if target_stem.is_empty() {
+        return Ok(vec![]);
+    }
+    let notes = list(root)?;
+    let mut out = Vec::new();
+    for note in notes {
+        if note.path.eq_ignore_ascii_case(&target_key) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&note.path) else {
+            continue;
+        };
+        // 大文件只扫前 256KB，够找链接。
+        let text = if raw.len() > 256 * 1024 {
+            &raw[..256 * 1024]
+        } else {
+            &raw
+        };
+        let needles = [
+            target_name.as_str(),
+            target_stem.as_str(),
+            note_title_needle(&note.title, &target_stem),
+        ];
+        let mut from_file = 0u32;
+        for (i, line) in text.lines().enumerate() {
+            if !line_links_to_file(line, &needles, &target_key, &root_key, &note.path) {
+                continue;
+            }
+            out.push(BacklinkHit {
+                path: note.path.clone(),
+                title: note.title.clone(),
+                excerpt: collapse_ws(line),
+                line: (i + 1) as u32,
+            });
+            from_file += 1;
+            if out.len() >= 200 {
+                return Ok(out);
+            }
+            if from_file >= 3 {
+                break; // 每个源文件最多三条摘录
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn note_title_needle<'a>(title: &'a str, stem: &'a str) -> &'a str {
+    if title.is_empty() {
+        stem
+    } else {
+        title
+    }
+}
+
+fn line_links_to_file(
+    line: &str,
+    needles: &[&str],
+    target_key: &str,
+    root_key: &str,
+    from_file: &str,
+) -> bool {
+    let lower = line.to_ascii_lowercase();
+    for needle in needles {
+        if needle.is_empty() {
+            continue;
+        }
+        let n = needle.to_ascii_lowercase();
+        if lower.contains(&format!("[[{n}]]"))
+            || lower.contains(&format!("[[{n}|"))
+            || lower.contains(&format!("[[{n}#"))
+        {
+            return true;
+        }
+    }
+    if let Some(start) = line.find("](") {
+        if let Some(end) = line[start + 2..].find(')') {
+            let url = &line[start + 2..start + 2 + end];
+            let url_l = url.to_ascii_lowercase();
+            for needle in needles {
+                let n = needle.to_ascii_lowercase();
+                if !n.is_empty() && url_l.contains(&n) {
+                    return true;
+                }
+            }
+            if let Ok(abs) = resolve_link(root_key, from_file, url) {
+                return abs.eq_ignore_ascii_case(target_key);
+            }
+        }
+    }
+    false
+}
+
+fn resolve_link(root_key: &str, from_file: &str, url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.starts_with("http:") || url.starts_with("https:") || url.starts_with('#') {
+        return Err("skip".into());
+    }
+    let path = if Path::new(url).is_absolute() {
+        PathBuf::from(url)
+    } else {
+        let base = Path::new(from_file)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(root_key));
+        base.join(url)
+    };
+    canonical_key(path.to_str().unwrap_or(""))
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 在笔记目录里新建一篇空 Markdown，名字不和现有文件撞。
 pub fn create(root: &str) -> Result<String, String> {
     let root_key = canonical_key(root)?;
@@ -311,5 +446,23 @@ mod tests {
         assert!(err.is_err());
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn 反向链接能扫到wikilink与markdown链接() {
+        let d = std::env::temp_dir().join(format!("md_backlinks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("染色加工.md");
+        let hub = d.join("枢纽.md");
+        let hub2 = d.join("补充.md");
+        std::fs::write(&target, "# 染色加工\n\n正文\n").unwrap();
+        std::fs::write(&hub, "# 枢纽\n\n见 [[染色加工]] 与 [染色加工](染色加工.md)\n").unwrap();
+        std::fs::write(&hub2, "再次 [[染色加工|染整]]\n").unwrap();
+        let hits = find_backlinks(d.to_str().unwrap(), target.to_str().unwrap()).unwrap();
+        assert!(hits.len() >= 2, "hits={hits:?}");
+        assert!(hits.iter().any(|h| h.path.contains("枢纽")));
+        assert!(hits.iter().any(|h| h.excerpt.contains("染色加工") || h.excerpt.contains("染整")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

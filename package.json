@@ -1,7 +1,7 @@
 {
-  "name": "markeditor",
-  "version": "0.2.2",
-  "description": "Typora-style WYSIWYG Markdown editor with block-level virtualization, built with Tauri 2 + Rust + comrak.",
+  "name": "mo",
+  "version": "0.2.3",
+  "description": "墨 / Mo — Typora-style WYSIWYG Markdown editor with block-level virtualization, built with Tauri 2 + Rust + comrak.",
   "private": true,
   "type": "module",
   "license": "MIT",

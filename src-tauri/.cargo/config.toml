@@ -1,0 +1,6 @@
+# 仅 macOS：cargo run / tauri-dev 经 .app 启动，Dock 才能显示本地化名「墨」。
+[target.aarch64-apple-darwin]
+runner = ["scripts/run-macos-dev-app.sh"]
+
+[target.x86_64-apple-darwin]
+runner = ["scripts/run-macos-dev-app.sh"]

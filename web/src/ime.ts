@@ -8,6 +8,9 @@
  * 3. `keydown` 用 `e.isComposing || e.keyCode === 229` **双守卫**拦 Enter：
  *    组字期的 Enter 是"选词"，不是"换行"。`keyCode === 229` 是老 Safari /
  *    部分 Windows IME 不给 `isComposing` 时的回退路径。
+ *
+ * 预编辑：代理 textarea 透明看不见字，必须把 composition 串抛给渲染层画幽灵文本。
+ * compositionend 先 onCommit（由上层画 pending），再通知组字结束——避免确认瞬间闪空。
  */
 
 export type ImeOptions = {
@@ -15,40 +18,61 @@ export type ImeOptions = {
   onCommit: (value: string, selectionStart: number) => void
   /** 组字状态变化（UI 提示用）。 */
   onComposing?: (composing: boolean) => void
+  /**
+   * 预编辑更新。`text` 为空表示清空幽灵。
+   * `at` 是组字起点在 textarea.value 里的偏移（组字开始时记下，期间不变）。
+   */
+  onPreedit?: (text: string, at: number) => void
 }
 
 export class ImeGuard {
   private composing = false
+  /** 组字起点（compositionstart 时的 selectionStart）。 */
+  private composeAt = 0
+  /** 同一轮 compositionend 后浏览器常再冒泡 input，避免重复提交。 */
+  private suppressInput = false
 
   constructor(
     private ta: HTMLTextAreaElement,
     private opt: ImeOptions,
   ) {
-    ta.addEventListener('compositionstart', () => {
+    ta.addEventListener('compositionstart', (e) => {
       this.composing = true
+      this.suppressInput = false
+      this.composeAt = this.ta.selectionStart ?? 0
       this.opt.onComposing?.(true)
+      // 部分输入法首键不发 compositionupdate，立刻补一帧。
+      const text = (e as CompositionEvent).data ?? ''
+      if (text) this.opt.onPreedit?.(text, this.composeAt)
     })
 
-    ta.addEventListener('compositionupdate', () => {
-      // 预编辑文本由浏览器自己管，我们不碰 value。
+    ta.addEventListener('compositionupdate', (e) => {
+      const text = e.data ?? ''
+      this.opt.onPreedit?.(text, this.composeAt)
     })
 
     ta.addEventListener('compositionend', () => {
       this.composing = false
-      this.opt.onComposing?.(false)
-      // 组字期的 value 已经带上最终文字了，这时才允许提交。
+      // 先提交：上层把确认字画成 pending，再关组字态——中间不闪空。
+      this.suppressInput = true
       this.opt.onCommit(this.ta.value, this.ta.selectionStart ?? 0)
+      this.opt.onComposing?.(false)
+      queueMicrotask(() => {
+        this.suppressInput = false
+      })
     })
 
     ta.addEventListener('input', () => {
-      if (this.composing) return // 组字期：不提交、不回写
+      if (this.composing || this.suppressInput) return
       this.opt.onCommit(this.ta.value, this.ta.selectionStart ?? 0)
     })
 
     ta.addEventListener('keydown', (e) => {
+      // 组字期 Enter = 选词：阻止 textarea 默认插入换行，但不 stopPropagation，
+      // 让系统 IME 仍能确认候选（macOS / WebView2 均如此）。
       const composing = e.isComposing || e.keyCode === 229
       if (e.key === 'Enter' && composing) {
-        e.preventDefault() // 组字期的 Enter 是选词，不能变成换行
+        e.preventDefault()
         return
       }
     })
@@ -56,6 +80,10 @@ export class ImeGuard {
 
   get isComposing(): boolean {
     return this.composing
+  }
+
+  get composeStart(): number {
+    return this.composeAt
   }
 
   /**

@@ -34,14 +34,12 @@ export function createLibrary(h: Handlers) {
         <strong id="lib-title">全部笔记</strong>
         <button type="button" id="lib-new" class="lib-text">新建</button>
       </header>
-      <div id="lib-tags" class="lib-tags"></div>
       <div id="lib-cards"></div>
     </section>
   `
   const nav = el.querySelector<HTMLElement>('#lib-nav')!
   const title = el.querySelector<HTMLElement>('#lib-title')!
   const cards = el.querySelector<HTMLElement>('#lib-cards')!
-  const tagRow = el.querySelector<HTMLElement>('#lib-tags')!
   el.querySelector('#lib-new')!.addEventListener('click', () => h.onCreate())
 
   let notes: NoteCard[] = []
@@ -135,7 +133,6 @@ export function createLibrary(h: Handlers) {
     cards.replaceChildren()
     if (!root) {
       cards.innerHTML = ''
-      tagRow.replaceChildren()
       return
     }
     if (list.length === 0) {
@@ -148,13 +145,30 @@ export function createLibrary(h: Handlers) {
       const row = document.createElement('button')
       row.type = 'button'
       row.className = 'lib-card' + (note.path === active ? ' on' : '')
+      row.dataset.path = note.path
       const when = note.modified_ms ? fmt(note.modified_ms) : ''
-      row.innerHTML = `<span class="lib-card-title"></span><span class="lib-card-preview"></span><span class="lib-card-meta"></span>`
+      row.innerHTML = `<span class="lib-card-title"></span><span class="lib-card-preview"></span><span class="lib-card-tags"></span><span class="lib-card-meta"></span>`
       row.querySelector('.lib-card-title')!.textContent = note.title
       row.querySelector('.lib-card-preview')!.textContent = note.preview || '没有更多内容'
-      row.querySelector('.lib-card-meta')!.textContent = [note.tags.map((t) => `#${t}`).join(' '), when]
-        .filter(Boolean)
-        .join('  ·  ')
+      const tagsEl = row.querySelector('.lib-card-tags')!
+      const shown = note.tags.slice(0, 2)
+      if (shown.length === 0) {
+        tagsEl.remove()
+      } else {
+        for (const tag of shown) {
+          const chip = document.createElement('span')
+          chip.className = 'lib-card-tag'
+          chip.textContent = `#${tag}`
+          tagsEl.appendChild(chip)
+        }
+        if (note.tags.length > 2) {
+          const more = document.createElement('span')
+          more.className = 'lib-card-tag more'
+          more.textContent = `+${note.tags.length - 2}`
+          tagsEl.appendChild(more)
+        }
+      }
+      row.querySelector('.lib-card-meta')!.textContent = when
       const star = document.createElement('span')
       star.className = 'lib-star' + (note.starred ? ' on' : '')
       star.textContent = note.starred ? '★' : '☆'
@@ -167,40 +181,6 @@ export function createLibrary(h: Handlers) {
       row.onclick = () => h.onOpen(note.path)
       cards.appendChild(row)
     }
-    paintTags()
-  }
-
-  const paintTags = () => {
-    tagRow.replaceChildren()
-    const cur = notes.find((n) => n.path === active)
-    if (!cur) {
-      tagRow.hidden = true
-      return
-    }
-    tagRow.hidden = false
-    const label = document.createElement('span')
-    label.className = 'lib-tag-label'
-    label.textContent = '这篇的标签'
-    tagRow.appendChild(label)
-    for (const tag of cur.tags) {
-      const chip = document.createElement('button')
-      chip.type = 'button'
-      chip.className = 'lib-chip'
-      chip.textContent = `#${tag} ×`
-      chip.onclick = () => h.onTags(cur, cur.tags.filter((t) => t !== tag))
-      tagRow.appendChild(chip)
-    }
-    const input = document.createElement('input')
-    input.className = 'lib-tag-input'
-    input.placeholder = '加标签'
-    input.onkeydown = (e) => {
-      if (e.key !== 'Enter') return
-      const tag = input.value.trim().replace(/^#/, '')
-      if (!tag) return
-      e.preventDefault()
-      h.onTags(cur, [...cur.tags, tag])
-    }
-    tagRow.appendChild(input)
   }
 
   const setFilter = (next: LibraryFilter) => {
@@ -227,6 +207,9 @@ export function createLibrary(h: Handlers) {
     },
     getNotes(): NoteCard[] {
       return notes
+    },
+    findByPath(path: string): NoteCard | null {
+      return notes.find((n) => n.path === path) ?? null
     },
   }
 }

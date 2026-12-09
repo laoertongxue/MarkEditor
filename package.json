@@ -1,6 +1,6 @@
 {
   "name": "mo",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "墨 / Mo — Typora-style WYSIWYG Markdown editor with block-level virtualization, built with Tauri 2 + Rust + comrak.",
   "private": true,
   "type": "module",

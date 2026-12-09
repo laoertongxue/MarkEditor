@@ -388,6 +388,82 @@ impl Editor {
         Some(self.block_of(d.start))
     }
 
+    /// 刮掉文末 Enter 用来占住空段的 ZWSP，避免写进磁盘。
+    ///
+    /// 只删「整块只是 ZWSP」的占位（正文里粘贴的 ZWSP 保留）。
+    /// 尽量改写 undo/redo 偏移；对不上时再清空，避免保存后整段历史丢失。
+    pub fn scrub_zwsp_placeholders(&mut self) -> bool {
+        if !self.doc.text().contains('\u{200b}') {
+            return false;
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut only_last = true;
+        let last_i = self.index.blocks.len().saturating_sub(1);
+        for (i, b) in self.index.blocks.iter().enumerate() {
+            let src = b.source(&self.doc);
+            // Enter 占位：块源码就是一个 ZWSP（偶带块尾换行）。
+            let zwsp_only = matches!(src, "\u{200b}" | "\u{200b}\n" | "\u{200b}\r\n");
+            if !zwsp_only {
+                continue;
+            }
+            if i != last_i {
+                only_last = false;
+            }
+            if let Some(rel) = src.find('\u{200b}') {
+                let a = b.start_byte + rel;
+                spans.push((a, a + '\u{200b}'.len_utf8()));
+            }
+        }
+        if spans.is_empty() {
+            return false;
+        }
+        spans.sort_by_key(|(a, _)| *a);
+        if !Self::rewrite_history_for_scrub(&mut self.undo, &spans)
+            || !Self::rewrite_history_for_scrub(&mut self.redo, &spans)
+        {
+            self.undo.clear();
+            self.redo.clear();
+        }
+        for (start, end) in spans.iter().copied().rev() {
+            self.doc.replace(start..end, "");
+        }
+        // 常见路径：只刮掉最后一个占位块 → 弹掉末块即可，免整篇重索引。
+        if only_last && spans.len() == 1 && !self.index.blocks.is_empty() {
+            self.index.blocks.pop();
+        } else {
+            self.index = BlockIndex::build(&self.doc);
+            self.defs = DocDefs::scan(self.doc.text());
+        }
+        true
+    }
+
+    /// 按即将删除的字节区间改写撤销记录。失败返回 false → 调用方清空栈。
+    ///
+    /// 更早的栈帧坐标不是「当前文档」坐标，不能按 span∩inserted 硬切；
+    /// 只做两件事：1) 从 inserted/removed 去掉 U+200B；2) 起点落在删段之后的变更左移。
+    fn rewrite_history_for_scrub(stack: &mut [Change], spans: &[(usize, usize)]) -> bool {
+        for ch in stack.iter_mut() {
+            if ch.inserted.contains('\u{200b}') {
+                ch.inserted = ch.inserted.replace('\u{200b}', "");
+            }
+            if ch.removed.contains('\u{200b}') {
+                ch.removed = ch.removed.replace('\u{200b}', "");
+            }
+        }
+        for &(s, e) in spans.iter().rev() {
+            let len = e - s;
+            for ch in stack.iter_mut() {
+                if ch.start >= e {
+                    ch.start -= len;
+                } else if ch.start >= s {
+                    // 变更起点落在被刮掉的占位上 —— 无法安全改写。
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     // ---------- 内部 ----------
 
     /// 应用一次字节区间变更，并重算块结构。
@@ -1840,6 +1916,22 @@ mod tests {
         assert_eq!(e.doc.text(), "A\r\nB\r\n");
     }
 
+    /// 文末插入 `\n\n` 不会产生新块（尾巴空行被丢掉）；要占住新段得有可见字符。
+    #[test]
+    fn 文末双换行需占位才成新段() {
+        let mut bare = Editor::new("hi");
+        let out = bare.edit(2, 2, "\n\n");
+        assert_eq!(bare.doc.text(), "hi\n\n");
+        assert_eq!(bare.index.blocks.len(), 1, "裸 \\n\\n 不产生新块");
+        assert_eq!(out.caret_block, 0);
+
+        let mut held = Editor::new("hi");
+        let out = held.edit(2, 2, "\n\n\u{200b}");
+        assert_eq!(held.index.blocks.len(), 2, "ZWSP 占住新段");
+        assert_eq!(out.caret_block, 1);
+        assert_eq!(out.caret_source, "\u{200b}");
+    }
+
     #[test]
     fn 编辑会报告UTF16长度变化() {
         // 前端靠这个值把"窗口之外的块"的全局 UTF-16 起点平移。
@@ -1848,6 +1940,59 @@ mod tests {
         assert_eq!(e.edit(0, 0, "中").u16_delta, 1); // 1 个 UTF-16 unit
         assert_eq!(e.edit(0, 0, "😀").u16_delta, 2); // 代理对占 2 个 unit
         assert_eq!(e.edit(0, 3, "").u16_delta, -3); // 删掉 "中😀x" 之外的部分
+    }
+
+    #[test]
+    fn 保存前刮掉换行占位ZWSP() {
+        let mut e = Editor::new("hi");
+        e.edit(2, 2, "\n\n\u{200b}");
+        assert!(e.can_undo());
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "hi\n\n");
+        assert!(!e.doc.text().contains('\u{200b}'));
+        assert_eq!(e.index.blocks.len(), 1);
+        // 改写栈后仍可撤销回刮前的上一步语义（去掉换行占位）。
+        assert!(e.can_undo());
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hi");
+        assert!(!e.scrub_zwsp_placeholders());
+    }
+
+    #[test]
+    fn 刮ZWSP只动占位块保留正文零宽() {
+        let mut e = Editor::new("a\u{200b}b");
+        e.edit(
+            e.doc.text().encode_utf16().count() as u32,
+            e.doc.text().encode_utf16().count() as u32,
+            "\n\n\u{200b}",
+        );
+        assert!(e.doc.text().contains('\u{200b}'));
+        assert!(e.scrub_zwsp_placeholders());
+        assert!(
+            e.doc.text().contains('\u{200b}'),
+            "正文里的 ZWSP 应保留：{:?}",
+            e.doc.text()
+        );
+        assert!(
+            !e.doc.text().ends_with('\u{200b}'),
+            "文末占位应去掉：{:?}",
+            e.doc.text()
+        );
+        assert!(e.can_undo());
+    }
+
+    #[test]
+    fn 刮ZWSP后仍能撤销中间插入() {
+        let mut e = Editor::new("hello");
+        e.edit(5, 5, "\n\n\u{200b}");
+        e.edit(5, 5, "!");
+        assert_eq!(e.doc.text(), "hello!\n\n\u{200b}");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "hello!\n\n");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hello\n\n");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hello");
     }
 
     #[test]
@@ -1860,7 +2005,9 @@ mod tests {
         assert_eq!(out.caret_u16, 5);
     }
 
-    fn matches_rebuild(e: &Editor) {
+    
+
+fn matches_rebuild(e: &Editor) {
         let fresh = Document::new(e.doc.text());
         assert_eq!(e.doc.line_count(), fresh.line_count(), "{:?}", e.doc.text());
         for i in 1..=e.doc.line_count() {

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
-use app::files::{canonical_key, DocMeta, DocSession};
+use app::files::{canonical_key, DocMeta, DocSession, SaveOut};
 use app::history;
 use app::media::SavedImage;
 use app::outline::OutlineItem;
@@ -470,18 +470,19 @@ fn footnote_block(
     })?)
 }
 
-/// **保存**：原样写回磁盘（Model B）。
-///
-/// 返回写到的路径（另存为后是新的路径）。
+/// **保存**：原样写回磁盘（Model B）；落盘前刮掉 Enter 占位 ZWSP。
 #[tauri::command]
-fn save_document(tab: String, state: tauri::State<AppState>) -> Result<String, String> {
+fn save_document(tab: String, state: tauri::State<AppState>) -> Result<SaveOut, String> {
     let path = with_doc(&state, &tab, |s| Ok::<String, String>(s.path.clone()))??;
     if !path.is_empty() {
         let _ = history::snapshot_before_save(&path, "save");
     }
     with_doc(&state, &tab, |s| {
-        s.save()?;
-        Ok(s.path.clone())
+        let scrubbed = s.save()?;
+        Ok(SaveOut {
+            path: s.path.clone(),
+            scrubbed,
+        })
     })?
 }
 
@@ -491,7 +492,7 @@ async fn save_document_as(
     app: tauri::AppHandle,
     tab: String,
     state: tauri::State<'_, AppState>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<SaveOut>, String> {
     let (default_name, current) = with_doc(&state, &tab, |s| {
         let name = if s.path.is_empty() {
             "未命名.md".to_string()
@@ -527,11 +528,14 @@ async fn save_document_as(
     if Path::new(&key).exists() {
         let _ = history::snapshot_before_save(&key, "save-as");
     }
-    let saved = with_doc(&state, &tab, |s| {
-        s.save_as(&key)?;
-        Ok::<String, String>(s.path.clone())
+    let out = with_doc(&state, &tab, |s| {
+        let scrubbed = s.save_as(&key)?;
+        Ok::<SaveOut, String>(SaveOut {
+            path: s.path.clone(),
+            scrubbed,
+        })
     })??;
-    Ok(Some(saved))
+    Ok(Some(out))
 }
 
 /// 重命名当前文档（同目录改文件名；内容与授权一并迁移）。

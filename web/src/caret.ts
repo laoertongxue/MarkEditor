@@ -333,6 +333,19 @@ export function caretRect(
     return null
   }
 
+  // 节点末尾：前一字右缘免改 DOM；探针只在前一字不可用时用。
+  const endOfNode =
+    pos.node.nodeType === Node.TEXT_NODE &&
+    pos.off >= pos.node.data.length &&
+    pos.off > 0
+
+  if (endOfNode) {
+    const prev = fromPrevChar()
+    if (prev) return prev
+    const zw = fromZwsp()
+    if (zw) return zw
+  }
+
   const range = document.createRange()
   try {
     range.setStart(pos.node, pos.off)
@@ -345,25 +358,14 @@ export function caretRect(
     const rs = range.getClientRects()
     if (rs.length) rect = rs[0]
   }
-  // WebKit 折叠 Range 带着字宽 → 叠在字形上。优先零宽探针，其次前一字右缘。
+  // WebKit 折叠 Range 带着字宽 → 叠在字形上：先前一字，再探针。
   if (rect && rect.width > 0.5) {
-    const zw = fromZwsp()
-    if (zw) return zw
     const prev = fromPrevChar()
     if (prev) return prev
+    const zw = fromZwsp()
+    if (zw) return zw
     const atStart = pos.node.nodeType === Node.TEXT_NODE && pos.off === 0
     return new DOMRect(atStart ? rect.left : rect.right, rect.top, 0, rect.height)
-  }
-  // 节点末尾即使 width≈0，CJK 仍可能偏左：再用探针钉死。
-  if (
-    pos.node.nodeType === Node.TEXT_NODE &&
-    pos.off >= pos.node.data.length &&
-    pos.off > 0
-  ) {
-    const zw = fromZwsp()
-    if (zw) return zw
-    const prev = fromPrevChar()
-    if (prev) return prev
   }
   return rect
 }

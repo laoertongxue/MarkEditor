@@ -20,6 +20,7 @@ import {
   normToRaw,
   rawToNorm,
 } from './proxy'
+import { isEnterKey } from './ime'
 import {
   caretRect,
   deepestSrcEl,
@@ -80,6 +81,12 @@ type DocMeta = {
   byte_len: number
   block_count: number
   blocks: BlockMeta[]
+}
+
+/** Rust 侧 `app::files::SaveOut`：落盘路径 + 是否刮掉了 Enter 占位 ZWSP。 */
+type SaveOut = {
+  path: string
+  scrubbed: boolean
 }
 
 /** Rust 侧 `doc::edit::EditOut` 的前端镜像。 */
@@ -563,6 +570,7 @@ const proxy = new Proxy(overlay, {
     void refreshWikilinkMenu(value, caret)
   },
   onKey: (e) => onKey(e),
+  onEnter: (shift) => handleEnter(shift),
   onSelection: () => {
     // 组字期 textarea 选区含预编辑长度，不能用来推文档 caret。
     if (proxy.ime.isComposing) {
@@ -599,6 +607,13 @@ srcMode.spellcheck = prefs.spellcheck
 // --- 打开 ---------------------------------------------------------------
 
 async function main() {
+  // macOS WKWebView：代理 opacity:0 压 CJK 方块光标；WebView2 不加，避免候选窗错位。
+  {
+    const ua = navigator.userAgent
+    if (/AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg\//i.test(ua)) {
+      document.documentElement.classList.add('md-webkit')
+    }
+  }
   settings = await invoke<Settings>('load_settings')
   applySettings()
 
@@ -784,7 +799,14 @@ async function main() {
   }
   renderStats()
 
-  // ?selftest=1 → M2 验收：IME 6/6 + caret 往返 + 按键上屏
+  // ?selftest / ?diag：验收脚本可直接触发段落换行（生产路径不挂全局）。
+  if (params.has('selftest') || params.has('diag') || params.has('verify')) {
+    ;(window as unknown as { __mdHandleEnter: (shift?: boolean) => boolean }).__mdHandleEnter = (
+      shift = false,
+    ) => handleEnter(!!shift)
+  }
+
+  // ?selftest=1 → M2 验收：IME 6/6 + caret 往返 + 按键上屏 + Enter/ZWSP
   if (params.has('selftest')) {
     try {
       const r = await runSelfTest()
@@ -1024,7 +1046,9 @@ async function saveTab(t: Tab): Promise<boolean> {
     return doSaveAs()
   }
   try {
-    await invoke<string>('save_document', { tab: t.id })
+    // 与 loadSourcePane 一样：先等编辑队列，避免 Enter 未落盘就保存。
+    await editTail.get(t.id)
+    const out = await invoke<SaveOut>('save_document', { tab: t.id })
     t.dirty = false
     t.savedAt = Date.now()
     if (t.id === curId) {
@@ -1032,6 +1056,7 @@ async function saveTab(t: Tab): Promise<boolean> {
       lastSavedAt = t.savedAt
       updateTitle()
     }
+    if (out.scrubbed) await resyncAfterScrub(t)
     renderTabBar()
     void refreshLibrary()
     if (!autoSyncing && settings.sync.enabled && settings.sync.auto) {
@@ -1929,6 +1954,7 @@ function wireInput() {
   })
 
   // 虚拟滚动会重挂块 → 新挂的块也得标一次专注；启动时的缩放也在这里恢复。
+  // 只看 #content 的直接子节点（块挂载）；零宽探针在块内部，不会进这里。
   const contentEl = document.getElementById('content')
   if (contentEl) {
     new MutationObserver(() => {
@@ -1937,6 +1963,27 @@ function wireInput() {
     }).observe(contentEl, { childList: true })
   }
   if (viewZoom !== 1) void applyZoom(viewZoom)
+
+  // Enter 文档级兜底：焦点偶尔不在 1px proxy 上时，textarea 监听收不到 Return。
+  // 焦点已在 proxy 时绝不再处理——否则会与 textarea keydown 各插一次 `\n\n`。
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (!isEnterKey(e) || e.ctrlKey || e.metaKey || e.altKey) return
+      if (viewMode === 'source' || readOnly || proxy.ime.isComposing) return
+      const ae = document.activeElement as HTMLElement | null
+      if (ae === proxy.ta) return
+      if (ae) {
+        const tag = ae.tagName
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return
+        if (ae.isContentEditable) return
+        if (!content.contains(ae) && ae !== document.body && ae !== document.documentElement) return
+      }
+      proxy.ta.focus({ preventScroll: true })
+      if (handleEnter(e.shiftKey)) e.preventDefault()
+    },
+    true,
+  )
 
   // 保存/打开的快捷键放**文档级**：代理 textarea 未必有焦点（刚打开文件时），
   // 而这两个键又不需要光标位置。Ctrl+Z/Y 仍然只在 textarea 上（要作用于编辑历史）。
@@ -2091,6 +2138,7 @@ async function activateBlock(
   // `focus=false`：查找面板在用的时候**不能抢焦点** ——
   // 焦点一走，用户接着打的字就打到文档里去了（查找框里打字却改到了正文）。
   if (focus) proxy.ta.focus({ preventScroll: true })
+  applyFocusMark()
   drawCaret()
   updateDirtyUI()
 }
@@ -2369,7 +2417,13 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   // 下一笔队列里的编辑会自己把这块拉齐。
   if (expectInput === undefined || proxy.ta.value === expectInput) {
     proxy.ime.writeBack(activeNorm)
-    proxy.ta.setSelectionRange(rawToNorm(activeRaw, caretRaw), rawToNorm(activeRaw, caretRaw))
+    // 文末 Enter 用 ZWSP 占住的空段：选中它，下一键直接替换，不留幽灵字符。
+    if (activeNorm === '\u200b') {
+      proxy.ta.setSelectionRange(0, 1)
+    } else {
+      const at = rawToNorm(activeRaw, caretRaw)
+      proxy.ta.setSelectionRange(at, at)
+    }
   }
   if (!deferDom) {
     paintBaseRaw = activeRaw
@@ -2379,6 +2433,7 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
       setPendingFromCommit(proxy.ta.value)
     }
   }
+  applyFocusMark()
   drawCaret()
   updateDirtyUI()
   scheduleDocInfo()
@@ -2609,25 +2664,16 @@ function onKey(e: KeyboardEvent): boolean {
     spanSel &&
     !mod &&
     !e.altKey &&
-    (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter')
+    (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || isEnterKey(e))
   ) {
-    const text = e.key === 'Enter' ? '\n' : e.key.length === 1 ? e.key : ''
+    const text = isEnterKey(e) ? '\n' : e.key.length === 1 ? e.key : ''
     void replaceSpan(text)
     return true
   }
-  // 列表续写：非组字 Enter。组字 Enter 由 ImeGuard preventDefault（选词，不换行）。
-  if (
-    e.key === 'Enter' &&
-    !e.shiftKey &&
-    !mod &&
-    !e.altKey &&
-    viewMode !== 'source' &&
-    !wholeDoc &&
-    activeBlock >= 0 &&
-    !proxy.ime.isComposing &&
-    e.keyCode !== 229
-  ) {
-    if (applyListEnter()) return true
+  // Enter：非组字。组字 Enter 由 ImeGuard preventDefault（选词，不换行）。
+  // 用 isEnterKey（看 code）——WebKit+IME 下 e.key 常不是 'Enter'。
+  if (isEnterKey(e) && !mod && !e.altKey && !proxy.ime.isComposing) {
+    if (handleEnter(e.shiftKey)) return true
   }
   if (!mod && !e.altKey && handleSlashKey(e)) return true
   if (!mod && !e.altKey && handleWikilinkKey(e)) return true
@@ -2656,19 +2702,87 @@ function onKey(e: KeyboardEvent): boolean {
   return false
 }
 
+/** 同一按键 keydown+beforeinput 可能各来一次，避免插入两遍。 */
+let enterGuardUntil = 0
+
+/**
+ * Enter 换行（keydown / beforeinput 共用）。
+ * 列表续写优先；否则段落拆段 `\n\n`；Shift → 硬换行 `\\\n`。
+ * 代码/表等块返回 false，交给 textarea 默认软换行。
+ */
+function handleEnter(shift: boolean): boolean {
+  if (viewMode === 'source' || readOnly) return false
+  if (proxy.ime.isComposing) return false
+  const now = performance.now()
+  if (now < enterGuardUntil) return true
+  let handled = false
+  if (shift) handled = applyHardBreakEnter()
+  else if (!wholeDoc && activeBlock >= 0 && applyListEnter()) handled = true
+  else handled = applyParagraphEnter()
+  if (handled) enterGuardUntil = now + 50
+  return handled
+}
+
 /** 列表项内 Enter → 同级续写或空项退出；成功则已提交编辑。 */
 function applyListEnter(): boolean {
   const caret = proxy.ta.selectionStart ?? 0
   if (proxy.ta.selectionEnd !== caret) return false
   const fix = tryListEnter(proxy.ta.value, caret)
   if (!fix) return false
-  proxy.setValue(fix.value, fix.sel)
+  return commitBlockValue(fix.value, fix.sel)
+}
+
+/** 代码/表/原样 HTML/列表块不走段落拆段，交给 textarea 默认 `\n`。 */
+function enterKeepsSoftNewline(): boolean {
+  if (wholeDoc || activeBlock < 0) return false
+  const meta = blockMeta(curId, activeBlock)
+  if (!meta) return false
+  return (
+    meta.kind === KIND.CODE ||
+    meta.kind === KIND.LIST ||
+    meta.kind === KIND.TABLE ||
+    meta.kind === KIND.HTML
+  )
+}
+
+/** 代理框写值并入队编辑（段落 Enter / 硬换行 / 列表续写共用）。 */
+function commitBlockValue(value: string, sel: number, pending = false): boolean {
+  proxy.setValue(value, sel)
+  if (pending) setPendingFromCommit(value)
   const tab = tid()
   const block = activeBlock
   const whole = wholeDoc
   const t0 = performance.now()
-  lastEdit = enqueueTabEdit(tab, () => commitInput(tab, block, whole, fix.value, t0))
+  lastEdit = enqueueTabEdit(tab, () => commitInput(tab, block, whole, value, t0))
   return true
+}
+
+/** 段落/标题等 Enter → 插入空行拆成新段（所见即所得换行）。 */
+function applyParagraphEnter(): boolean {
+  if (enterKeepsSoftNewline()) return false
+  const caret = proxy.ta.selectionStart ?? 0
+  const end = proxy.ta.selectionEnd ?? caret
+  const norm = proxy.ta.value
+  const after = norm.slice(end)
+  // 光标后只剩空白时也要 ZWSP 占住新段（`hello|   ` → 否则 `\n\n   ` 仍是 1 块）。
+  // 空白留在旧段末尾，避免丢字符，也避免 ZWSP 块变成 `\u{200b}   ` 刮不掉。
+  const onlyWs = after.trim() === ''
+  const br = onlyWs ? '\n\n\u200b' : '\n\n'
+  const value = onlyWs
+    ? norm.slice(0, caret) + after + br
+    : norm.slice(0, caret) + br + after
+  const sel = onlyWs ? caret + after.length + br.length : caret + br.length
+  return commitBlockValue(value, sel, true)
+}
+
+/** Shift+Enter → CommonMark 硬换行（渲染为 <br>）。 */
+function applyHardBreakEnter(): boolean {
+  if (enterKeepsSoftNewline()) return false
+  const caret = proxy.ta.selectionStart ?? 0
+  const end = proxy.ta.selectionEnd ?? caret
+  const norm = proxy.ta.value
+  const value = norm.slice(0, caret) + '\\\n' + norm.slice(end)
+  return commitBlockValue(value, caret + 2)
 }
 
 async function doUndo() {
@@ -2886,7 +3000,6 @@ function revealNodes(raw: string, visible: string): Node[] {
 
 /** 画光标，并把代理 textarea 挪到光标处（IME 候选窗的锚点）。 */
 function drawCaret() {
-  applyFocusMark()
   const blk = v?.nodeAt(activeBlock)
   if (!blk || wholeDoc) {
     clearInlineReveal()
@@ -2912,9 +3025,11 @@ function drawCaret() {
     return
   }
   const host = overlay.getBoundingClientRect()
-  const left = rect.left - host.left
+  // 插入点在 rect.left；毛笔从这里向右铺，只留 1px 气口。
+  const gap = 1
+  const left = rect.left - host.left + gap
   const top = rect.top - host.top
-  const height = rect.height || 16
+  const height = Math.max(rect.height || 16, 14)
 
   // 待落盘实心字 + 组字幽灵：贴在插入点；光标画在文字**右侧**（不能叠在首字上）。
   if (overlayPaint) {
@@ -2943,7 +3058,8 @@ function drawCaret() {
     caretEl.style.top = `${top}px`
     caretEl.style.height = `${height}px`
     proxy.ta.style.width = '1px'
-    proxy.place(rect, host)
+    // 与毛笔同锚，避免原生方块光标偏到末字上
+    proxy.place(new DOMRect(rect.left + gap, rect.top, 1, height), host)
   }
 
   // 定位偏差：代理 textarea vs 渲染层 caret（组字期比的是末尾锚点）。
@@ -3072,8 +3188,10 @@ async function doSaveAs(): Promise<boolean> {
   const t = cur()
   if (!t) return false
   try {
-    const p = await invoke<string | null>('save_document_as', { tab: t.id })
-    if (!p) return false
+    await editTail.get(t.id)
+    const out = await invoke<SaveOut | null>('save_document_as', { tab: t.id })
+    if (!out) return false
+    const p = out.path
     const oldPath = t.path
     t.path = p
     if (oldPath && oldPath !== p) delete readingViews[oldPath]
@@ -3085,6 +3203,7 @@ async function doSaveAs(): Promise<boolean> {
     t.savedAt = Date.now()
     lastSavedAt = t.savedAt
     updateTitle()
+    if (out.scrubbed) await resyncAfterScrub(t)
     renderTabBar()
     renderStats(`已另存为 · ${p}`)
     rememberRecent(p)
@@ -3093,6 +3212,59 @@ async function doSaveAs(): Promise<boolean> {
     renderStats(`另存为失败：${String(e)}`)
     return false
   }
+}
+
+/** 保存刮掉 ZWSP 后：任意标签都刷新块表；当前标签再对齐光标。 */
+async function resyncAfterScrub(t: Tab): Promise<void> {
+  t.fullRaw = ''
+  const meta = await invoke<DocMeta>('doc_meta', { tab: t.id })
+  t.blocks = meta.blocks
+  t.byteLen = meta.byte_len
+  if (t.id !== curId) {
+    if (meta.block_count === 0) {
+      t.activeBlock = -1
+      t.activeRaw = ''
+      t.activeNorm = ''
+      t.caretRaw = 0
+      return
+    }
+    let idx = t.activeBlock
+    if (idx < 0 || idx >= meta.block_count) idx = meta.block_count - 1
+    const src = await invoke<string | null>('get_block_source', { tab: t.id, index: idx })
+    if (src === null) {
+      t.activeBlock = -1
+      t.activeRaw = ''
+      t.activeNorm = ''
+      t.caretRaw = 0
+      return
+    }
+    t.activeBlock = idx
+    t.activeRaw = src
+    t.activeNorm = normalizeSource(src)
+    t.caretRaw = Math.min(t.caretRaw, src.length)
+    return
+  }
+  v.setBlocks(meta.blocks)
+  await v.whenSettled()
+  if (meta.block_count === 0) {
+    activeBlock = -1
+    activeRaw = ''
+    activeNorm = ''
+    caretRaw = 0
+    paintBaseRaw = ''
+    t.activeBlock = -1
+    t.activeRaw = ''
+    t.activeNorm = ''
+    t.caretRaw = 0
+    applyFocusMark()
+    drawCaret()
+    return
+  }
+  let idx = activeBlock
+  if (idx < 0 || idx >= meta.block_count) idx = meta.block_count - 1
+  const src = await invoke<string | null>('get_block_source', { tab: t.id, index: idx })
+  if (src === null) return
+  await activateBlock(idx, src, Math.min(caretRaw, src.length))
 }
 
 async function revealInFinder(): Promise<void> {
@@ -4268,19 +4440,30 @@ let readOnly = false
 /**
  * 专注模式：只亮当前块，其余压暗。
  *
- * 挂在 `drawCaret`（光标一动就重画）和块容器的 MutationObserver 上
- * （虚拟滚动会重挂块，新挂的块也得标一次）。
+ * 在 `activateBlock` / `applyEdit` / 切换专注 / 虚拟滚动重挂时调用——
+ * 不进 `drawCaret`（按键热路径）。块未变时不扫 DOM；chip 文案只在开关变化时写。
  */
+let focusPaintBlock = -2
+let focusPaintOn = false
+let focusChipOn: boolean | null = null
 function applyFocusMark(): void {
   const root = document.getElementById('content')
   if (!root) return
   root.classList.toggle('focus-mode', focusMode)
-  if (ui.statusFocus) {
+  if (ui.statusFocus && focusChipOn !== focusMode) {
     ui.statusFocus.classList.toggle('on', focusMode)
     ui.statusFocus.textContent = focusMode ? '专注模式：开' : '专注模式：关'
+    focusChipOn = focusMode
+  }
+  const want = focusMode && !wholeDoc ? activeBlock : -1
+  const next = want >= 0 ? (v?.nodeAt(want) ?? null) : null
+  if (focusPaintOn === focusMode && focusPaintBlock === want && (!next || next.classList.contains('focus'))) {
+    return
   }
   for (const el of root.querySelectorAll<HTMLElement>('.blk.focus')) el.classList.remove('focus')
-  if (focusMode && !wholeDoc) v?.nodeAt(activeBlock)?.classList.add('focus')
+  if (next) next.classList.add('focus')
+  focusPaintOn = focusMode
+  focusPaintBlock = want
 }
 
 function toggleFocusMode(): void {
@@ -5180,23 +5363,36 @@ async function runSelfTest(): Promise<string> {
     `value=${JSON.stringify(vAfterWrite.slice(0, 12))}`,
   )
 
-  // --- T2 组字期间 Enter 被拦截（isComposing 守卫）---
+  // --- T2 组字期间 Enter 被拦截（靠 this.composing，须先 compositionstart）---
+  ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
   const kd2 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
   Object.defineProperty(kd2, 'isComposing', { value: true })
   ta.dispatchEvent(kd2)
   assert('T2 组字期间 Enter 被拦截', kd2.defaultPrevented)
+  ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }))
+  await Promise.resolve()
 
-  // --- T3 keyCode 229 回退路径 ---
+  // --- T3 裸 keyCode 229 / 假 isComposing 不拦 ---
   const kd3 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
   Object.defineProperty(kd3, 'keyCode', { value: 229 })
-  Object.defineProperty(kd3, 'isComposing', { value: false })
+  Object.defineProperty(kd3, 'isComposing', { value: true })
   ta.dispatchEvent(kd3)
-  assert('T3 keyCode===229 也能拦截 Enter', kd3.defaultPrevented)
+  assert('T3 无 composition 会话时不拦截 Enter（即使 isComposing/229）', !kd3.defaultPrevented)
 
   // --- T4 非组字状态 Enter 不被拦截 ---
   const kd4 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
   ta.dispatchEvent(kd4)
   assert('T4 非组字状态 Enter 不被拦截', !kd4.defaultPrevented)
+
+  // --- T4c 组字态下即使 isComposing=false 也拦截（靠 this.composing）---
+  ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+  const kd4c = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+  Object.defineProperty(kd4c, 'keyCode', { value: 229 })
+  Object.defineProperty(kd4c, 'isComposing', { value: false })
+  ta.dispatchEvent(kd4c)
+  assert('T4c 组字态 Enter 被拦截（this.composing）', kd4c.defaultPrevented)
+  ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }))
+  await Promise.resolve()
 
   // --- T4b 组字预编辑幽灵：update 出现；value 未变时 end 后应清空（无 pending）---
   paintBaseRaw = activeRaw
@@ -5219,6 +5415,107 @@ async function runSelfTest(): Promise<string> {
     caretDev.dx < 1 && caretDev.dy < 1,
     `dx=${caretDev.dx.toFixed(2)} dy=${caretDev.dy.toFixed(2)}`,
   )
+
+  // --- T6 文末 Enter：ZWSP 占住新段；下一键盖掉；Shift+Enter 硬换行不拆段 ---
+  // 在临时标签上跑，结束即关，不改用户当前文档。
+  {
+    const homeId = tid()
+    const seed = 'hi'
+    await newDoc()
+    const tab = tid()
+    beginEmptyEdit()
+    const wipe = await invoke<EditOut>('edit', { tab, start: 0, end: 0, text: seed })
+    applyEdit(wipe, false, tab)
+    await v.whenSettled()
+    const src0 = await invoke<string | null>('get_block_source', { tab, index: 0 })
+    if (src0 !== null) await activateBlock(0, src0, src0.length)
+    const blocksBeforeEnter = v.metaCount()
+    const entered = handleEnter(false)
+    await lastEdit
+    await v.whenSettled()
+    const afterEnter = await invoke<string>('get_document_text', { tab })
+    const blocksAfterEnter = v.metaCount()
+    assert(
+      'T6a 文末 Enter 产生新段（ZWSP 占位）',
+      entered &&
+        blocksAfterEnter === blocksBeforeEnter + 1 &&
+        afterEnter.endsWith('\u200b') &&
+        afterEnter.includes('\n\n'),
+      `entered=${entered} blocks ${blocksBeforeEnter}→${blocksAfterEnter} text=${JSON.stringify(afterEnter.slice(-8))}`,
+    )
+    if (activeNorm === '\u200b' || proxy.ta.value === '\u200b') {
+      proxy.setValue('x', 1)
+      const t0 = performance.now()
+      lastEdit = enqueueTabEdit(tab, () => commitInput(tab, activeBlock, wholeDoc, 'x', t0))
+      await lastEdit
+    }
+    const afterType = await invoke<string>('get_document_text', { tab })
+    assert(
+      'T6b 下一键盖掉 ZWSP',
+      !afterType.includes('\u200b') && afterType.includes('x'),
+      `text=${JSON.stringify(afterType)}`,
+    )
+    const srcHard = await invoke<string | null>('get_block_source', { tab, index: activeBlock })
+    if (srcHard !== null) await activateBlock(activeBlock, srcHard, srcHard.length)
+    const blocksBeforeHard = v.metaCount()
+    const hard = handleEnter(true)
+    await lastEdit
+    await v.whenSettled()
+    const afterHard = await invoke<string>('get_document_text', { tab })
+    assert(
+      'T6c Shift+Enter 硬换行不拆段',
+      hard && v.metaCount() === blocksBeforeHard && afterHard.includes('\\\n'),
+      `hard=${hard} blocks ${blocksBeforeHard}→${v.metaCount()} text=${JSON.stringify(afterHard.slice(-12))}`,
+    )
+    // T6d：光标在尾随空格前 Enter → 仍要新段（空白留在旧段）。
+    {
+      const spaced = 'hello   '
+      const fullNow = await invoke<string>('get_document_text', { tab })
+      const reset = await invoke<EditOut>('edit', {
+        tab,
+        start: 0,
+        end: fullNow.length,
+        text: spaced,
+      })
+      applyEdit(reset, false, tab)
+      await v.whenSettled()
+      const srcSp = await invoke<string | null>('get_block_source', { tab, index: 0 })
+      if (srcSp !== null) await activateBlock(0, srcSp, 5) // 在 'o' 后、空格前
+      // 代理框选区与 caret 对齐到 5。
+      proxy.setValue(spaced, 5)
+      const beforeSp = v.metaCount()
+      const enteredSp = handleEnter(false)
+      await lastEdit
+      await v.whenSettled()
+      const afterSp = await invoke<string>('get_document_text', { tab })
+      assert(
+        'T6d 尾随空格前 Enter 仍出新段',
+        enteredSp &&
+          v.metaCount() === beforeSp + 1 &&
+          afterSp.endsWith('\u200b') &&
+          afterSp.startsWith('hello   '),
+        `entered=${enteredSp} blocks ${beforeSp}→${v.metaCount()} text=${JSON.stringify(afterSp)}`,
+      )
+    }
+    // 丢弃临时标签（不走询问保存）。
+    const tmp = tabs.find((x) => x.id === tab)
+    if (tmp) {
+      tmp.dirty = false
+      await invoke('close_document', { tab })
+      dropImgBytes(tab)
+      const i = tabs.indexOf(tmp)
+      if (i >= 0) tabs.splice(i, 1)
+    }
+    if (curId === tab) curId = ''
+    if (tabs.some((x) => x.id === homeId)) await gotoTab(homeId)
+    else if (tabs[0]) await gotoTab(tabs[0].id)
+    renderTabBar()
+    await v.whenSettled()
+    const restored = await invoke<string | null>('get_block_source', { tab: tid(), index: target })
+    if (restored !== null && v.nodeAt(target)) {
+      await activateBlock(target, restored, 0)
+    }
+  }
 
   // --- M3.3 光标落在 markdown 标记上的规则（定死 + 断言）---
   // 规则 1：落在标记内部（`**`、`# ` 等）的源码偏移 → 吸附到该标记**所属元素的起始**渲染位置。

@@ -9,13 +9,18 @@
  * 把一个 1px 宽的 textarea 挪到渲染层光标处，候选窗就落在对的地方。
  */
 
-import { ImeGuard } from './ime'
+import { ImeGuard, isEnterKey } from './ime'
 
 export type ProxyHandlers = {
   /** 输入（非组字）→ 提交当前值。 */
   onInput: (value: string, sel: number) => void
   /** 快捷键：返回 true 表示已处理（调用方负责 preventDefault）。 */
   onKey?: (e: KeyboardEvent) => boolean
+  /**
+   * Enter / 软换行（keydown 漏检时的 beforeinput 兜底）。
+   * 返回 true 表示已处理，调用方会 preventDefault。
+   */
+  onEnter?: (shift: boolean) => boolean
   /** textarea 的选区变了（方向键 / Home / End）→ 重画光标。 */
   onSelection?: () => void
   /** 组字态变化。 */
@@ -46,8 +51,23 @@ export class Proxy {
       onPreedit: (text, at) => h.onPreedit?.(text, at),
     })
 
+    // keydown 可能给不出 key==='Enter'（WebKit+IME → Unidentified）；
+    // 顺带记下 shift，供随后 beforeinput 兜底使用。
+    let enterShift = false
     ta.addEventListener('keydown', (e) => {
+      if (isEnterKey(e)) enterShift = e.shiftKey
       if (h.onKey?.(e)) e.preventDefault()
+    })
+    ta.addEventListener('keyup', (e) => {
+      if (isEnterKey(e)) enterShift = false
+    })
+
+    // textarea Enter → beforeinput insertLineBreak。
+    // 仅当 keydown 没拦住默认换行时才会落到这里（例如 e.key 不是 Enter 但浏览器仍插入）。
+    ta.addEventListener('beforeinput', (e) => {
+      if (this.ime.isComposing) return
+      if (e.inputType !== 'insertLineBreak' && e.inputType !== 'insertParagraph') return
+      if (h.onEnter?.(enterShift)) e.preventDefault()
     })
 
     // textarea 里的方向键/Home/End 改的是 textarea 的选区 = 块内源码偏移，

@@ -2262,16 +2262,48 @@ html[data-theme='dark'] .settings-test-result.err {
   z-index: 5;
 }
 
+/* 毛笔笔锋光标：上尖下阔；从插入点向右铺开，侧锋不回吃前一字。 */
 .md-caret {
+  --caret-ink: var(--fg, #1a120c);
   position: absolute;
-  width: 1.5px;
-  background: var(--accent);
+  width: 6px;
+  margin: 0;
+  padding: 0;
   pointer-events: none;
   z-index: 6;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--caret-ink) 20%, transparent) 0%,
+    var(--caret-ink) 36%,
+    color-mix(in srgb, var(--caret-ink) 90%, #000) 100%
+  );
+  /* 上尖下阔的笔锋 */
+  border-radius: 55% 45% 40% 60% / 6% 6% 94% 94%;
+  /* 正 skew：笔身倒向空白侧；margin 再让开末字抗锯齿 */
+  transform: skewX(10deg) scaleX(0.72);
+  transform-origin: bottom left;
+  margin-left: 3px;
+  animation: md-caret-blink 1.05s steps(1, end) infinite;
+}
+
+@keyframes md-caret-blink {
+  0%,
+  62% {
+    opacity: 1;
+  }
+  63%,
+  100% {
+    opacity: 0;
+  }
 }
 
 .md-caret.composing {
-  opacity: 0.35;
+  animation: none;
+  opacity: 0.45;
+  width: 2px;
+  transform: none;
+  border-radius: 1px;
+  background: var(--accent);
 }
 
 /* 光标进入行内样式：展开 `**` / `*` / `` ` `` 等源码标记；离开后收起。 */
@@ -2312,7 +2344,8 @@ html[data-theme='dark'] .settings-test-result.err {
 }
 
 /* 代理 textarea：透明、默认 1px 宽，贴在 caret 处；组字期可被拉宽。
-   Windows 的输入法候选窗锚在 textarea 自身的 caret 上，贴对了候选窗才不跑偏。 */
+   Windows WebView2 候选窗锚在 textarea caret 上——不要全局 opacity:0。
+   macOS WKWebView（html.md-webkit）另加 opacity:0，压掉 CJK 方块光标。 */
 .md-proxy {
   position: absolute;
   width: 1px;
@@ -2320,17 +2353,24 @@ html[data-theme='dark'] .settings-test-result.err {
   margin: 0;
   padding: 0;
   border: 0;
-  outline: 0;
+  outline: 0 !important;
+  box-shadow: none !important;
   resize: none;
   overflow: hidden;
   white-space: pre;
   color: transparent;
-  caret-color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: transparent !important;
+  caret-shape: bar;
   background: transparent;
   font: inherit;
   line-height: inherit;
   pointer-events: none;
   z-index: 7;
+}
+
+html.md-webkit .md-proxy {
+  opacity: 0;
 }
 
 /* 源码编辑模式（逃生开关）：整篇一个纯 textarea，绕开渲染层。 */

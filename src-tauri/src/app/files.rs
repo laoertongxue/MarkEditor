@@ -28,6 +28,13 @@ pub struct DocMeta {
     pub blocks: Vec<BlockMeta>,
 }
 
+/// 保存结果：路径 + 是否刮掉了 Enter 占位 ZWSP（前端据此重同步块表）。
+#[derive(Serialize)]
+pub struct SaveOut {
+    pub path: String,
+    pub scrubbed: bool,
+}
+
 /// 上次和磁盘对齐时的版本。保存前用它判断文件有没有被别人改过。
 struct DiskStamp {
     mtime: Option<SystemTime>,
@@ -97,27 +104,30 @@ impl DocSession {
     ///
     /// 不做任何行尾转换、不重排格式 → 没改过的文件写回去后 `git diff` 为空。
     /// 磁盘上的版本和打开时（或上次保存时）对不上，就拒绝覆盖。
-    pub fn save(&mut self) -> Result<(), String> {
+    /// 落盘前会刮掉文末 Enter 占位 ZWSP（不入撤销栈）；`scrubbed` 表示改过内存文本。
+    pub fn save(&mut self) -> Result<bool, String> {
         if self.path.is_empty() {
             return Err("还没有保存路径".to_string());
         }
         self.ensure_disk_current()?;
+        let scrubbed = self.editor.scrub_zwsp_placeholders();
         let bytes = self.editor.doc.text().as_bytes();
         atomic_write(Path::new(&self.path), bytes)?;
         let mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         self.stamp = Some(DiskStamp::from_bytes(bytes, mtime));
-        Ok(())
+        Ok(scrubbed)
     }
 
     /// 另存为：写到新路径，并把当前文档的归属路径换过去。
-    pub fn save_as(&mut self, path: &str) -> Result<(), String> {
+    pub fn save_as(&mut self, path: &str) -> Result<bool, String> {
         let path = canonical_key(path)?;
+        let scrubbed = self.editor.scrub_zwsp_placeholders();
         let bytes = self.editor.doc.text().as_bytes();
         atomic_write(Path::new(&path), bytes)?;
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.path = path;
         self.stamp = Some(DiskStamp::from_bytes(bytes, mtime));
-        Ok(())
+        Ok(scrubbed)
     }
 
     /// 文件还在，并且内容和上次对齐时一致（只改了修改时间也算一致）。
@@ -263,9 +273,22 @@ mod tests {
 
         // 另存为：内容写到新路径，归属路径换过去
         let p2 = std::env::temp_dir().join("md_editor_save_test2.md");
-        s.save_as(p2.to_str().unwrap()).unwrap();
+        assert!(!s.save_as(p2.to_str().unwrap()).unwrap());
         assert_eq!(s.path, canonical_key(p2.to_str().unwrap()).unwrap());
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), after);
+
+        // Enter 占位 ZWSP 落盘前刮掉，磁盘上不留幽灵字符
+        let p3 = std::env::temp_dir().join("md_editor_save_zwsp.md");
+        let mut z = DocSession::empty();
+        z.editor.edit(0, 0, "hi");
+        let end = z.editor.doc.text().encode_utf16().count() as u32;
+        z.editor.edit(end, end, "\n\n\u{200b}");
+        assert!(z.editor.doc.text().contains('\u{200b}'));
+        assert!(z.save_as(p3.to_str().unwrap()).unwrap());
+        let disk = std::fs::read_to_string(&p3).unwrap();
+        assert!(!disk.contains('\u{200b}'), "磁盘仍有 ZWSP：{disk:?}");
+        assert_eq!(disk, "hi\n\n");
+        let _ = std::fs::remove_file(&p3);
 
         // 别人改过盘 → 拒绝覆盖，磁盘上仍是那份改动
         std::fs::write(&p2, "外部修改\n").unwrap();

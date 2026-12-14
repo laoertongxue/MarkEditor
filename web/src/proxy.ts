@@ -12,8 +12,8 @@
 import { ImeGuard, isEnterKey } from './ime'
 
 export type ProxyHandlers = {
-  /** 输入（非组字）→ 提交当前值。 */
-  onInput: (value: string, sel: number) => void
+  /** 输入（非组字）→ 提交当前值。ime-confirm = 组字刚确认，需 pending 防闪空。 */
+  onInput: (value: string, sel: number, reason: 'input' | 'ime-confirm') => void
   /** 快捷键：返回 true 表示已处理（调用方负责 preventDefault）。 */
   onKey?: (e: KeyboardEvent) => boolean
   /**
@@ -46,7 +46,7 @@ export class Proxy {
     this.overlay.appendChild(ta)
 
     this.ime = new ImeGuard(ta, {
-      onCommit: (v, sel) => h.onInput(v, sel),
+      onCommit: (v, sel, reason) => h.onInput(v, sel, reason),
       onComposing: (c) => h.onComposing?.(c),
       onPreedit: (text, at) => h.onPreedit?.(text, at),
     })

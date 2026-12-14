@@ -785,12 +785,16 @@ export class Virtualizer {
    * 内容没变的块，真实高度仍然有效。
    */
   spliceBlocks(at: number, removed: number, inserted: BlockMeta[]): void {
-    // 被替换区间的 DOM 节点先摘掉（数量对不上，重建更省事）。
-    for (const [i, el] of [...this.nodes]) {
-      if (i >= at && i < at + removed) {
-        this.release(el)
-        el.remove()
-        this.nodes.delete(i)
+    // 块数不变（连打同一段）：保留 DOM，交给 patchBlocks 就地换 HTML。
+    // 先摘再建会让「同 html 跳过」永远打不中，表/引用每键整窗闪一次。
+    const keepDom = inserted.length === removed
+    if (!keepDom) {
+      for (const [i, el] of [...this.nodes]) {
+        if (i >= at && i < at + removed) {
+          this.release(el)
+          el.remove()
+          this.nodes.delete(i)
+        }
       }
     }
     // 其余节点的索引平移（data-index 也要跟着改，否则点击会算错块）。
@@ -807,13 +811,15 @@ export class Virtualizer {
     clipU16(this.meta, this.u16, at + removed)
     this.meta.splice(at, removed, ...inserted)
     noteU16Splice(this.u16, inserted.length - removed)
-    if (inserted.length === removed) {
+    if (keepDom) {
+      // 高度先沿用实测；patch 后 offsetHeight 再校正。避免每键用估算抖动滚动条。
       for (let i = 0; i < inserted.length; i++) {
-        const h = estimateHeight(inserted[i], this.charsPerLine, this.scale)
-        const dh = h - this.heights[at + i]
-        this.heights[at + i] = h
-        this.measured[at + i] = false
-        this.addHeightDelta(at + i, dh)
+        if (!this.measured[at + i]) {
+          const h = estimateHeight(inserted[i], this.charsPerLine, this.scale)
+          const dh = h - this.heights[at + i]
+          this.heights[at + i] = h
+          this.addHeightDelta(at + i, dh)
+        }
       }
     } else {
       this.heights.splice(
@@ -858,6 +864,11 @@ export class Virtualizer {
         el.dataset.index = String(i)
         this.content.appendChild(el)
         this.nodes.set(i, el)
+      }
+      // 同 html 跳过：连打时少一次销毁重建（表格等大块尤其明显）。
+      if (el.innerHTML === htmls[k]) {
+        patched.push({ i, el })
+        continue
       }
       this.release(el)
       el.innerHTML = htmls[k]

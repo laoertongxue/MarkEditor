@@ -14,9 +14,11 @@
  * compositionend 先 onCommit（由上层画 pending），再通知组字结束——避免确认瞬间闪空。
  */
 
+export type ImeCommitReason = 'input' | 'ime-confirm'
+
 export type ImeOptions = {
   /** 组字结束（或非组字的 input）→ 把当前 value 提交出去。 */
-  onCommit: (value: string, selectionStart: number) => void
+  onCommit: (value: string, selectionStart: number, reason: ImeCommitReason) => void
   /** 组字状态变化（UI 提示用）。 */
   onComposing?: (composing: boolean) => void
   /**
@@ -64,7 +66,7 @@ export class ImeGuard {
       this.composing = false
       // 先提交：上层把确认字画成 pending，再关组字态——中间不闪空。
       this.suppressInput = true
-      this.opt.onCommit(this.ta.value, this.ta.selectionStart ?? 0)
+      this.opt.onCommit(this.ta.value, this.ta.selectionStart ?? 0, 'ime-confirm')
       this.opt.onComposing?.(false)
       queueMicrotask(() => {
         this.suppressInput = false
@@ -73,7 +75,7 @@ export class ImeGuard {
 
     ta.addEventListener('input', () => {
       if (this.composing || this.suppressInput) return
-      this.opt.onCommit(this.ta.value, this.ta.selectionStart ?? 0)
+      this.opt.onCommit(this.ta.value, this.ta.selectionStart ?? 0, 'input')
     })
 
     ta.addEventListener('keydown', (e) => {

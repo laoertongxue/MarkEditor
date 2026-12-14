@@ -2262,28 +2262,23 @@ html[data-theme='dark'] .settings-test-result.err {
   z-index: 5;
 }
 
-/* 毛笔笔锋光标：上尖下阔；从插入点向右铺开，侧锋不回吃前一字。 */
+/* 默认可编辑细条光标（毛笔笔锋曾在表内/CJK 显成黑渍）。 */
 .md-caret {
-  --caret-ink: var(--fg, #1a120c);
   position: absolute;
-  width: 6px;
+  width: 2px;
   margin: 0;
   padding: 0;
   pointer-events: none;
   z-index: 6;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--caret-ink) 20%, transparent) 0%,
-    var(--caret-ink) 36%,
-    color-mix(in srgb, var(--caret-ink) 90%, #000) 100%
-  );
-  /* 上尖下阔的笔锋 */
-  border-radius: 55% 45% 40% 60% / 6% 6% 94% 94%;
-  /* 正 skew：笔身倒向空白侧；margin 再让开末字抗锯齿 */
-  transform: skewX(10deg) scaleX(0.72);
-  transform-origin: bottom left;
-  margin-left: 3px;
+  border-radius: 1px;
+  background: var(--accent, #3b82f6);
+  transform: none;
   animation: md-caret-blink 1.05s steps(1, end) infinite;
+}
+
+.md-caret.steady {
+  animation: none;
+  opacity: 1;
 }
 
 @keyframes md-caret-blink {
@@ -2299,11 +2294,11 @@ html[data-theme='dark'] .settings-test-result.err {
 
 .md-caret.composing {
   animation: none;
-  opacity: 0.45;
+  opacity: 0.55;
   width: 2px;
   transform: none;
   border-radius: 1px;
-  background: var(--accent);
+  background: var(--accent, #3b82f6);
 }
 
 /* 光标进入行内样式：展开 `**` / `*` / `` ` `` 等源码标记；离开后收起。 */
@@ -4158,10 +4153,9 @@ textarea:focus-visible,
   }
 }
 
-/* ---- 专注模式：只亮当前块，其余压暗 ---- */
+/* ---- 专注模式：只亮当前块，其余压暗（不要 transition：重挂时会每键暗→亮闪） ---- */
 #content.focus-mode .blk {
   opacity: 0.3;
-  transition: opacity 0.12s ease;
 }
 #content.focus-mode .blk.focus {
   opacity: 1;

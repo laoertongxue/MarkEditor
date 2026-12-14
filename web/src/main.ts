@@ -213,6 +213,27 @@ let imeComposingAt = 0
 let paintBaseRaw = ''
 /** 组字期推迟的 DOM 补丁（避免候选窗被 innerHTML 抖掉）。 */
 let deferredPatch: EditOut | null = null
+/** 上一帧光标几何：patch 瞬间映射失败时不 display:none，避免丢光标/闪烁重置。 */
+let lastCaretGeom: { left: number; top: number; height: number } | null = null
+let caretSteadyTimer = 0
+let caretRaf = 0
+
+function holdCaretSteady(): void {
+  caretEl.classList.add('steady')
+  if (caretSteadyTimer) clearTimeout(caretSteadyTimer)
+  caretSteadyTimer = window.setTimeout(() => {
+    caretSteadyTimer = 0
+    caretEl.classList.remove('steady')
+  }, 320)
+}
+
+function scheduleDrawCaret(): void {
+  if (caretRaf) cancelAnimationFrame(caretRaf)
+  caretRaf = requestAnimationFrame(() => {
+    caretRaf = 0
+    drawCaret()
+  })
+}
 
 function imeOverlayText(): string {
   return imePendingText + imeComposingText
@@ -254,10 +275,15 @@ let lastKeyDown = 0
 let lastEdit: Promise<void> | null = null
 /** 每个标签一条队列：下一笔差分用上一笔已经确认的源码。 */
 const editTail = new Map<string, Promise<void>>()
+/** 在途编辑笔数：>0 时 selectionchange 少画、ASCII 走 pending 填 IPC 缝。 */
+let editInflight = 0
 
 function enqueueTabEdit(tab: string, job: () => Promise<void>): Promise<void> {
   const prev = editTail.get(tab) ?? Promise.resolve()
-  const run = prev.then(job, job)
+  editInflight++
+  const run = prev.then(job, job).finally(() => {
+    editInflight = Math.max(0, editInflight - 1)
+  })
   editTail.set(
     tab,
     run.then(
@@ -555,8 +581,9 @@ const library = createLibrary({
 })
 
 const proxy = new Proxy(overlay, {
-  onInput: (value, sel) => {
-    // 确认瞬间先画 pending，再异步 edit——避免透明 textarea 造成闪空。
+  onInput: (value, sel, reason) => {
+    // 短 pending 填 IPC 缝：IME 确认与 ASCII 都先画，等 patch 后再清。
+    // 同窗 keepDom 后邻居不再整窗拆挂，叠影风险已低。
     setPendingFromCommit(value)
     const tab = tid()
     const block = activeBlock
@@ -578,6 +605,8 @@ const proxy = new Proxy(overlay, {
       return
     }
     caretRaw = normToRaw(activeRaw, proxy.ta.selectionStart ?? 0)
+    // 在途 edit 会 scheduleDrawCaret；这里再画是旧 DOM 上的一帧，徒增双绘跳动。
+    if (editInflight > 0) return
     drawCaret()
     const caret = proxy.ta.selectionStart ?? 0
     refreshSlashMenu(activeNorm, caret)
@@ -631,6 +660,8 @@ async function main() {
     content,
     (from, count) => fetchBlocks(from, count),
     (el, i) => {
+      // 专注模式：重挂当下就标 .focus，避免先以 0.3 透明度上屏再闪亮。
+      if (focusMode && !wholeDoc && i === activeBlock) el.classList.add('focus')
       // 前端渲染的重元素（KaTeX / mermaid / 本地图片）：块挂上之后才处理。
       void (async () => {
         const h0 = el.offsetHeight
@@ -2372,8 +2403,9 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
     return
   }
   // 组字期禁止重挂活动块 DOM（候选窗会抖）；元数据仍更新，HTML 延后。
+  // 同窗块数不变时 spliceBlocks 会 keepDom，组字期也不会把活动窗摘掉。
   const deferDom = proxy.ime.isComposing && !keepCaret
-  // patch 会拆掉旧节点；先丢掉行内展开，避免持有游离 DOM。
+  // patch 会改 innerHTML；先丢掉行内展开，避免持有游离 DOM。
   if (!deferDom) clearInlineReveal()
   if (out.full) {
     // 整篇重建：块表整体替换，HTML 由虚拟滚动器按视口重新取
@@ -2381,14 +2413,14 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
     if (deferDom) deferredPatch = out
     else v.setBlocks(out.meta)
   } else {
-    // 块表与索引平移（编辑可能拆块/并块）。
+    // 块表与索引平移（编辑可能拆块/并块）。块数不变 → 保留 DOM。
     v.spliceBlocks(out.win_from, out.win_old_len, out.meta)
     // 窗口之外的块：全局 UTF-16 起点平移（内容没变，但位置动了）。
     v.shiftU16(out.win_from + out.win_new_len, out.u16_delta)
     if (deferDom) {
       deferredPatch = out
     } else {
-      // 窗口内的块一起重渲染（批量：一次重排、一次重建偏移表）。
+      // 窗口内的块一起重渲染；同 html 跳过对 keepDom 邻居生效。
       v.patchBlocks(out.win_from, out.html)
       // 定义变了（改了 URL、加了脚注引用…）→ 引用它的块要重新渲染，
       // 否则链接还指着旧 URL、脚注编号还是旧的。
@@ -2434,7 +2466,8 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
     }
   }
   applyFocusMark()
-  drawCaret()
+  // patch 后下一帧再量，避免 innerHTML 当帧测空导致丢光标。
+  scheduleDrawCaret()
   updateDirtyUI()
   scheduleDocInfo()
 }
@@ -2860,7 +2893,7 @@ function flushDeferredPatch(): void {
     setPendingFromCommit(proxy.ta.value)
   } else {
     clearImeOverlay(false)
-    drawCaret()
+    scheduleDrawCaret()
   }
 }
 
@@ -3004,6 +3037,7 @@ function drawCaret() {
   if (!blk || wholeDoc) {
     clearInlineReveal()
     caretEl.style.display = 'none'
+    lastCaretGeom = null
     preeditEl.hidden = true
     return
   }
@@ -3019,14 +3053,25 @@ function drawCaret() {
     : caretRaw
   // 组字期禁止改 DOM（零宽探针会抖候选窗）。
   const rect = caretRect(blk, srcForCaret, offForCaret, !overlayPaint)
+  const host = overlay.getBoundingClientRect()
+  const gap = 1
   if (!rect) {
-    caretEl.style.display = 'none'
-    preeditEl.hidden = true
+    // 保留上一帧几何，勿 display:none（会丢光标并重启闪烁）。
+    if (lastCaretGeom) {
+      caretEl.style.display = 'block'
+      caretEl.style.left = `${lastCaretGeom.left}px`
+      caretEl.style.top = `${lastCaretGeom.top}px`
+      caretEl.style.height = `${lastCaretGeom.height}px`
+      holdCaretSteady()
+      proxy.ta.style.width = '1px'
+      proxy.place(
+        new DOMRect(host.left + lastCaretGeom.left, host.top + lastCaretGeom.top, 1, lastCaretGeom.height),
+        host,
+      )
+    }
+    if (!overlayPaint) preeditEl.hidden = true
     return
   }
-  const host = overlay.getBoundingClientRect()
-  // 插入点在 rect.left；毛笔从这里向右铺，只留 1px 气口。
-  const gap = 1
   const left = rect.left - host.left + gap
   const top = rect.top - host.top
   const height = Math.max(rect.height || 16, 14)
@@ -3046,6 +3091,8 @@ function drawCaret() {
     caretEl.style.left = `${left + w}px`
     caretEl.style.top = `${top}px`
     caretEl.style.height = `${height}px`
+    lastCaretGeom = { left: left + w, top, height }
+    holdCaretSteady()
     // 候选窗锚在预编辑末尾（1px），覆盖整段预编辑宽度仅用于占位测量。
     proxy.ta.style.width = '1px'
     proxy.place(new DOMRect(rect.left + w, rect.top, 1, height), host)
@@ -3057,8 +3104,9 @@ function drawCaret() {
     caretEl.style.left = `${left}px`
     caretEl.style.top = `${top}px`
     caretEl.style.height = `${height}px`
+    lastCaretGeom = { left, top, height }
+    holdCaretSteady()
     proxy.ta.style.width = '1px'
-    // 与毛笔同锚，避免原生方块光标偏到末字上
     proxy.place(new DOMRect(rect.left + gap, rect.top, 1, height), host)
   }
 

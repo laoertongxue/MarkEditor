@@ -3,13 +3,25 @@
 [![CI](https://github.com/laoertongxue/MarkEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/laoertongxue/MarkEditor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/laoertongxue/MarkEditor)](https://github.com/laoertongxue/MarkEditor/releases/latest)
 
-> **墨（Mo）** — Typora 级所见即所得 Markdown 编辑器：源码原样写回，块级虚拟化，大文件不卡。
-> Tauri 2 + Rust（comrak）+ 系统 WebView，支持 Windows / macOS / Linux。
-
-*Mo (墨) is a Typora-style WYSIWYG Markdown editor. Block-level virtualization keeps the DOM small, so
-multi-megabyte documents open instantly — and your Markdown is written back byte-for-byte.*
+> **墨（Mo）** — Typora 级所见即所得 Markdown 编辑器。你看到排好的文章，磁盘上仍是原来的 Markdown。
 
 ![墨 主界面](docs/screenshot.png)
+
+## 介绍
+
+墨是面向长文的桌面 Markdown 编辑器。正文直接排成阅读样式；光标走进加粗、斜体、行内代码、删除线或链接时才展开源码标记，离开就收起。不需要在「源码模式」和「预览」之间来回切，也不把标记永远铺在字面上。
+
+保存按字节写回，不重排空格、不改换行。磁盘上的文件就是正在编辑的那一份，`git diff` 里只有真正改过的字，同一篇文档可以交给版本管理和 agent 一起改。
+
+文档再长，屏幕上也只挂视口附近的块。约 2.6 MB、一万三千块的文稿，DOM 仍停在一百个节点左右，打开和滚动不跟全文长度一起涨。
+
+中文输入按桌面编辑器来做。组字时有预编辑层；确认后，以及普通按键在补丁回来之前，字先画在短时的待落盘层上，避免闪空。可见光标是 2px 细条，优先贴在前一个字的右缘，不叠在汉字上；某一帧量不到位置时留在上一帧，不忽然消失。连续改同一段时，已挂上的块就地更新，相同 HTML 不再拆掉重画，表格和引用不会每敲一键整窗闪一次。专注模式只亮当前块，重挂时直接标亮，不再先暗后亮。
+
+窗口里的名字随语言变化：中文环境是 **墨**，其他语言是 **Mo**。安装包、Dock 和应用菜单用这个显示名。配置目录、钥匙串和 bundle id 仍是 MarkEditor，已有设置不用迁移。
+
+技术栈是 Tauri 2、Rust（comrak）和系统 WebView，Windows、macOS、Linux 共用同一套文档模型。
+
+*Mo is a Typora-style WYSIWYG Markdown editor. The file on disk stays the Markdown you are editing and is written back byte-for-byte. Block-level virtualization keeps the DOM small, so multi-megabyte documents stay responsive. Chinese IME composition, a thin caret, and in-place block updates are part of the editing path.*
 
 ## 下载
 
@@ -36,8 +48,9 @@ multi-megabyte documents open instantly — and your Markdown is written back by
 
 **编辑**
 
-- 所见即所得：渲染层排版；光标进入加粗 / 链接等行内样式时展开 Markdown 标记，离开自动收起（Inkora 式）
-- 代理 textarea + 自绘 caret；中文输入法组字 / 选词有预编辑与待落盘层，减少确认闪空
+- 所见即所得：渲染层排版；光标进入加粗 / 链接等行内样式时展开 Markdown 标记，离开自动收起
+- 1px 代理 textarea 承接输入法；可见光标是 2px 细条。组字有预编辑；确认和普通按键都先把字画出来，文档补丁落地后再收起
+- 连续编辑同一窗口时保留已挂载的块，相同 HTML 跳过重绘；专注模式重挂直接标亮当前块
 - **源码为准**：保存时**原样写回字节**，不重排格式——`git diff` 干净，可与 agent 协作
 - `/` 斜杠命令插入段落；`[[` 双链选择器；列表 Enter 续项 / 空项退出
 - 段落命令：`Ctrl+0..6` = 正文 / 标题 1–6，外加引用、列表、任务、代码块、公式块、警告框、分割线、表格
@@ -141,6 +154,10 @@ scripts/            本地打包辅助脚本
 ```
 
 ## 项目状态
+
+**当前 main（v0.2.4 之上，尚未单独发版）**：细条光标，量不到位置时留在上一帧并短暂停闪；
+输入法确认和普通按键共用短 pending，填上补丁回来前的空档；同窗块数不变时保留 DOM，
+相同 HTML 跳过重绘；专注模式去掉透明度过渡，重挂当下标亮，避免每键暗闪。
 
 **v0.2.4**：所见即所得 Enter 与段尾占位符；保存前刮除孤立 ZWSP 并重写撤销栈；光标定位与
 IME 合成态更稳；WebKit 代理透明度门控；保存路径先 flush 编辑尾。

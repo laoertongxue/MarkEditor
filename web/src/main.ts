@@ -443,7 +443,7 @@ const PREF = {
   col: 'md-col-width',
   spell: 'md-spellcheck',
   upload: 'md-paste-upload',
-  outline: 'md-show-outline',
+  outlineOpen: 'md-outline-open',
   sidebar: 'md-show-sidebar',
   sidebarTab: 'md-sidebar-tab',
   sidebarWidth: 'md-sidebar-width',
@@ -465,6 +465,8 @@ function loadPrefs(): SettingsPrefs {
   const mode = read(PREF.mode)
   const col = Number(read(PREF.col))
   const tab = read(PREF.sidebarTab)
+  // 旧版「大纲」在左侧栏：升级后改为右侧浮层，左侧回到文件。
+  const legacyOutline = tab === 'outline'
   const width = Number(read(PREF.sidebarWidth))
   // 旧「极简」用户默认收起侧栏；其余默认打开。
   const sidebarRaw = read(PREF.sidebar)
@@ -476,12 +478,9 @@ function loadPrefs(): SettingsPrefs {
     colWidth: col === 680 || col === 744 || col === 820 ? col : 744,
     spellcheck: read(PREF.spell) === '1',
     autoUpload: read(PREF.upload) !== '0',
-    showOutline: read(PREF.outline) !== '0',
+    showOutline: legacyOutline || read(PREF.outlineOpen) === '1',
     showSidebar,
-    sidebarTab:
-      tab === 'outline' || tab === 'search' || tab === 'files' || tab === 'backlinks'
-        ? tab
-        : 'files',
+    sidebarTab: tab === 'search' || tab === 'files' || tab === 'backlinks' ? tab : 'files',
     sidebarWidth: width >= 180 && width <= 480 ? width : 260,
     exportFormat: (['html', 'pdf', 'png'] as const).includes(
       read(PREF.export) as 'html' | 'pdf' | 'png',
@@ -501,7 +500,7 @@ function savePrefs(): void {
     localStorage.setItem(PREF.col, String(prefs.colWidth))
     localStorage.setItem(PREF.spell, prefs.spellcheck ? '1' : '0')
     localStorage.setItem(PREF.upload, prefs.autoUpload ? '1' : '0')
-    localStorage.setItem(PREF.outline, prefs.showOutline ? '1' : '0')
+    localStorage.setItem(PREF.outlineOpen, prefs.showOutline ? '1' : '0')
     localStorage.setItem(PREF.sidebar, prefs.showSidebar ? '1' : '0')
     localStorage.setItem(PREF.sidebarTab, prefs.sidebarTab)
     localStorage.setItem(PREF.sidebarWidth, String(prefs.sidebarWidth))
@@ -640,7 +639,10 @@ const sidebarSearchEl = (() => {
   })
   return el
 })()
-const outlinePanel = createOutlinePanel((block) => void jumpTo(block, 0))
+const outlinePanel = createOutlinePanel(
+  (block) => void jumpTo(block, 0),
+  () => setOutline(false),
+)
 const backlinksPanel = createBacklinksPanel((path, line) => {
   void (async () => {
     await openDoc(path, true)
@@ -816,15 +818,15 @@ async function main() {
 
   wireInput()
   paintShortcutChrome()
-  // 侧栏面板槽：文件 / 大纲 / 搜索互斥；其余仍是 body 级浮层。
+  // 侧栏面板槽：文件 / 筛文件 / 双链互斥；大纲是右侧浮层。
   const sidebarPanelHost = document.querySelector<HTMLElement>('#sidebar-panel')!
   sidebarPanelHost.appendChild(library.el)
-  sidebarPanelHost.appendChild(outlinePanel.el)
   sidebarPanelHost.appendChild(sidebarSearchEl)
   sidebarPanelHost.appendChild(backlinksPanel.el)
   void refreshLibrary()
   document.body.appendChild(settingsPanel.el)
   document.body.appendChild(readingPanel.el)
+  document.body.appendChild(outlinePanel.el)
   if (readingDocked) applyReadingDock(true, false)
   document.body.appendChild(searchPanel.el)
   document.body.appendChild(exportPanel.el)
@@ -953,12 +955,13 @@ async function main() {
       renderStats(`自检抛异常：${String(e)}`)
     }
   }
-  // ?ui=themes|mindmap|present|backlinks → 验收入口（不依赖前台快捷键）
+  // ?ui=themes|mindmap|present|backlinks|outline → 验收入口（不依赖前台快捷键）
   const uiShot = params.get('ui')
   if (uiShot === 'themes') void openSettings('appearance')
   else if (uiShot === 'mindmap') void openMindmap()
   else if (uiShot === 'present') void openPresent()
   else if (uiShot === 'backlinks') setSidebarTab('backlinks')
+  else if (uiShot === 'outline') setOutline(true)
 
   // ?verify=1 → 总验收：滚动 + 编辑 + 定位（含"滚动中输入"）
   if (params.has('verify')) {
@@ -1486,9 +1489,9 @@ function updateDocStats(): void {
   paintStats()
 }
 
-/** 详细模式下刷新大纲（没有显示就跳过）。 */
+/** 刷新右侧大纲浮层（没有显示就跳过）。 */
 async function refreshOutline(): Promise<void> {
-  if (!prefs.showSidebar || prefs.sidebarTab !== 'outline') return
+  if (!outlinePanel.visible) return
   try {
     const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() })
     outlinePanel.setItems(items)
@@ -1536,6 +1539,10 @@ function applyPrefs(): void {
   proxy.ta.spellcheck = false
   srcMode.spellcheck = prefs.spellcheck
   applySidebarPanels()
+  outlinePanel.setOpen(prefs.showOutline)
+  document
+    .querySelector<HTMLButtonElement>('#icon-outline')
+    ?.setAttribute('aria-pressed', prefs.showOutline ? 'true' : 'false')
   for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-rail .rail-btn[data-tab]')) {
     const on = prefs.showSidebar && b.dataset.tab === prefs.sidebarTab
     b.setAttribute('aria-selected', on ? 'true' : 'false')
@@ -1548,7 +1555,6 @@ function applyPrefs(): void {
 function applySidebarPanels(): void {
   const open = prefs.showSidebar
   library.setOpen(open && prefs.sidebarTab === 'files')
-  outlinePanel.setOpen(open && prefs.sidebarTab === 'outline')
   sidebarSearchEl.hidden = !(open && prefs.sidebarTab === 'search')
   backlinksPanel.setOpen(open && prefs.sidebarTab === 'backlinks')
   if (open && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
@@ -1557,7 +1563,6 @@ function applySidebarPanels(): void {
 function setSidebarTab(tab: SidebarTab): void {
   prefs.sidebarTab = tab
   prefs.showSidebar = true
-  if (tab === 'outline') prefs.showOutline = true
   savePrefs()
   applyPrefs()
 }
@@ -2204,6 +2209,7 @@ function wireInput() {
 
   // 顶栏：源码切换。
   ui.sourceBtn?.addEventListener('click', () => void toggleSourceMode())
+  document.querySelector('#icon-outline')?.addEventListener('click', () => setOutline(!prefs.showOutline))
   ui.statusFocus?.addEventListener('click', () => toggleFocusMode())
   ui.statusTypewriter?.addEventListener('click', () => toggleTypewriterMode())
   ui.statusZen?.addEventListener('click', () => toggleZenMode())
@@ -2490,6 +2496,7 @@ function wireInput() {
     else if (readingPanel.visible) closeReadingPanel()
     else if (settingsPanel.visible) settingsPanel.requestClose()
     else if (zenMode) toggleZenMode(false)
+    else if (outlinePanel.visible) setOutline(false)
     else if (fullscreen) void toggleFullscreen()
   })
 
@@ -4510,23 +4517,15 @@ function showLibraryContextMenu(x: number, y: number, path: string): void {
   setTimeout(() => document.addEventListener('mousedown', close, true), 0)
 }
 
-async function toggleOutline() {
-  if (prefs.showSidebar && prefs.sidebarTab === 'outline') {
-    prefs.showSidebar = false
-  } else {
-    prefs.sidebarTab = 'outline'
-    prefs.showSidebar = true
-    prefs.showOutline = true
-  }
+function setOutline(open: boolean): void {
+  if (prefs.showOutline === open) return
+  prefs.showOutline = open
   savePrefs()
   applyPrefs()
-  if (!outlinePanel.visible) return
-  try {
-    const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() })
-    outlinePanel.setItems(items)
-  } catch (e) {
-    renderStats(`大纲读取失败：${String(e)}`)
-  }
+}
+
+function toggleOutline(): void {
+  setOutline(!prefs.showOutline)
 }
 
 // --- M6.3 导出 ----------------------------------------------------------

@@ -1230,16 +1230,30 @@ button.status-chip.on {
   color: #c9862a;
 }
 
-/* --- 左侧大纲：塞进侧栏面板 --- */
+/* --- 右侧大纲浮层：只跟当前文档走 --- */
 #outline-panel {
-  flex: 1;
-  width: auto;
-  min-width: 0;
-  min-height: 0;
-  background: transparent;
-  border-right: 0;
-  padding: 14px 10px 18px;
-  overflow: auto;
+  position: fixed;
+  top: calc(var(--topbar-h, 44px) + 10px);
+  right: 16px;
+  z-index: 35;
+  width: min(228px, calc(100vw - 32px));
+  max-height: calc(100vh - var(--topbar-h, 44px) - 46px);
+  display: flex;
+  flex-direction: column;
+  padding: 12px 8px 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  box-shadow: 0 18px 48px var(--shadow);
+  overflow: hidden;
+}
+
+#outline-panel[hidden] {
+  display: none !important;
+}
+
+body:has(#welcome:not([hidden])) #outline-panel {
+  display: none !important;
 }
 
 #outline-panel .panel-title {
@@ -1254,9 +1268,24 @@ button.status-chip.on {
   border: 0;
 }
 
+.outline-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.outline-close {
+  padding: 0 2px;
+  line-height: 1;
+  font-size: 15px;
+}
+
 .outline-list {
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .outline-row {
@@ -4284,6 +4313,7 @@ a.md-wikilink:hover {
 }
 
 /* ---- 分栏预览：左源码 / 右所见即所得 ---- */
+#icon-outline[aria-pressed='true'],
 #icon-split[aria-pressed='true'],
 #icon-source[aria-pressed='true'] {
   color: var(--fg);
@@ -4334,7 +4364,8 @@ html[data-view='wysiwyg'] #srcmode {
 html[data-zen='1'] #topbar,
 html[data-zen='1'] #sidebar,
 html[data-zen='1'] #sidebar-split,
-html[data-zen='1'] #statusbar {
+html[data-zen='1'] #statusbar,
+html[data-zen='1'] #outline-panel {
   display: none !important;
 }
 

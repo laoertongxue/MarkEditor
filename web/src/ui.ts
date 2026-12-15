@@ -257,20 +257,32 @@ export function createSearchPanel(h: SearchPanelHandlers) {
   }
 }
 
-/** 大纲面板（详细模式左侧栏）。 */
-export function createOutlinePanel(onPick: (block: number) => void) {
+/** 大纲浮层（右侧，只跟当前文档走）。 */
+export function createOutlinePanel(onPick: (block: number) => void, onClose: () => void) {
   const el = document.createElement('aside')
   el.id = 'outline-panel'
+  el.setAttribute('aria-label', '大纲')
   el.hidden = true
   const title = document.createElement('div')
   title.className = 'panel-title'
+  const head = document.createElement('span')
+  head.className = 'outline-head'
   const label = document.createElement('span')
   label.textContent = '大纲'
   const count = document.createElement('span')
   count.className = 'outline-count'
   count.textContent = ''
-  title.appendChild(label)
-  title.appendChild(count)
+  head.appendChild(label)
+  head.appendChild(count)
+  const close = document.createElement('button')
+  close.type = 'button'
+  close.className = 'panel-x outline-close'
+  close.textContent = '×'
+  close.title = '关闭大纲'
+  close.setAttribute('aria-label', '关闭大纲')
+  close.onclick = () => onClose()
+  title.appendChild(head)
+  title.appendChild(close)
   const list = document.createElement('div')
   list.className = 'outline-list'
   el.appendChild(title)
@@ -364,7 +376,7 @@ export type Settings = {
 /** @deprecated 旧极简/详细模式；外壳已改为独立侧栏开关，仅作兼容读取。 */
 export type WindowMode = 'minimal' | 'detailed'
 
-export type SidebarTab = 'files' | 'outline' | 'search' | 'backlinks'
+export type SidebarTab = 'files' | 'search' | 'backlinks'
 
 /** 前端本地偏好（不进 Rust Settings；存在 localStorage，换机器不迁移）。 */
 export type SettingsPrefs = {
@@ -755,7 +767,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     prefs.showSidebar = v
     h.onPrefsChange(prefs)
   })
-  gWorkspace.appendChild(rowEl('显示侧边栏', hintEl('左侧：文件、大纲。选了笔记库之后还有筛文件和双链。'), sidebarSwitch))
+  gWorkspace.appendChild(rowEl('显示侧边栏', hintEl('左侧：文件；选了笔记库之后还有筛文件和双链。大纲在右侧浮层，用顶栏的列表按钮打开。'), sidebarSwitch))
   const statusbarSwitch = switchEl(() => prefs.showStatusbar, (v) => {
     prefs.showStatusbar = v
     h.onPrefsChange(prefs)
@@ -1415,7 +1427,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       colWidth: 744,
       spellcheck: false,
       autoUpload: true,
-      showOutline: true,
+      showOutline: false,
       showSidebar: true,
       sidebarTab: 'files',
       sidebarWidth: 260,

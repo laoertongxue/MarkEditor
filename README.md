@@ -3,13 +3,13 @@
 [![CI](https://github.com/laoertongxue/MarkEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/laoertongxue/MarkEditor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/laoertongxue/MarkEditor)](https://github.com/laoertongxue/MarkEditor/releases/latest)
 
-> **墨（Mo）** — Typora 级所见即所得 Markdown 编辑器。你看到排好的文章，磁盘上仍是原来的 Markdown。
+> **墨（Mo）** — 所见即所得 Markdown 编辑器。你看到排好的文章，磁盘上仍是原来的 Markdown。
 
 ![墨 主界面](docs/screenshot.png)
 
 ## 介绍
 
-墨是面向长文的桌面 Markdown 编辑器。正文直接排成阅读样式；光标走进加粗、斜体、行内代码、删除线或链接时才展开源码标记，离开就收起。不需要在「源码模式」和「预览」之间来回切，也不把标记永远铺在字面上。
+墨是面向长文的桌面 Markdown 编辑器。正文直接排成阅读样式；光标走进加粗、斜体、行内代码、删除线、高亮或链接时才展开源码标记，离开就收起。加粗、斜体、行内代码、删除线、高亮、链接和清除格式都有快捷键、「格式」菜单、右键与命令面板入口。不需要在「源码模式」和「预览」之间来回切，也不把标记永远铺在字面上。
 
 保存按字节写回，不重排空格、不改换行。磁盘上的文件就是正在编辑的那一份，`git diff` 里只有真正改过的字，同一篇文档可以交给版本管理和 agent 一起改。
 
@@ -21,7 +21,7 @@
 
 技术栈是 Tauri 2、Rust（comrak）和系统 WebView，Windows、macOS、Linux 共用同一套文档模型。
 
-*Mo is a Typora-style WYSIWYG Markdown editor. The file on disk stays the Markdown you are editing and is written back byte-for-byte. Block-level virtualization keeps the DOM small, so multi-megabyte documents stay responsive. Chinese IME composition, a thin caret, and in-place block updates are part of the editing path.*
+*Mo is a WYSIWYG Markdown editor: the file on disk stays the Markdown you are editing and is written back byte-for-byte. Block-level virtualization keeps the DOM small, so multi-megabyte documents stay responsive. Inline formatting, paste-as-Markdown, multi-platform export, crash drafts and in-place block updates are part of the editing path.*
 
 ## 下载
 
@@ -30,7 +30,7 @@
 | 平台 | 产物 |
 |---|---|
 | Windows x64 | `.msi`（通用）/ `.exe`（自定义安装器，可选桌面快捷方式、.md 关联、右键菜单） |
-| macOS Apple Silicon | `.dmg`（Intel 版暂未构建） |
+| macOS | `.dmg`（Apple Silicon 与 Intel） |
 | Linux amd64 | `.deb` / `.AppImage` |
 
 > **Windows 自定义安装器**（.exe）会在安装向导里提供四个选项：
@@ -40,47 +40,54 @@
 > ![Windows 安装选项](docs/installer-options.png)
 >
 > 安装包目前**未签名**。Windows 会出现 SmartScreen「未知发布者」提示；
-> macOS 首次打开需右键 → 打开（或 `xattr -dr com.apple.quarantine <app>`）。
+> macOS 首次打开：在访达里对应用点右键，选「打开」，再点「打开」。
 >
-> 直接导出 PDF 依赖 WebView2，目前仅 Windows 支持；其他平台请先用「打印 / 另存为 PDF」。
+> 「导出 PDF」会写成文件并询问保存位置：Windows 用 WebView2，macOS 用当前页面生成，Linux 需要本机的 Chrome 或 Chromium（没有时改用「打印…」）。「打印…」走系统对话框。Intel Mac 的 `.dmg` 自 v0.3.0 起随发布流程一并产出。
 
 ## 特性
 
 **编辑**
 
-- 所见即所得：渲染层排版；光标进入加粗 / 链接等行内样式时展开 Markdown 标记，离开自动收起
+- 所见即所得：渲染层排版；光标进入加粗、`==高亮==`、链接等行内样式时展开 Markdown 标记，离开自动收起
+- **行内格式**：加粗 `⌘B`、斜体 `⌘I`、行内代码 `⌘⇧\``、删除线 `⌘⇧X`、高亮 `⌘⇧H`、链接 `⌘K`、清除格式 `⌘\`；「格式」菜单、右键与命令面板共用一份命令表
 - 1px 代理 textarea 承接输入法；可见光标是 2px 细条。组字有预编辑；确认和普通按键都先把字画出来，文档补丁落地后再收起
 - 连续编辑同一窗口时保留已挂载的块，相同 HTML 跳过重绘；专注模式重挂直接标亮当前块
 - **源码为准**：保存时**原样写回字节**，不重排格式——`git diff` 干净，可与 agent 协作
-- `/` 斜杠命令插入段落；`[[` 双链选择器；列表 Enter 续项 / 空项退出
-- 段落命令：`Ctrl+0..6` = 正文 / 标题 1–6，外加引用、列表、任务、代码块、公式块、警告框、分割线、表格
-- 查找替换：`Ctrl+F` / `Ctrl+H`；**专注** `F8`、**打字机** `F9`、**禅**、只读、视图缩放、全屏
-- **保存所有**；**复制为纯文本 / HTML**；多标签、自动保存、大纲、命名主题与代码主题
-- **应用设置整页**：通用 / 外观 / 编辑器 / 图像 / 文件 / 导出；阅读排版在顶栏 Aa（可停靠）
-- **本地版本历史**、**文件回收站**、**S3 图床与笔记同步**（含冲突副本与删除传播）
-- 思维导图、演示模式、反向链接面板；笔记库标签筛选
+- 单击链接或双链直接打开，`⌥` 单击进入文字编辑；悬停有提示
+- 粘贴网页或 Word 会按常见标签转成 Markdown（脚本样式丢弃，超过 1 MB 退回纯文本）；复制为纯文本 / HTML / Markdown；离开编辑器的文本不带占位零宽字符
+- 表格：`Tab` 在单元格间跳转，可框选单元格后右键合并，右键还可增删行列、对齐；列宽记在 HTML 注释里，不改表头短横；合并结果写成 HTML 表格
+- 图片：右键替换、写图注、小 / 中 / 大，宽度写成标准 `<img width>` 标签；粘贴 / 拖入自动存到文档旁的 `.assets/`
+- 公式点击就地编辑；`[[toc]]` 目录随标题更新；文首 YAML 收成一行；`/` 只在行首触发斜杠菜单；`[[` 双链选择器；列表 Enter 续项 / 空项退出；块和列表项可拖动重排
+- 在本文查找 `⌘F`（不占用 macOS 的 `⌘H`）：区分大小写 / 全词 / 正则，正文里标出命中，全部替换一步撤销
+- **专注** `F8`、**打字机** `F9`、**禅**、只读、视图缩放、全屏；**保存所有**；多标签、自动保存（新装默认 10 秒）、大纲、命名主题、代码主题、自定义 CSS（只作用于正文）
+- **应用设置整页**：通用 / 外观 / 编辑器 / 图像 / 文件 / 导出；未保存可取消，Esc 放弃本次修改；正文字体、字号、行距、段间距与版心在「外观」
+- **本地版本历史**（删除进版本回收站，不占份数名额；恢复后保存才写盘）、**文件回收站**、**崩溃草稿**（自动保存关闭时也每 10 秒写草稿）、**最近打开**、**标签写进文首 front matter**（可随文件带走，可撤销）、**S3 图床与笔记同步**（含冲突副本与删除传播）
+- 拼写检查（macOS 用系统拼写，附常用中文错词表；代码和公式不查）、思维导图、演示模式、反向链接面板、笔记库标签筛选
+- `⌘⇧P` 命令面板；检查更新会按平台下载对应安装包到下载目录
 
 **界面**
 
 - 显示名：中文 **墨**、英文 **Mo**（macOS Dock / 安装包走本地化显示名；仓库与 bundle id 仍为 MarkEditor）
-- 左侧可调宽侧栏：文件 / 大纲 / 搜索 / 反向链接；顶栏多标签 + 源码 / 分栏 / 更多
-- 状态栏：文档状态 | 耗时指标 | 专注 / 打字机 / 禅
-- **原生菜单栏**：文件 / 编辑 / 段落 / 格式 / 视图 / 主题 / 帮助（macOS 另有应用菜单与窗口菜单）；与更多菜单、命令面板共用命令分发
-- `Ctrl/Cmd+K` 命令面板；键盘焦点统一 `:focus-visible`
+- 欢迎页：新建 / 打开 / 写出第一段（带链接、表格、公式、图片的示例）；最近打开与未保存草稿直接列在首屏，笔记库入口单独一行
+- 左侧可调宽侧栏：文件（当前文件所在目录，或笔记库）/ 大纲 / 筛文件 / 反向链接；顶栏多标签 + 源码 / 分栏 / 更多
+- 状态栏：文档状态 | 字数（点击看字数统计）| 行号 | 选区字数；专注 / 打字机 / 禅放在「更多」与「视图」菜单
+- **原生菜单栏**：文件 / 编辑 / 段落 / 格式 / 视图 / 主题 / 帮助（macOS 另有应用菜单与窗口菜单）；与更多菜单、命令面板共用命令分发；「关于墨」写版本和未签名说明，「帮助」里有快捷键表
+- `⌘K` 插入或编辑链接；`⌘⇧P` 打开命令面板；`⌘/` 切换源码模式。键盘焦点统一 `:focus-visible`；重命名、图注、确认走应用内对话框
 
 **渲染**
 
 - 语法高亮（Rust 侧 syntect，按块懒做，颜色交给 CSS，明暗主题可切）
-- 数学公式（KaTeX）、Mermaid 图（懒加载）、GFM 表格、任务列表、脚注、引用式链接
+- 数学公式（KaTeX，点击就地编辑）、Mermaid 图（懒加载）、GFM 表格、任务列表、脚注、引用式链接、`==高亮==`
 - callout / 警告框（`> [!NOTE]` 五种类型）
 
 **文件与导出**
 
-- 拖放 `.md`、双击关联、设为默认打开程序；macOS Finder「打开方式」通过 Apple Event 接入
-- 导出：自包含 HTML / 整篇 PNG / **直接落盘 PDF**（Windows，无打印框）
+- 拖放 `.md`、双击关联、设为默认打开程序；macOS Finder「打开方式」通过 Apple Event 接入；单实例热启动
+- 导出：自包含 HTML / 分页 PNG / Word / PDF 文件（另有「打印…」）。PDF 带当前主题、页眉和目录，纸张与边距在设置里记住
+- Word 导出覆盖标题、段落、列表、代码块、表格、公式（含上下标）、链接、本地图片和常用行内样式；脚注、警告框、Mermaid 等复杂对象以简化文本输出
 - 图片粘贴 / 拖入自动存到文档旁的 `.assets/`；可选 **S3 预签名 URL** 上传（密钥不落本地）
-- S3 文件同步需要直接填 Access Key / Secret Key：Windows / macOS 存入系统钥匙串；Linux 回退到本机设置文件（0600）
-- 版本历史里的“删除”仍是永久删除；回收站目前只覆盖文件，不覆盖历史版本
+- S3 文件同步需要直接填 Access Key / Secret Key：Windows / macOS 存入系统钥匙串；Linux 先试 Secret Service，失败才写入本机设置文件
+- 删除文件会进系统回收站。删除版本会进版本回收站，不占「每个文件保留 N 版」的名额，可以再放回；恢复历史版本只改当前内容，保存后才写盘
 - 目录同步支持双向删除传播：本地删除会删除对应远端对象，远端删除会把本地文件移入回收站；只对上次同步记录过的路径生效
 - 远端列表使用 ListObjectsV2 分页（单次同步上限 100,000 个对象）；本地删除传播失败时不会把文件重新下载回来
 
@@ -127,10 +134,10 @@ npm run tauri build    # 生成当前平台安装包
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml --lib   # Rust 单元测试
 npm run build                                           # 前端类型检查 + 构建
-npm test                                                # 虚拟滚动对账测试
+npm test                                                # 前端单元测试（虚拟滚动、行内格式、分页/表格/拼写）
 ```
 
-应用还带真窗口自检：启动后打开 `?selftest=1`（编辑 / IME / caret / 导出等 18 项断言）
+应用还带真窗口自检：启动后打开 `?selftest=1`（编辑 / IME / caret / 导出等断言）
 与 `?verify=1`（滚动、滚动中输入、定位）。
 
 ### Windows 构建提示
@@ -146,14 +153,22 @@ npm test                                                # 虚拟滚动对账测�
 ```
 src-tauri/          Rust：Tauri 命令、文档模型、块索引、渲染、导出、设置
   src/doc/          核心：切块、sourcepos、编辑、撤销栈、渲染、搜索、高亮
-web/src/            前端：虚拟滚动器、代理 textarea、caret 映射、面板、段落命令
+  src/app/          文件、历史、回收站、笔记库、S3、搜索、导出、Word、草稿、拼写
+web/src/            前端：虚拟滚动器、代理 textarea、caret 映射、行内格式、表格/粘贴改写、面板
 web/test/           前端单元测试
-docs/               截图
+docs/               截图、问题清单与调整方案
 scripts/            本地打包辅助脚本
 .github/workflows/  CI（三平台测试 / 打包）+ Release 发布
 ```
 
 ## 项目状态
+
+**v0.3.0**：按问题清单与调整方案完成一轮大修：行内格式与「格式」菜单、右键分对象菜单；
+单击打开链接 / 双链；粘贴网页 / Word 转 Markdown；表格单元格操作与合并、图片宽度写回标准
+`<img>`、公式就地编辑、`[[toc]]` 动态目录；查找支持大小写 / 全词 / 正则与正文高亮；导出
+Word、跨平台 PDF 与分页 PNG，新增打印；崩溃草稿、最近打开、当前目录文件列表、标签写进
+front matter、版本回收站、自定义 CSS、拼写检查；欢迎页 / 状态栏 / 设置 / 关于 / 帮助整理；
+macOS 增加 Intel 安装包。
 
 **v0.2.5**：细条光标，量不到位置时留在上一帧并短暂停闪；输入先画字再等补丁；
 同窗块数不变时保留 DOM，相同 HTML 跳过重绘；专注模式重挂当下标亮，避免每键暗闪。
@@ -165,14 +180,15 @@ IME 合成态更稳；WebKit 代理透明度门控；保存路径先 flush 编�
 列表 Enter；主题与代码主题；思维导图 / 演示 / 反向链接；macOS Dock 本地化显示名。
 
 另已验收：虚拟化、源码为准、语法高亮、KaTeX / Mermaid、图床与 S3 同步、大纲、查找替换、
-自动保存、段落命令、多标签、版本历史与回收站、直接 PDF（Windows）。
+自动保存、段落命令、多标签、版本历史与回收站。
 
 当前已知限制：
 
-- 安装包由 GitHub Actions 构建；macOS 开发态本机可跑，正式 `.dmg` 仍以 Release 产物为准
-- 剪切 / 粘贴依赖系统合成的 `Ctrl/Cmd+X` / `V`，焦点不在编辑区时可能无反应
-- 直接落盘 PDF 仅 Windows（WebView2）
-- PNG 导出对超长文档可能触及浏览器画布上限
+- 安装包由 GitHub Actions 构建，目前**未签名**（Windows 会弹 SmartScreen；macOS 首次打开需右键 → 打开）
+- 「导出 PDF」写成文件。Linux 若没有 Chrome / Chromium，请改用「打印…」；打印走系统对话框
+- 超长文档的 PNG 会分成多张；单块超过画布上限时请改用 PDF
+- Word 导出为最小实现：脚注、警告框、Mermaid 等复杂对象不转成 Word 对象
+- 拼写：macOS 用系统拼写（系统没有中文词典时只靠内置的常用中文错词表）；Windows / Linux 用内置英文词表与中文错词表
 - S3 需要自建或自备兼容端点；产物默认未签名
 
 ## License

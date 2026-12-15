@@ -1,4 +1,6 @@
 pub mod atomic;
+pub mod docx;
+pub mod drafts;
 pub mod export;
 pub mod history;
 pub mod files;
@@ -9,4 +11,5 @@ pub mod s3_sync;
 pub mod secrets;
 pub mod search;
 pub mod settings;
+pub mod spell;
 pub mod trash;

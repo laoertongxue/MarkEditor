@@ -469,6 +469,9 @@ pub struct SyncRootResult {
     pub skipped: usize,
     pub errors: Vec<String>,
     pub conflict_paths: Vec<String>,
+    /// 这次因为没确认而没有执行的删除（远端删除 + 本地回收站）。
+    pub pending_deletes: usize,
+    pub pending_delete_names: Vec<String>,
 }
 
 fn collect_local_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -520,7 +523,7 @@ fn conflict_copy(path: &Path, bytes: &[u8], stamp: &str) -> Result<String, Strin
 ///   * 本地没了、远端还在 → 删除远端；
 ///   * 远端没了、本地没改 → 把本地移入回收站；
 ///   * 远端没了、本地改过 → 重新上传，避免误删。
-pub fn sync_root(cfg: &SyncConfig, open_paths: &[String]) -> Result<SyncRootResult, String> {
+pub fn sync_root(cfg: &SyncConfig, open_paths: &[String], allow_delete: bool) -> Result<SyncRootResult, String> {
     if !cfg.enabled {
         return Err("S3 同步未启用".to_string());
     }
@@ -592,6 +595,13 @@ pub fn sync_root(cfg: &SyncConfig, open_paths: &[String]) -> Result<SyncRootResu
             // 先移出本次下载集合：即使 DELETE 失败，也不要把用户刚删掉的文件
             // 又从远端下载回来。
             remote.remove(&rel);
+            if !allow_delete {
+                result.pending_deletes += 1;
+                if result.pending_delete_names.len() < 12 {
+                    result.pending_delete_names.push(rel);
+                }
+                continue;
+            }
             match client.delete(key.trim_start_matches('/')) {
                 Ok(()) => {
                     result.deleted_remote += 1;
@@ -617,6 +627,11 @@ pub fn sync_root(cfg: &SyncConfig, open_paths: &[String]) -> Result<SyncRootResu
             } else if open.contains(&path) {
                 // 打开中的文件不静默移走。
                 result.skipped += 1;
+            } else if !allow_delete {
+                result.pending_deletes += 1;
+                if result.pending_delete_names.len() < 12 {
+                    result.pending_delete_names.push(rel);
+                }
             } else {
                 match super::trash::trash_path(&path) {
                     Ok(_) => {

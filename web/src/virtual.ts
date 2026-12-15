@@ -748,6 +748,15 @@ export class Virtualizer {
   }
 
   /**
+   * 块在内容坐标里的顶边和高度。
+   * 用已有高度表，不把未挂载的块拉进 DOM。
+   */
+  blockFrame(i: number): { top: number; height: number } | null {
+    if (i < 0 || i >= this.heights.length) return null
+    return { top: this.yAt(i), height: this.heights[i] ?? 0 }
+  }
+
+  /**
    * 重新取一遍**已挂载**块的 HTML（文档级定义改了之后用）。
    *
    * 为什么只刷已挂载的：没挂载的块在重新挂载时本来就会重新取 HTML →

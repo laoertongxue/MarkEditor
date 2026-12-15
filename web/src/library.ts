@@ -79,6 +79,10 @@ export function createLibrary(h: Handlers) {
       empty.appendChild(pick)
       nav.appendChild(empty)
     } else {
+      const aside = document.createElement('p')
+      aside.className = 'lib-cap'
+      aside.textContent = '这里是当前稿子所在的文件夹。笔记库要在设置里另选。标签会写进文件开头。'
+      nav.appendChild(aside)
       addBtn('全部笔记', notes.length, filter.kind === 'all', () => setFilter({ kind: 'all' }))
       addBtn(
         '无标签',
@@ -101,7 +105,7 @@ export function createLibrary(h: Handlers) {
       if (tags.length) {
         const cap = document.createElement('p')
         cap.className = 'lib-cap'
-        cap.textContent = '标签'
+        cap.textContent = '标签（写在文件开头）'
         nav.appendChild(cap)
         for (const tag of tags) {
           addBtn(
@@ -210,6 +214,13 @@ export function createLibrary(h: Handlers) {
     },
     findByPath(path: string): NoteCard | null {
       return notes.find((n) => n.path === path) ?? null
+    },
+    match(q: string): NoteCard[] {
+      const s = q.trim().toLowerCase()
+      if (!s) return []
+      return notes
+        .filter((n) => n.title.toLowerCase().includes(s) || n.path.toLowerCase().includes(s))
+        .slice(0, 40)
     },
   }
 }

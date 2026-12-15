@@ -31,7 +31,42 @@ import {
   sourceToDom,
   srcRange,
 } from './caret'
-import { BLOCK_COMMANDS, findTarget, rewrite, type BlockCommand } from './paragraph'
+import { BLOCK_COMMANDS, findTarget, rewrite, sourceLineSpan, type BlockCommand } from './paragraph'
+import { applyInline, type InlineCommand } from './inline-format'
+import { shortcutLabel } from './shortcuts'
+import { roughPlain, stripPlaceholderZwsp } from './text-out'
+import { htmlToMarkdown, MAX_HTML } from './paste-html'
+import {
+  isTable,
+  imageWidths,
+  indentList,
+  tableAddRow,
+  tableAlign,
+  tableCellOffset,
+  tableColWidths,
+  tableDataIndex,
+  tableDeleteRow,
+  tableInsertCol,
+  tableMerge,
+  tableSetColWidth,
+  reorderLines,
+  tagsToFrontMatter,
+  withImageAlt,
+  withImageWidth,
+  scopeUserCss,
+} from './markup-edit'
+import { foldEqIn } from './eq-fold'
+import { englishMisses, zhMisses } from './spell'
+
+const INLINE_ITEMS: { cmd: InlineCommand; label: string; accel?: string }[] = [
+  { cmd: 'bold', label: '加粗', accel: 'CmdOrCtrl+B' },
+  { cmd: 'italic', label: '斜体', accel: 'CmdOrCtrl+I' },
+  { cmd: 'inline-code', label: '行内代码', accel: 'CmdOrCtrl+Shift+`' },
+  { cmd: 'strike', label: '删除线', accel: 'CmdOrCtrl+Shift+X' },
+  { cmd: 'highlight', label: '高亮', accel: 'CmdOrCtrl+Shift+H' },
+  { cmd: 'link', label: '链接', accel: 'CmdOrCtrl+K' },
+  { cmd: 'clear-format', label: '清除格式', accel: 'CmdOrCtrl+\\' },
+]
 import { createSlashMenu, detectSlash, filterSlashItems, type SlashMatch } from './slash-menu'
 import { tryListEnter } from './list-enter'
 import {
@@ -51,7 +86,7 @@ import { createMindmapView } from './mindmap'
 import { createPresentView, slidesFromDoc } from './present'
 import { renderMath, runMathSelfTest } from './render-math'
 import { renderDiagrams, runDiagramSelfTest } from './render-diagram'
-import { elementToPng, makeExportStage, runExportSelfTest } from './exporter'
+import { elementToPng, elementToPngPages, makeExportStage, printHtml, runExportSelfTest } from './exporter'
 import { createLibrary, type NoteCard } from './library'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
 import {
@@ -67,6 +102,7 @@ import {
   createUploadPanel,
   renderTabs,
   type CommandItem,
+  type ContextMenuItem,
   type Settings,
   type SettingsPrefs,
   type ReadingView,
@@ -74,6 +110,8 @@ import {
   type TabInfo,
   type TrashEntryInfo,
   type WindowMode,
+  askInApp,
+  askText,
 } from './ui'
 
 type DocMeta = {
@@ -127,6 +165,8 @@ type SyncRootResult = {
   skipped: number
   errors: string[]
   conflict_paths: string[]
+  pending_deletes: number
+  pending_delete_names: string[]
 }
 
 /** Rust 侧 `app::search::SearchHit`。 */
@@ -177,6 +217,10 @@ type Tab = {
   byteLen: number
   /** 当前文档的阅读排版；按文件路径持久化，切换标签各自保留。 */
   reading: ReadingView
+  /** 恢复了历史版本或草稿，还没写入文件。 */
+  restoredPending?: boolean
+  /** 切走时的滚动位置。新标签是 0。 */
+  scrollY?: number
 }
 
 const scroller = document.querySelector<HTMLElement>('#scroller')!
@@ -215,6 +259,8 @@ let paintBaseRaw = ''
 let deferredPatch: EditOut | null = null
 /** 上一帧光标几何：patch 瞬间映射失败时不 display:none，避免丢光标/闪烁重置。 */
 let lastCaretGeom: { left: number; top: number; height: number } | null = null
+/** 量不到光标时只再约一帧，第二帧仍没有就收起，不循环重试。 */
+let caretMissPending = false
 let caretSteadyTimer = 0
 let caretRaf = 0
 
@@ -344,6 +390,7 @@ function snapshot() {
   t.caretRaw = caretRaw
   t.titleBase = titleBase
   t.whole = wholeDoc
+  t.scrollY = scroller.scrollTop
 }
 
 /** 从标签页对象恢复"当前文档"状态（切进来时调用）。 */
@@ -369,7 +416,7 @@ let settings: Settings = {
   image_folder: '',
   autosave_secs: 0,
   history_limit: 100,
-  history_days: 90,
+  history_days: 0,
   s3: { endpoint: '', bucket: '', region: '', public_base: '' },
   sync: {
     enabled: false,
@@ -382,9 +429,12 @@ let settings: Settings = {
     access_key: '',
     secret_key: '',
     has_secret: false,
+    secret_in_file: false,
+    delete_ack: false,
   },
   recent: [],
   notes_root: '',
+  user_css: '',
 }
 
 // --- 前端本地偏好（侧栏 / 版心 / 拼写 / 粘贴上传）-----------------------
@@ -401,6 +451,7 @@ const PREF = {
   startup: 'md-startup',
   recordRecent: 'md-record-recent',
   statusbar: 'md-show-statusbar',
+  fold: 'md-fold-marks',
 }
 
 function loadPrefs(): SettingsPrefs {
@@ -440,6 +491,7 @@ function loadPrefs(): SettingsPrefs {
     startup: startup === 'blank' ? 'blank' : 'last',
     recordRecent: read(PREF.recordRecent) !== '0',
     showStatusbar: read(PREF.statusbar) !== '0',
+    foldMarks: read(PREF.fold) !== '0',
   }
 }
 
@@ -457,6 +509,7 @@ function savePrefs(): void {
     localStorage.setItem(PREF.startup, prefs.startup)
     localStorage.setItem(PREF.recordRecent, prefs.recordRecent ? '1' : '0')
     localStorage.setItem(PREF.statusbar, prefs.showStatusbar ? '1' : '0')
+    localStorage.setItem(PREF.fold, prefs.foldMarks === false ? '0' : '1')
   } catch {
     /* 隐私模式等场景忽略 */
   }
@@ -488,7 +541,15 @@ function loadReadingViews(): Record<string, ReadingView> {
       const fontSize = Number(r.fontSize)
       const colWidth = Number(r.colWidth)
       if (fontSize >= 10 && fontSize <= 48 && colWidth >= 400 && colWidth <= 1200) {
-        out[path] = { fontSize, colWidth }
+        const lineHeight = Number(r.lineHeight)
+        const paraGap = Number(r.paraGap)
+        out[path] = {
+          fontSize,
+          colWidth,
+          fontFamily: typeof r.fontFamily === 'string' ? r.fontFamily : '',
+          lineHeight: lineHeight >= 1.2 && lineHeight <= 2.4 ? lineHeight : 1.8,
+          paraGap: paraGap >= 0 && paraGap <= 48 ? paraGap : 18,
+        }
       }
     }
     return out
@@ -509,6 +570,9 @@ function readingDefaults(): ReadingView {
   return {
     fontSize: 16.5,
     colWidth: 744,
+    fontFamily: '',
+    lineHeight: 1.8,
+    paraGap: 18,
   }
 }
 
@@ -525,8 +589,12 @@ function rememberReading(path: string, r: ReadingView): void {
 function applyReading(r: ReadingView): void {
   document.documentElement.style.setProperty('--md-font-size', `${r.fontSize}px`)
   document.documentElement.style.setProperty('--md-col-w', `${r.colWidth}px`)
+  document.documentElement.style.setProperty('--md-line-h', `calc(var(--md-font-size) * ${r.lineHeight || 1.8})`)
+  document.documentElement.style.setProperty('--md-gap', `${r.paraGap || 18}px`)
+  if (r.fontFamily) document.documentElement.style.setProperty('--md-body-font', r.fontFamily)
+  else document.documentElement.style.removeProperty('--md-body-font')
   lastColWidth = r.colWidth
-  relayoutSoon()
+  relayoutSoon(80)
 }
 
 /** 当前文档在设置面板里的标题。 */
@@ -543,22 +611,32 @@ const sidebarSearchEl = (() => {
   el.id = 'sidebar-search'
   el.hidden = true
   el.innerHTML = `
-    <div class="panel-title">搜索</div>
-    <input type="search" placeholder="在当前文档中查找…" aria-label="在当前文档中查找" />
-    <div class="panel-empty">输入关键词后回车，打开查找面板。跨文件搜索后续再补。</div>
+    <div class="panel-title">筛选侧栏</div>
+    <input type="search" placeholder="按文件名筛选" aria-label="按文件名筛选侧栏" />
+    <div class="panel-empty">这里只按文件名筛侧栏。在本文查找用菜单里的查找。下面是在笔记库正文里查找。</div>
+    <div id="file-filter-hits"></div>
+    <button type="button" id="vault-search" class="panel-btn">在笔记库中查找</button>
+    <div id="vault-hits"></div>
   `
   const input = el.querySelector('input')!
+  const fileHits = el.querySelector<HTMLElement>('#file-filter-hits')!
+  const paintFileFilter = () => {
+    fileHits.replaceChildren()
+    for (const note of library.match(input.value)) {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'panel-btn'
+      b.textContent = note.title || note.path.split(/[\\/]/).pop() || note.path
+      b.onclick = () => void openDoc(note.path, true)
+      fileHits.appendChild(b)
+    }
+  }
+  input.addEventListener('input', paintFileFilter)
+  el.querySelector('#vault-search')?.addEventListener('click', () => void searchVault(input.value))
   input.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter') return
     e.preventDefault()
-    void openSearch()
-    const q = input.value.trim()
-    if (!q) return
-    const panelInput = document.querySelector<HTMLInputElement>('#search-panel .panel-input')
-    if (panelInput) {
-      panelInput.value = q
-      panelInput.dispatchEvent(new Event('input', { bubbles: true }))
-    }
+    paintFileFilter()
   })
   return el
 })()
@@ -630,7 +708,7 @@ const proxy = new Proxy(overlay, {
     drawCaret()
   },
 })
-proxy.ta.spellcheck = prefs.spellcheck
+proxy.ta.spellcheck = false
 srcMode.spellcheck = prefs.spellcheck
 
 // --- 打开 ---------------------------------------------------------------
@@ -645,6 +723,10 @@ async function main() {
   }
   settings = await invoke<Settings>('load_settings')
   applySettings()
+  void applyUserCss()
+  void invoke<string>('app_platform')
+    .then((os) => applyRevealPhrase(os))
+    .catch(() => undefined)
 
   const pending = await invoke<string[]>('take_pending_paths')
   // 外部打开请求优先；HMR/刷新用 sessionStorage；冷启动按「通用 → 启动」。
@@ -669,6 +751,21 @@ async function main() {
         await renderDiagrams(el)
         await resolveLocalImages(el, i)
         enhanceWikilinks(el)
+        wireFrontMatter(el, i)
+        const src = i === activeBlock && activeRaw ? activeRaw : await sourceOf(i)
+        if (src && prefs.foldMarks !== false) foldEqIn(el, src)
+        if (src) {
+          applyImageWidths(el, src)
+          if (isTable(src)) {
+            applyTableWidths(el, src)
+            wireTable(el, i)
+          }
+        }
+        wireDocAnchors(el)
+        wireBlockGrip(el, i)
+        wireLinkHints(el)
+        if (src) void fillLiveToc(el, src)
+        paintFindMarks()
         // 公式和图表的盒子要算进块高，否则下一块会盖上来。
         // 高度变了才重量。重量很贵（要读全量布局）——每次按键都重量的话，
         // "按键→上屏"的 P95 会从 3 ms 顶到 50 ms 以上（实测踩过）。
@@ -718,6 +815,7 @@ async function main() {
   if (path) lastSavedAt = Date.now()
 
   wireInput()
+  paintShortcutChrome()
   // 侧栏面板槽：文件 / 大纲 / 搜索互斥；其余仍是 body 级浮层。
   const sidebarPanelHost = document.querySelector<HTMLElement>('#sidebar-panel')!
   sidebarPanelHost.appendChild(library.el)
@@ -745,6 +843,13 @@ async function main() {
   syncTopbarHeight()
   // 侧栏开合会改滚动容器尺寸 → 虚拟滚动器要重新算视口。
   new ResizeObserver(() => v?.update()).observe(scroller)
+  scroller.addEventListener(
+    'scroll',
+    () => {
+      if (!v?.nodeAt(activeBlock)) document.getElementById('math-bar')?.remove()
+    },
+    { passive: true },
+  )
   // 窗口尺寸变了（含最大化 / 拖边）：宽度变了要重新校准折行与高度。
   let resizeTimer = 0
   window.addEventListener('resize', () => {
@@ -950,6 +1055,7 @@ async function openDoc(path: string, newTab: boolean): Promise<DocMeta> {
   else tabs.push(t)
   await gotoTab(id)
   rememberRecent(t.path)
+  void maybeOfferDraft(t)
   return meta
 }
 
@@ -979,6 +1085,7 @@ async function newDoc(): Promise<DocMeta> {
   await gotoTab(id)
   beginEmptyEdit()
   if (shellReady) updateWelcome(true)
+  offerAutosaveOnce()
   return meta
 }
 
@@ -998,7 +1105,8 @@ function syncTopbarHeight() {
 async function gotoTab(id: string): Promise<void> {
   const target = tabs.find((t) => t.id === id)
   if (!target) return
-  if (id !== curId) {
+  const switched = id !== curId
+  if (switched) {
     snapshot()
     curId = id
     restore(target)
@@ -1011,6 +1119,7 @@ async function gotoTab(id: string): Promise<void> {
   applyReading(target.reading)
   readingPanel.refresh()
   v.setBlocks(target.blocks)
+  if (switched) scroller.scrollTop = target.scrollY ?? 0
   docCharsCache = -1
   lastSavedAt = target.savedAt
   await v.whenSettled()
@@ -1049,7 +1158,7 @@ async function closeTab(id: string): Promise<boolean> {
   if (!t) return true
   if (t.dirty) {
     if (t.id !== curId) await gotoTab(t.id)
-    const choice = await askSave(tabTitle(t))
+    const choice = await askSave(tabTitle(t), !!t.restoredPending, !t.path)
     if (choice === 'cancel') return false
     if (choice === 'save') {
       const ok = await saveTab(t)
@@ -1085,8 +1194,10 @@ async function saveTab(t: Tab): Promise<boolean> {
     if (t.id === curId) {
       dirty = false
       lastSavedAt = t.savedAt
+      t.restoredPending = false
       updateTitle()
     }
+    void invoke('delete_draft', { key: draftKey(t) }).catch(() => undefined)
     if (out.scrubbed) await resyncAfterScrub(t)
     renderTabBar()
     void refreshLibrary()
@@ -1112,14 +1223,18 @@ function tabTitle(t: Tab): string {
 type SaveChoice = 'save' | 'discard' | 'cancel'
 
 /** 保存 / 不保存 / 取消。关标签和关窗口共用。 */
-function askSave(name: string): Promise<SaveChoice> {
+function askSave(name: string, restored = false, untitled = false): Promise<SaveChoice> {
   return new Promise((resolve) => {
     const back = document.createElement('div')
     back.className = 'modal-back'
     const box = document.createElement('div')
     box.className = 'modal-box'
     const text = document.createElement('p')
-    text.textContent = `「${name}」有未保存的修改。`
+    text.textContent = untitled
+      ? `「${name}」还没有保存位置。`
+      : restored
+        ? `「${name}」恢复的版本还没有写入文件。`
+        : `「${name}」有未保存的修改。`
     const actions = document.createElement('div')
     actions.className = 'modal-actions'
     const finish = (choice: SaveChoice) => {
@@ -1127,7 +1242,7 @@ function askSave(name: string): Promise<SaveChoice> {
       resolve(choice)
     }
     for (const [label, choice] of [
-      ['保存', 'save'],
+      [untitled ? '另存为' : '保存', 'save'],
       ['不保存', 'discard'],
       ['取消', 'cancel'],
     ] as const) {
@@ -1154,7 +1269,7 @@ async function onCloseRequested() {
     for (const t of [...tabs]) {
       if (!tabs.includes(t) || !t.dirty) continue
       await gotoTab(t.id)
-      const choice = await askSave(tabTitle(t))
+      const choice = await askSave(tabTitle(t), !!t.restoredPending, !t.path)
       if (choice === 'cancel') return
       if (choice === 'save') {
         const ok = await saveTab(t)
@@ -1197,15 +1312,28 @@ function compactFirstPaint(s: string): string {
   return m ? `首屏 ${m[1]} ms` : s
 }
 
+let selectionChars = 0
+
+function selectionCountText(): string {
+  const ord = spanOrdered()
+  if (ord && (ord.b0 !== ord.b1 || ord.r0 !== ord.r1)) {
+    return selectionChars > 0 ? `已选 ${selectionChars} 字` : ''
+  }
+  const a = proxy.ta.selectionStart ?? 0
+  const b = proxy.ta.selectionEnd ?? a
+  const n = Math.abs(b - a)
+  return n > 0 ? `已选 ${n} 字` : ''
+}
+
 function paintStats(): void {
   const bar = document.querySelector('#statusbar')
   bar?.classList.toggle('diag', showDiag)
   if (showDiag) {
     stats.textContent = [...baseParts, ...(statsExtra ? [statsExtra] : [])].join(' | ')
-    if (ui.statusPerf) ui.statusPerf.textContent = ''
+    if (ui.statusPerf) ui.statusPerf.textContent = compactTimingText()
   } else {
     stats.textContent = statsExtra || ''
-    if (ui.statusPerf) ui.statusPerf.textContent = compactTimingText()
+    if (ui.statusPerf) ui.statusPerf.textContent = selectionCountText()
   }
   bar?.classList.toggle('flash', !showDiag && !!statsExtra)
 }
@@ -1219,6 +1347,44 @@ function renderStats(extra?: string) {
     statsExtra = ''
     paintStats()
   }, 4000)
+}
+
+/** 失败提示：叠在窗口底边，不推动正文。同一条替换上一条。 */
+let failTimer = 0
+function reportFailure(message: string, action?: { label: string; run: () => void }): void {
+  let el = document.getElementById('fail-toast')
+  if (!el) {
+    el = document.createElement('div')
+    el.id = 'fail-toast'
+    el.setAttribute('role', 'alert')
+    document.body.appendChild(el)
+  }
+  el.replaceChildren()
+  const msg = document.createElement('span')
+  msg.textContent = message
+  el.appendChild(msg)
+  if (action) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.textContent = action.label
+    btn.onclick = () => {
+      el!.hidden = true
+      action.run()
+    }
+    el.appendChild(btn)
+  }
+  const close = document.createElement('button')
+  close.type = 'button'
+  close.textContent = '关闭'
+  close.onclick = () => {
+    el!.hidden = true
+  }
+  el.appendChild(close)
+  el.hidden = false
+  window.clearTimeout(failTimer)
+  failTimer = window.setTimeout(() => {
+    el!.hidden = true
+  }, 6000)
 }
 
 // --- 窗口模式 / 上下文栏 / 文档信息 ------------------------------------
@@ -1281,10 +1447,12 @@ function lineOfCaret(): number {
 function updateDirtyUI(): void {
   if (ui.statusSaved) {
     ui.statusSaved.textContent = dirty
-      ? '已编辑'
+      ? '未保存 · 点击保存'
       : lastSavedAt > 0
         ? `已保存 · ${fmtTime(lastSavedAt)}`
         : '已保存'
+    ui.statusSaved.classList.toggle('is-dirty', dirty)
+    ui.statusSaved.title = dirty ? (cur()?.path ? '点击保存到当前文件' : '点击另存为') : ''
   }
   if (ui.statusChars) ui.statusChars.textContent = lastCharText
   if (ui.statusLine) ui.statusLine.textContent = `第 ${lineOfCaret()} 行`
@@ -1348,12 +1516,13 @@ function syncSrcButtons(): void {
 let lastColWidth = prefs.colWidth
 let relayoutTimer = 0
 
-function relayoutSoon(): void {
+function relayoutSoon(wait = 30): void {
   clearTimeout(relayoutTimer)
   relayoutTimer = window.setTimeout(() => {
     v?.relayout()
+    v?.remeasure()
     v?.update()
-  }, 30)
+  }, wait)
 }
 
 function applyPrefs(): void {
@@ -1364,7 +1533,7 @@ function applyPrefs(): void {
   document.documentElement.dataset.mode = prefs.showSidebar ? 'detailed' : 'minimal'
   document.documentElement.style.setProperty('--sidebar-w', `${prefs.sidebarWidth}px`)
   document.documentElement.style.setProperty('--content-inset', '80px')
-  proxy.ta.spellcheck = prefs.spellcheck
+  proxy.ta.spellcheck = false
   srcMode.spellcheck = prefs.spellcheck
   applySidebarPanels()
   for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-rail .rail-btn[data-tab]')) {
@@ -1458,6 +1627,21 @@ let welcomeDismissed = false
 /** 首屏挂好之后，后续 newDoc / 点入编辑才 dismiss 欢迎页。 */
 let shellReady = false
 
+const SAMPLE_DOC = `# 第一段
+
+这一段可以改，里面有一个[链接](https://example.com)。
+
+| 甲 | 乙 |
+| --- | --- |
+| 1 | 2 |
+
+$$
+e=mc^2
+$$
+
+![示意图](data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='40'%3E%3Crect width='120' height='40' fill='%23f4efe6'/%3E%3Ctext x='12' y='26' font-size='16' fill='%23333'%3E%E7%A4%BA%E6%84%8F%3C/text%3E%3C/svg%3E)
+`
+
 function wireWelcome(): void {
   const host = ui.welcome
   if (!host) return
@@ -1472,6 +1656,26 @@ function wireWelcome(): void {
     })
   })
   host.querySelector('[data-welcome="open"]')?.addEventListener('click', () => void doOpen())
+  host.querySelector('[data-welcome="sample"]')?.addEventListener('click', () => {
+    const t = cur()
+    const alreadyEmpty =
+      !!t && !t.path && !t.dirty && (typeof v === 'undefined' || v.metaCount() === 0 || docChars() === 0)
+    const go = alreadyEmpty ? Promise.resolve() : newDoc()
+    void go.then(async () => {
+      updateWelcome(true)
+      beginEmptyEdit()
+      const tab = tid()
+      await enqueueTabEdit(tab, async () => {
+        const out = await invoke<EditOut>('edit', {
+          tab,
+          start: 0,
+          end: 0,
+          text: SAMPLE_DOC,
+        })
+        applyEdit(out, false, tab)
+      })
+    })
+  })
   host.querySelector('[data-welcome="folder"]')?.addEventListener('click', () => {
     void pickNotesRoot().then(() => {
       setSidebarTab('files')
@@ -1500,6 +1704,7 @@ function updateWelcome(forceHide = false): void {
   const show = !t || emptyUntitled
   host.hidden = !show
   document.getElementById('scroller')?.classList.toggle('welcome-hidden', show)
+  if (show) void fillWelcomeRecent()
 }
 
 /** 标签栏。 */
@@ -1529,6 +1734,8 @@ function applySettings() {
   applyCodeTheme(document.documentElement, settings.code_theme || 'auto', uiDark)
   applyAutosave()
   paintCodeThemeMenu()
+  paintVaultRails()
+  maybeStartupNotices()
 }
 
 // --- 自动保存 -----------------------------------------------------------
@@ -1545,11 +1752,248 @@ let autosaveSecs = 0
  */
 function applyAutosave() {
   const secs = Math.min(3600, Math.max(0, Math.floor(settings.autosave_secs || 0)))
-  if (secs === autosaveSecs) return
   autosaveSecs = secs
-  clearInterval(autosaveTimer)
+  clearTimeout(autosaveTimer)
   autosaveTimer = 0
-  if (secs > 0) autosaveTimer = window.setInterval(() => void runAutosave(), secs * 1000)
+  if (secs > 0) scheduleIdle()
+}
+
+/** 从最后一次编辑起算。自动保存关闭时仍在 10 秒后写崩溃草稿，不写用户文件。 */
+function scheduleIdle() {
+  clearTimeout(autosaveTimer)
+  const secs = autosaveSecs > 0 ? autosaveSecs : 10
+  autosaveTimer = window.setTimeout(() => {
+    autosaveTimer = 0
+    void runIdle()
+  }, secs * 1000)
+}
+
+function draftKey(t: Tab): string {
+  if (t.path) {
+    let h = 2166136261
+    for (let i = 0; i < t.path.length; i++) {
+      h ^= t.path.charCodeAt(i)
+      h = Math.imul(h, 16777619)
+    }
+    return `p${(h >>> 0).toString(16)}`
+  }
+  return `untitled-${t.id.replace(/[^A-Za-z0-9]/g, '')}`
+}
+
+async function writeDrafts() {
+  for (const t of tabs) {
+    if (!t.dirty) continue
+    try {
+      const text = await invoke<string>('get_document_text', { tab: t.id })
+      await invoke('write_draft', {
+        key: draftKey(t),
+        path: t.path,
+        title: tabTitle(t),
+        text,
+      })
+    } catch {
+      /* 草稿失败不打断编辑 */
+    }
+  }
+}
+
+async function maybeOfferDraft(t: Tab) {
+  if (!t.path) return
+  try {
+    const draft = await invoke<{ text: string; newer: boolean } | null>('read_draft', { key: draftKey(t) })
+    if (!draft?.newer || draft.text === undefined) {
+      offerAutosaveOnce()
+      return
+    }
+    const current = await invoke<string>('get_document_text', { tab: t.id })
+    if (current === draft.text) {
+      await invoke('delete_draft', { key: draftKey(t) })
+      offerAutosaveOnce()
+      return
+    }
+    showDraftBanner(t, draft.text)
+    return
+  } catch {
+    /* 没有草稿 */
+  }
+  offerAutosaveOnce()
+}
+
+/** 关掉确认不删草稿。恢复或丢弃才删。 */
+function showDraftBanner(t: Tab, text: string): void {
+  document.getElementById('autosave-ask')?.remove()
+  let bar = document.getElementById('draft-banner')
+  if (!bar) {
+    bar = document.createElement('div')
+    bar.id = 'draft-banner'
+    const host = document.getElementById('workarea') || document.body
+    host.prepend(bar)
+  }
+  bar.replaceChildren()
+  const msg = document.createElement('span')
+  const title = document.createElement('strong')
+  title.textContent = '恢复草稿'
+  msg.textContent = '这篇有一份更新的草稿，还没写入文件。'
+  const restore = document.createElement('button')
+  restore.type = 'button'
+  restore.textContent = '恢复'
+  restore.onclick = () => {
+    bar!.remove()
+    offerAutosaveOnce()
+    void (async () => {
+      if (t.id !== curId) await gotoTab(t.id)
+      await applyDocumentText(t, text)
+      t.restoredPending = true
+      await invoke('delete_draft', { key: draftKey(t) })
+    })()
+  }
+  const later = document.createElement('button')
+  later.type = 'button'
+  later.textContent = '以后再说'
+  later.onclick = () => {
+    bar!.remove()
+    offerAutosaveOnce()
+  }
+  const drop = document.createElement('button')
+  drop.type = 'button'
+  drop.textContent = '丢弃'
+  drop.onclick = () => {
+    bar!.remove()
+    offerAutosaveOnce()
+    void invoke('delete_draft', { key: draftKey(t) })
+  }
+  bar.append(title, msg, restore, later, drop)
+}
+
+let spellGen = 0
+
+function scheduleSpell() {
+  if (!prefs.spellcheck || srcModeOn || proxy.ime.isComposing) {
+    clearSpellMarks()
+    return
+  }
+  const bag = spellPieces()
+  if (!bag.text.trim()) {
+    clearSpellMarks()
+    return
+  }
+  const gen = ++spellGen
+  void (async () => {
+    let ranges: { start: number; end: number }[] = []
+    try {
+      const out = await invoke<{ system: boolean; ranges: [number, number][] }>('spellcheck_text', {
+        text: bag.text,
+      })
+      if (gen !== spellGen) return
+      const sys = out.system
+        ? out.ranges.map(([start, len]) => ({ start, end: start + len }))
+        : englishMisses(bag.text)
+      ranges = [...sys, ...zhMisses(bag.text)]
+    } catch {
+      if (gen !== spellGen) return
+      ranges = [...englishMisses(bag.text), ...zhMisses(bag.text)]
+    }
+    if (gen !== spellGen) return
+    clearSpellMarks()
+    let n = 0
+    for (const miss of ranges) {
+      if (n >= 400) break
+      n += paintSpellRange(bag.pieces, miss.start, miss.end)
+    }
+  })()
+}
+
+function spellPieces(): { text: string; pieces: { node: Text; start: number; len: number }[] } {
+  const pieces: { node: Text; start: number; len: number }[] = []
+  let text = ''
+  const blks = [...content.querySelectorAll<HTMLElement>('.blk')]
+  for (const blk of blks) {
+    if (text.length >= 20000) break
+    const walker = document.createTreeWalker(blk, NodeFilter.SHOW_TEXT)
+    let node: Node | null
+    while ((node = walker.nextNode())) {
+      if (text.length >= 20000) break
+      const parent = (node as Text).parentElement
+      if (!parent || parent.closest('code, pre, .katex, .md-math')) continue
+      const raw = node.textContent || ''
+      if (!raw.trim()) continue
+      const slice = raw.slice(0, 20000 - text.length)
+      if (text) text += '\n'
+      pieces.push({ node: node as Text, start: text.length, len: slice.length })
+      text += slice
+    }
+  }
+  return { text, pieces }
+}
+
+function paintSpellRange(
+  pieces: { node: Text; start: number; len: number }[],
+  start: number,
+  end: number,
+): number {
+  let n = 0
+  const host = content.getBoundingClientRect()
+  for (const piece of pieces) {
+    const a = Math.max(start, piece.start)
+    const b = Math.min(end, piece.start + piece.len)
+    if (b <= a || !piece.node.isConnected) continue
+    const range = document.createRange()
+    range.setStart(piece.node, a - piece.start)
+    range.setEnd(piece.node, b - piece.start)
+    const rect = range.getBoundingClientRect()
+    if (!rect.width) continue
+    const mark = document.createElement('div')
+    mark.className = 'spell-miss'
+    mark.style.left = `${rect.left - host.left + content.scrollLeft}px`
+    mark.style.top = `${rect.bottom - host.top + content.scrollTop - 2}px`
+    mark.style.width = `${rect.width}px`
+    overlay.appendChild(mark)
+    n++
+  }
+  return n
+}
+
+function clearSpellMarks() {
+  overlay.querySelectorAll('.spell-miss').forEach((n) => n.remove())
+}
+
+let mathTimer = 0
+function scheduleMathBar() {
+  clearTimeout(mathTimer)
+  mathTimer = window.setTimeout(showMathBar, 80)
+}
+
+function showMathBar() {
+  document.querySelectorAll('.math-edit').forEach((n) => n.remove())
+  if (srcModeOn || activeBlock < 0) return
+  const src = activeRaw
+  const trimmed = src.trim()
+  const formula = trimmed.startsWith('$$') || trimmed.startsWith('$') || trimmed.startsWith('```math') || trimmed.startsWith('```katex')
+  if (!formula) return
+  const blk = v?.nodeAt(activeBlock)
+  if (!blk) return
+  const area = document.createElement('textarea')
+  area.className = 'math-edit'
+  area.value = src
+  area.spellcheck = false
+  area.setAttribute('aria-label', '编辑公式')
+  const index = activeBlock
+  const before = src
+  area.addEventListener('blur', () => {
+    const next = area.value
+    if (next !== before) void mutateBlock(index, () => next)
+  })
+  blk.appendChild(area)
+}
+
+async function runIdle() {
+  if (proxy.ime.isComposing) {
+    scheduleIdle()
+    return
+  }
+  await writeDrafts()
+  if (autosaveSecs > 0) await runAutosave()
+  scheduleSpell()
 }
 
 /** 定时到了：把所有**脏**标签存盘（没路径的新文档跳过——存不了）。 */
@@ -1566,15 +2010,32 @@ async function runAutosave() {
 function rememberRecent(path: string) {
   if (!path || !prefs.recordRecent) return
   settings.recent = [path, ...settings.recent.filter((p) => p !== path)].slice(0, 20)
-  void invoke('save_settings', { settings })
+  void invoke('save_settings', { settings }).then(() => invoke('refresh_app_menu').catch(() => undefined))
 }
 
 // --- 输入接线 -----------------------------------------------------------
 
 function wireInput() {
   // 点击渲染层 → 把点击位置换算成源码偏移 → 激活该块。
+  content.addEventListener('dragover', (e) => {
+    const types = e.dataTransfer?.types
+    if (types && [...types].includes('application/x-mo-block')) e.preventDefault()
+  })
+  content.addEventListener('drop', (e) => {
+    const raw = e.dataTransfer?.getData('application/x-mo-block') || ''
+    if (!raw) return
+    e.preventDefault()
+    const from = Number(raw)
+    const blk = (e.target as HTMLElement).closest?.('.blk') as HTMLElement | null
+    const to = Number(blk?.dataset.index)
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from === to) return
+    void moveBlock(from, to)
+  })
   content.addEventListener('mousedown', (e) => {
     const t = e.target as HTMLElement
+    if (t.id === 'img-handle' || t.closest?.('.fm-toggle') || t.closest?.('.col-resize')) return
+    const img = t.closest?.('img') as HTMLImageElement | null
+    if (img) selectImage(img)
     // 任务列表的勾选框：点击 = 勾选/取消勾选（改源码里的 "[ ]" ↔ "[x]"）。
     if (t instanceof HTMLInputElement && t.type === 'checkbox') {
       e.preventDefault()
@@ -1588,17 +2049,16 @@ function wireInput() {
       void jumpToFootnote(fnref)
       return
     }
-    // 双链：点 [[标题]] 打开对应笔记。
+    // 单击打开链接。⌥ 单击才把光标放进文字里编辑。
+    const editLink = e.altKey
     const wiki = t.closest?.('a.md-wikilink') as HTMLAnchorElement | null
-    if (wiki) {
+    if (wiki && !editLink) {
       e.preventDefault()
       void openWikilink(wiki.dataset.wiki || wiki.textContent || '')
       return
     }
-    // 外链（M3.2）：解析出来的引用式链接要能点开。
-    // 只放行 http/https/mailto：文档里的 `javascript:` 之类不该被执行。
     const link = t.closest?.('a[href]') as HTMLAnchorElement | null
-    if (link) {
+    if (link && !editLink) {
       const href = link.getAttribute('href') ?? ''
       if (/^(https?:|mailto:)/i.test(href)) {
         e.preventDefault()
@@ -1689,7 +2149,7 @@ function wireInput() {
         const index = blk ? Number(blk.dataset.index) : NaN
         void (async () => {
           if (Number.isFinite(index)) await activateAt(index, e.clientX, e.clientY)
-          ctxMenu.show(e.clientX, e.clientY)
+          showEditorContextMenu(e.clientX, e.clientY, t)
         })()
         return
       }
@@ -1706,6 +2166,19 @@ function wireInput() {
     const tab = tid()
     const value = srcMode.value
     lastEdit = enqueueTabEdit(tab, () => commitSource(tab, value))
+  })
+  srcMode.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return
+    const at = srcMode.selectionStart ?? 0
+    const next = indentList(srcMode.value, at, e.shiftKey)
+    if (next == null) return
+    e.preventDefault()
+    if (next === srcMode.value) return
+    const delta = next.length - srcMode.value.length
+    srcMode.value = next
+    const caret = Math.max(0, at + delta)
+    srcMode.setSelectionRange(caret, caret)
+    srcMode.dispatchEvent(new Event('input', { bubbles: true }))
   })
   scroller.addEventListener('mousedown', (e) => {
     if (v.metaCount() !== 0) return
@@ -1734,7 +2207,10 @@ function wireInput() {
   ui.statusFocus?.addEventListener('click', () => toggleFocusMode())
   ui.statusTypewriter?.addEventListener('click', () => toggleTypewriterMode())
   ui.statusZen?.addEventListener('click', () => toggleZenMode())
-  ui.statusChars?.addEventListener('click', () => void openSearch())
+  ui.statusChars?.addEventListener('click', () => showWordCount())
+  ui.statusSaved?.addEventListener('click', () => {
+    if (dirty) void doSave()
+  })
   ui.splitBtn?.addEventListener('click', () => void toggleSplitPreview())
   applyFocusMark()
   applyTypewriterChrome()
@@ -1798,7 +2274,7 @@ function wireInput() {
         void doRedo()
         break
       case 'copy':
-        void copySource()
+        void copyRendered()
         break
       case 'select-all':
         void selectAll()
@@ -1824,11 +2300,53 @@ function wireInput() {
       case 'table':
         void runBlockCommand(cmd as BlockCommand)
         break
+      case 'footnote':
+        void insertFootnote()
+        break
+      case 'toc':
+        void insertToc()
+        break
+      case 'check-update':
+        void checkUpdates(true)
+        break
       case 'copy-plain':
         void copyPlainText()
         break
       case 'copy-html':
         void copyHtml()
+        break
+      case 'copy-markdown':
+        void copyMarkdown()
+        break
+      case 'bold':
+      case 'italic':
+      case 'inline-code':
+      case 'strike':
+      case 'link':
+      case 'highlight':
+      case 'clear-format':
+        void runInline(cmd as InlineCommand)
+        break
+      case 'insert-image':
+        pickImage()
+        break
+      case 'print':
+        void printDocument()
+        break
+      case 'export-docx':
+        void doExport('docx')
+        break
+      case 'pick-notes-root':
+        void pickNotesRoot()
+        break
+      case 'about':
+        void showAbout()
+        break
+      case 'shortcuts':
+        showShortcuts()
+        break
+      case 'look-up':
+        void lookUpSelection()
         break
       case 'focus':
         toggleFocusMode()
@@ -1938,7 +2456,16 @@ function wireInput() {
   })
   // 原生菜单栏（Rust 侧）：点条目或按加速键 → 发事件 → 走同一套分发。
   void import('@tauri-apps/api/event').then(({ listen }) => {
-    void listen<string>('menu-cmd', (event) => runCmd(event.payload))
+    void listen<string>('menu-cmd', (event) => {
+      const id = event.payload
+      if (id === 'recent-empty') return
+      if (id.startsWith('recent-')) {
+        const n = Number(id.slice('recent-'.length))
+        if (Number.isFinite(n)) openRecentDocument(n)
+        return
+      }
+      runCmd(id)
+    })
   })
   document.addEventListener('click', () => setMenu(false))
   document.addEventListener('click', (e) => {
@@ -2021,9 +2548,19 @@ function wireInput() {
   document.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey)) return
     const k = e.key.toLowerCase()
-    if (k === 'k' && !e.shiftKey) {
+    if (k === 'k' && !e.shiftKey && !e.altKey) {
+      e.preventDefault()
+      if (editorFocused()) void runInline('link')
+      else openCommandPalette()
+      return
+    }
+    if (k === 'p' && e.shiftKey && !e.altKey) {
       e.preventDefault()
       openCommandPalette()
+      return
+    }
+    if (editorFocused() && handleFormatChord(e)) {
+      e.preventDefault()
       return
     }
     if (k === 's') {
@@ -2058,20 +2595,37 @@ function wireInput() {
       void openSearch()
       return
     }
-    // Ctrl+H = 查找替换（经典快捷键；面板里同时有查找与替换）
-    if (k === 'h' && !e.shiftKey) {
-      e.preventDefault()
-      void openSearch()
-      return
-    }
     if (k === 'a' && !e.shiftKey) {
       e.preventDefault()
       void selectAll()
       return
     }
-    if (k === 'c' && !e.shiftKey) {
+    if (k === 'c' && e.shiftKey && !e.altKey) {
+      if (focusInForeignField()) return
       e.preventDefault()
-      void copySource()
+      void copyMarkdown()
+      return
+    }
+    if (k === 'c' && !e.shiftKey) {
+      if (focusInForeignField()) return
+      e.preventDefault()
+      void copyRendered()
+      return
+    }
+    if (k === 'x' && !e.shiftKey && !e.altKey) {
+      if (focusInForeignField()) return
+      if (!hasEditorSelection()) return
+      e.preventDefault()
+      void cutSelection()
+      return
+    }
+    if (k === 'v' && !e.shiftKey && !e.altKey) {
+      if (focusInForeignField()) return
+      if (document.activeElement === proxy.ta || document.activeElement === srcMode) return
+      e.preventDefault()
+      if (viewMode === 'source') srcMode.focus()
+      else proxy.ta.focus({ preventScroll: true })
+      void pasteFromClipboard()
       return
     }
     if (k === 'm' && e.shiftKey) {
@@ -2079,7 +2633,8 @@ function wireInput() {
       toggleMode()
       return
     }
-    if (k === 'e' && !e.shiftKey) {
+    if ((k === 'e' || k === '/') && !e.shiftKey && !e.altKey) {
+      if (focusInForeignField()) return
       e.preventDefault()
       void toggleSourceMode()
       return
@@ -2172,6 +2727,13 @@ async function activateBlock(
   applyFocusMark()
   drawCaret()
   updateDirtyUI()
+  if (blk.querySelector('.md-fm')) {
+    fmOpen = true
+    blk.classList.remove('fm-collapsed')
+    const btn = blk.querySelector('.fm-toggle')
+    if (btn) btn.textContent = '收起文件开头'
+    v.remeasure(index)
+  }
 }
 
 /** 点击渲染层 → 换算成源码偏移 → 激活该块。 */
@@ -2374,9 +2936,9 @@ async function syncSourceView(tab: string) {
  */
 function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?: string) {
   const t = tabs.find((x) => x.id === origin)
-  if (t) {
-    t.dirty = true
-    t.rev++
+    if (t) {
+      t.dirty = true
+      t.rev++
     if (!keepCaret) t.whole = false
   }
   if (!keepCaret && origin === curId) wholeDoc = false
@@ -2400,6 +2962,7 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
       }
     }
     renderTabBar()
+    scheduleIdle()
     return
   }
   // 组字期禁止重挂活动块 DOM（候选窗会抖）；元数据仍更新，HTML 延后。
@@ -2432,7 +2995,10 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   renderTabBar()
   docCharsCache = -1
   scheduleDocInfo()
-  if (keepCaret) return
+  if (keepCaret) {
+    scheduleIdle()
+    return
+  }
   activeBlock = out.caret_block
   activeRaw = out.caret_source
   activeNorm = normalizeSource(activeRaw)
@@ -2470,11 +3036,14 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   scheduleDrawCaret()
   updateDirtyUI()
   scheduleDocInfo()
+  scheduleIdle()
+  scheduleMathBar()
 }
 
 /** 跨块选择：锚点和焦点都是块内原始偏移。同一块里的选择仍交给 textarea。 */
 type SpanSel = { aBlock: number; aRaw: number; fBlock: number; fRaw: number }
 let spanSel: SpanSel | null = null
+let dragPlain = ''
 let spanPaint = 0
 let navTail: Promise<void> = Promise.resolve()
 let dragging = false
@@ -2505,31 +3074,132 @@ function queueNav(job: () => Promise<void>) {
   navTail = navTail.then(job, job)
 }
 
+const SPAN_BAND_MAX = 200
+
+function paintBand(top: number, height: number): void {
+  if (height < 1) return
+  const mark = document.createElement('div')
+  mark.className = 'md-sel'
+  mark.style.left = '0px'
+  mark.style.top = `${top}px`
+  mark.style.width = `${Math.max(content.clientWidth, 1)}px`
+  mark.style.height = `${height}px`
+  wireSelDrag(mark)
+  overlay.appendChild(mark)
+}
+
+function paintGlyphs(el: HTMLElement, src: string, s: number, e: number, host: DOMRect): number {
+  let n = 0
+  for (const r of sourceRangeRects(el, src, s, e)) {
+    if (r.width < 1 || r.height < 1) continue
+    const mark = document.createElement('div')
+    mark.className = 'md-sel'
+    mark.style.left = `${r.left - host.left}px`
+    mark.style.top = `${r.top - host.top}px`
+    mark.style.width = `${r.width}px`
+    mark.style.height = `${r.height}px`
+    wireSelDrag(mark)
+    overlay.appendChild(mark)
+    n++
+  }
+  return n
+}
+
+function wireSelDrag(mark: HTMLElement): void {
+  mark.draggable = true
+  mark.addEventListener('dragstart', (e) => {
+    const text = dragPlain
+    if (!text) {
+      e.preventDefault()
+      return
+    }
+    e.dataTransfer?.setData('text/plain', text)
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy'
+  })
+  mark.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return
+    const x = e.clientX
+    const y = e.clientY
+    const up = (ev: MouseEvent) => {
+      window.removeEventListener('mouseup', up)
+      if (Math.hypot(ev.clientX - x, ev.clientY - y) > 1) return
+      mark.style.pointerEvents = 'none'
+      const under = document.elementFromPoint(x, y) as HTMLElement | null
+      mark.style.pointerEvents = ''
+      const blk = under?.closest?.('.blk') as HTMLElement | null
+      const index = Number(blk?.dataset.index)
+      if (!Number.isFinite(index)) return
+      void activateAt(index, x, y)
+    }
+    window.addEventListener('mouseup', up)
+  })
+}
+
 async function drawSpan() {
-  clearSpanPaint()
-  const ord = spanOrdered()
-  if (!ord || (ord.b0 === ord.b1 && ord.r0 === ord.r1)) return
+  if (proxy.ime.isComposing) return
   const gen = ++spanPaint
+  clearSpanPaint()
+  dragPlain = ''
+  selectionChars = 0
+  const ord = spanOrdered()
+  if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) {
+    await paintSpanOrd(ord, gen)
+    return
+  }
+  if (gen !== spanPaint) return
+  paintProxyRange()
+}
+
+async function paintSpanOrd(
+  ord: { b0: number; r0: number; b1: number; r1: number },
+  gen: number,
+): Promise<void> {
+  const count = ord.b1 - ord.b0 + 1
+  if (count > SPAN_BAND_MAX) {
+    const a = v.blockFrame(ord.b0)
+    const b = v.blockFrame(ord.b1)
+    if (a && b) paintBand(a.top, Math.max(1, b.top + b.height - a.top))
+  }
   const host = overlay.getBoundingClientRect()
+  const parts: string[] = []
   for (let i = ord.b0; i <= ord.b1; i++) {
-    const el = v.nodeAt(i)
-    if (!el) continue
+    if (gen !== spanPaint) return
+    const el = count > SPAN_BAND_MAX ? null : v.nodeAt(i)
+    const frame = v.blockFrame(i)
     const src = i === activeBlock ? activeRaw : await sourceOf(i)
     if (gen !== spanPaint || src == null) return
     const s = i === ord.b0 ? ord.r0 : 0
     const e = i === ord.b1 ? ord.r1 : src.length
     if (e <= s) continue
-    for (const r of sourceRangeRects(el, src, s, e)) {
-      if (r.width < 1 || r.height < 1) continue
-      const mark = document.createElement('div')
-      mark.className = 'md-sel'
-      mark.style.left = `${r.left - host.left}px`
-      mark.style.top = `${r.top - host.top}px`
-      mark.style.width = `${r.width}px`
-      mark.style.height = `${r.height}px`
-      overlay.appendChild(mark)
+    parts.push(src.slice(s, e))
+    if (!el) {
+      if (count <= SPAN_BAND_MAX && frame) paintBand(frame.top, frame.height)
+      continue
     }
+    if (paintGlyphs(el, src, s, e, host) === 0 && frame) paintBand(frame.top, frame.height)
   }
+  if (gen === spanPaint) {
+    dragPlain = parts.join('\n')
+    selectionChars = [...dragPlain].length
+    announceSelection()
+  }
+}
+
+/** 块内键盘选区：只量活动块，不把别的块拉进来。 */
+function paintProxyRange(): void {
+  if (wholeDoc || activeBlock < 0) return
+  const a = proxy.ta.selectionStart ?? 0
+  const b = proxy.ta.selectionEnd ?? a
+  if (a === b) return
+  const el = v.nodeAt(activeBlock)
+  if (!el) return
+  const s = normToRaw(activeRaw, Math.min(a, b))
+  const e = normToRaw(activeRaw, Math.max(a, b))
+  if (e <= s) return
+  dragPlain = activeRaw.slice(s, e)
+  selectionChars = [...dragPlain].length
+  announceSelection()
+  paintGlyphs(el, activeRaw, s, e, overlay.getBoundingClientRect())
 }
 
 async function placeCaret(block: number, src: string, raw: number, shift: boolean) {
@@ -2639,22 +3309,6 @@ async function replaceSpan(text: string) {
   })
 }
 
-async function copySpan() {
-  const ord = spanOrdered()
-  if (!ord) return
-  const m0 = v.metaAt(ord.b0)
-  const m1 = v.metaAt(ord.b1)
-  if (!m0 || !m1) return
-  const text = await invoke<string>('get_document_text', { tab: tid() })
-  const slice = text.slice(m0.u16_start + ord.r0, m1.u16_start + ord.r1)
-  try {
-    await navigator.clipboard.writeText(slice)
-  } catch {
-    legacyCopy(slice)
-  }
-  renderStats(`已复制 ${slice.length} 字符`)
-}
-
 function handleArrow(e: KeyboardEvent): boolean {
   const key = e.key
   const shift = e.shiftKey
@@ -2689,8 +3343,13 @@ function handleArrow(e: KeyboardEvent): boolean {
 function onKey(e: KeyboardEvent): boolean {
   lastKeyDown = performance.now()
   const mod = e.ctrlKey || e.metaKey
-  if (mod && e.key.toLowerCase() === 'c' && spanSel) {
-    void copySpan()
+  if (mod && !e.altKey && e.key.toLowerCase() === 'c') {
+    if (e.shiftKey) void copyMarkdown()
+    else void copyRendered()
+    return true
+  }
+  if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'x' && hasEditorSelection()) {
+    void cutSelection()
     return true
   }
   if (
@@ -2710,6 +3369,8 @@ function onKey(e: KeyboardEvent): boolean {
   }
   if (!mod && !e.altKey && handleSlashKey(e)) return true
   if (!mod && !e.altKey && handleWikilinkKey(e)) return true
+  if (!mod && !e.altKey && e.key === 'Tab' && handleTableTab(e.shiftKey)) return true
+  if (!mod && !e.altKey && e.key === 'Tab' && handleListTab(e.shiftKey)) return true
   if (
     !mod &&
     !e.altKey &&
@@ -2925,6 +3586,7 @@ function clearInlineReveal(): void {
 
 /** @returns 是否改动了 DOM（调用方需在改动后重测光标）。 */
 function syncInlineReveal(): boolean {
+  if (prefs.foldMarks === false && revealEl && revealBlock === activeBlock) return false
   if (wholeDoc || activeBlock < 0 || proxy.ime.isComposing || imeHasOverlay()) {
     if (revealEl) {
       clearInlineReveal()
@@ -3032,13 +3694,15 @@ function revealNodes(raw: string, visible: string): Node[] {
 }
 
 /** 画光标，并把代理 textarea 挪到光标处（IME 候选窗的锚点）。 */
-function drawCaret() {
+function drawCaret(fromRetry = false) {
   const blk = v?.nodeAt(activeBlock)
   if (!blk || wholeDoc) {
     clearInlineReveal()
     caretEl.style.display = 'none'
     lastCaretGeom = null
     preeditEl.hidden = true
+    paintTableCell()
+    syncImeStrip()
     return
   }
   syncProxyFont(blk)
@@ -3069,9 +3733,22 @@ function drawCaret() {
         host,
       )
     }
+    if (!fromRetry) {
+      if (!caretMissPending) {
+        caretMissPending = true
+        requestAnimationFrame(() => {
+          caretMissPending = false
+          drawCaret(true)
+        })
+      }
+    } else {
+      caretEl.style.display = 'none'
+    }
     if (!overlayPaint) preeditEl.hidden = true
+    syncImeStrip()
     return
   }
+  caretMissPending = false
   const left = rect.left - host.left + gap
   const top = rect.top - host.top
   const height = Math.max(rect.height || 16, 14)
@@ -3117,6 +3794,8 @@ function drawCaret() {
     dx: Math.abs(ta.left - caretBox.left),
     dy: Math.abs(ta.top - caretBox.top),
   }
+  paintTableCell()
+  syncImeStrip()
   void drawSpan()
   keepTypewriter(rect)
 }
@@ -3322,9 +4001,9 @@ async function revealInFinder(): Promise<void> {
   }
   try {
     await revealItemInDir(docPath)
-    renderStats('已在访达中显示')
+    renderStats(revealPhrase)
   } catch (e) {
-    renderStats(`打开访达失败：${String(e)}`)
+    reportFailure(`${revealPhrase}失败：${String(e).replace(/^Error:\s*/, '')}`)
   }
 }
 
@@ -3348,7 +4027,7 @@ async function renameCurrentDoc(): Promise<void> {
     return
   }
   const current = t.path.split(/[\\/]/).pop() || '未命名.md'
-  const next = window.prompt('重命名', current)
+  const next = await askText('新文件名', current, '重命名')
   if (next == null) return
   const name = next.trim()
   if (!name || name === current) return
@@ -3410,8 +4089,27 @@ function showWordCount(): void {
   const chars = docChars()
   const blocks = typeof v !== 'undefined' ? v.metaCount() : 0
   const name = docPath ? docPath.split(/[\\/]/).pop()! : '未命名'
-  renderStats(`${name} · ${chars.toLocaleString('zh-CN')} 字 · ${blocks} 块`)
+  const line = `${name} · ${chars.toLocaleString('zh-CN')} 字 · ${blocks} 块`
+  renderStats(line)
   updateDocInfo()
+  document.getElementById('wordcount-pop')?.remove()
+  const back = document.createElement('div')
+  back.id = 'wordcount-pop'
+  back.className = 'modal-back'
+  const box = document.createElement('div')
+  box.className = 'modal-box'
+  const p = document.createElement('p')
+  p.textContent = line
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.textContent = '关闭'
+  btn.onclick = () => back.remove()
+  box.append(p, btn)
+  back.appendChild(box)
+  back.addEventListener('click', (e) => {
+    if (e.target === back) back.remove()
+  })
+  document.body.appendChild(back)
 }
 
 /** Ctrl+O：打开另一个文件（**新标签页**）。 */
@@ -3431,10 +4129,14 @@ async function doOpen() {
 async function openPath(path: string) {
   const t = cur()
   if (t?.dirty) {
-    const ok = await saveTab(t)
-    if (!ok) {
-      renderStats('保存失败，没打开')
-      return
+    const choice = await askSave(tabTitle(t), !!t.restoredPending, !t.path)
+    if (choice === 'cancel') return
+    if (choice === 'save') {
+      const ok = await saveTab(t)
+      if (!ok) {
+        renderStats('保存失败，没打开')
+        return
+      }
     }
   }
   await openDoc(path, true)
@@ -3451,7 +4153,10 @@ let searchCur = -1
 
 const searchPanel = createSearchPanel({
   onQuery: (q) => void runSearch(q),
-  onClose: () => searchPanel.close(),
+  onClose: () => {
+    searchPanel.el.style.top = ''
+    searchPanel.close()
+  },
   onPrev: () => void selectHit(searchCur - 1),
   onNext: () => void selectHit(searchCur + 1),
   onReplace: () => void replaceCurrent(),
@@ -3474,34 +4179,53 @@ async function runSearch(query: string, keepIndex = 0) {
     searchBind = null
     searchCur = -1
     searchPanel.setResults([], 0)
+    paintFindMarks()
     return
   }
   const tab = tid()
   const rev = cur()?.rev ?? 0
   try {
+    const flags = searchPanel.flags()
     const hits = await invoke<SearchHit[]>('search_document', {
       tab,
       query,
-      limit: 200,
+      limit: 2000,
+      caseSensitive: flags.caseSensitive,
+      wholeWord: flags.wholeWord,
+      regex: flags.useRegex,
     })
     if (tab !== curId || (cur()?.rev ?? 0) !== rev) return
     searchHits = hits
     searchBind = { tab, rev }
     searchCur = hits.length ? Math.min(keepIndex, hits.length - 1) : -1
-    searchPanel.setResults(
-      hits.map((h, i) => ({
-        title: h.preview,
-        detail: `行 ${h.line}`,
-        onPick: () => void selectHit(i),
-      })),
-      hits.length,
-    )
+    const rows = hits.map((h, i) => ({
+      title: h.preview,
+      detail: `行 ${h.line}`,
+      onPick: () => void selectHit(i),
+    }))
+    if (hits.length >= 2000) {
+      rows.push({
+        title: '还有更多，只列出前 2000 条',
+        detail: '',
+        onPick: () => undefined,
+      })
+    }
+    searchPanel.setResults(rows, hits.length)
+    paintFindMarks()
     if (searchCur >= 0) {
       await jumpTo(searchHits[searchCur].block, searchHits[searchCur].u16_start, false)
     }
     searchPanel.setCurrent(searchCur)
   } catch (e) {
-    renderStats(`搜索失败：${String(e)}`)
+    const msg = String(e).replace(/^Error:\s*/, '')
+    searchHits = []
+    searchBind = null
+    searchCur = -1
+    searchPanel.setResults([], 0)
+    paintFindMarks()
+    if (msg.includes('表达式太慢')) reportFailure('表达式太慢，已停止')
+    else if (msg.includes('正则无效')) reportFailure(msg)
+    else reportFailure(`搜索失败：${msg}`)
   }
 }
 
@@ -3559,7 +4283,7 @@ async function replaceCurrent() {
  * 替换**全部**命中。
  *
  * 从后往前替换 → 前面那些命中的偏移不受影响（编辑在后半段不影响前半段的偏移）。
- * ⚠️ 每次替换是一次独立的 edit → 撤销要按 N 次（不是一个撤销步）。
+ * 一次 edit 换完全部命中，撤销一步就能回来。
  */
 async function replaceAll() {
   const query = searchPanel.input.value
@@ -3567,11 +4291,6 @@ async function replaceAll() {
   const text = searchPanel.replaceInput.value
   const tab = tid()
   lastEdit = enqueueTabEdit(tab, async () => {
-    const t = tabs.find((x) => x.id === tab)
-    if (searchBind && (searchBind.tab !== tab || searchBind.rev !== t?.rev)) {
-      searchHits = []
-      searchBind = null
-    }
     let hits: SearchHit[]
     try {
       hits = await invoke<SearchHit[]>('search_document', { tab, query, limit: 0 })
@@ -3580,26 +4299,19 @@ async function replaceAll() {
       return
     }
     if (tab !== curId) return
-    const targets = hits.filter((h) => h.u16_end > h.u16_start)
-    const capped = targets.slice(0, 5000)
-    let n = 0
-    for (let i = capped.length - 1; i >= 0; i--) {
-      if (curId !== tab) return
-      const h = capped[i]
-      const out = await invoke<EditOut>('edit', {
-        tab,
-        start: h.u16_start,
-        end: h.u16_end,
-        text,
-      })
-      applyEdit(out, false, tab)
-      n++
+    const targets = hits.filter((h) => h.u16_end > h.u16_start).sort((a, b) => b.u16_start - a.u16_start)
+    const fresh = await invoke<string>('get_document_text', { tab })
+    let next = fresh
+    for (const h of targets) {
+      next = next.slice(0, h.u16_start) + text + next.slice(h.u16_end)
     }
+    const out = await invoke<EditOut>('edit', { tab, start: 0, end: fresh.length, text: next })
+    applyEdit(out, false, tab)
     await syncSourceView(tab)
     if (tab === curId) await runSearch(query)
-    renderStats(
-      `已替换 ${n} 处${targets.length > capped.length ? `（命中 ${targets.length} 处，只替换了前 ${capped.length} 处）` : ''}`,
-    )
+    renderStats(`已替换 ${targets.length} 处`)
+    const note = document.getElementById('search-replace-note')
+    if (note) note.textContent = `已替换 ${targets.length} 处，撤销一步可以全部还原`
   })
   await lastEdit
 }
@@ -3612,6 +4324,7 @@ async function jumpTo(block: number, globalU16: number, focus = true) {
   const meta = v.metaAt(block)
   const local = meta ? Math.max(0, globalU16 - meta.u16_start) : 0
   await activateBlock(block, src, local, focus)
+  requestAnimationFrame(() => nudgeFindClear())
 }
 
 // --- M6.2 大纲 / 反向链接 / 导图演示 ------------------------------------
@@ -3623,7 +4336,10 @@ async function refreshBacklinks(): Promise<void> {
     return
   }
   if (!settings.notes_root) {
-    backlinksPanel.setEmpty('先在侧栏选择笔记目录。')
+    backlinksPanel.setEmpty('还没有笔记库。选择一个文件夹后，侧栏会列出里面的笔记。', {
+      label: '选择笔记库文件夹',
+      run: () => void pickNotesRoot(),
+    })
     return
   }
   try {
@@ -3686,21 +4402,39 @@ function closeModeViews(): void {
 }
 
 async function refreshLibrary() {
-  library.setRoot(settings.notes_root || '')
+  const folder = docPath ? docPath.replace(/[\\/][^\\/]+$/, '') : settings.notes_root || ''
+  library.setRoot(folder)
   library.setActive(docPath)
+  paintVaultRails()
   wikiNotesAt = 0
-  if (!settings.notes_root) {
+  if (!folder) {
     library.setNotes([])
     wikiNotesCache = []
     updateCrumb()
     return
   }
   try {
-    library.setNotes(await invoke<NoteCard[]>('list_notes'))
+    const notes = docPath
+      ? await invoke<NoteCard[]>('list_folder_notes', { folder })
+      : await invoke<NoteCard[]>('list_notes')
+    library.setNotes(notes)
   } catch (e) {
     renderStats(`笔记库：${String(e).replace(/^Error:\s*/, '')}`)
   }
   updateCrumb()
+}
+
+function paintVaultRails(): void {
+  const on = !!settings.notes_root
+  for (const tab of ['search', 'backlinks']) {
+    const b = document.querySelector<HTMLButtonElement>(`#sidebar-rail .rail-btn[data-tab="${tab}"]`)
+    if (b) b.hidden = !on
+  }
+  if (!on && (prefs.sidebarTab === 'search' || prefs.sidebarTab === 'backlinks')) {
+    prefs.sidebarTab = 'files'
+    savePrefs()
+    applyPrefs()
+  }
 }
 
 async function pickNotesRoot() {
@@ -3803,7 +4537,7 @@ async function openExport() {
   exportPanel.show()
 }
 
-async function doExport(kind: 'html' | 'pdf' | 'png') {
+async function doExport(kind: 'html' | 'pdf' | 'png' | 'docx') {
   const base = (docPath || '未命名').replace(/\.md$/i, '')
   try {
     if (kind === 'html') {
@@ -3822,19 +4556,34 @@ async function doExport(kind: 'html' | 'pdf' | 'png') {
       await exportPdfDirect()
       return
     }
-    // PNG：整篇（临时把全部块摆到一个导出台上）
-    const bytes = await exportDocumentPng()
-    const p = await invoke<string | null>('export_png_file', {
-      defaultName: `${base}.png`,
-      bytes,
-    })
+    if (kind === 'docx') {
+      renderStats('正在导出…')
+      const p = await invoke<string | null>('export_docx_file', {
+        tab: tid(),
+        defaultName: `${base}.docx`,
+      })
+      if (!p) {
+        renderStats('已取消导出')
+        return
+      }
+      renderStats(`已导出 Word · ${p}`)
+      return
+    }
+    const pages = await exportDocumentPngPages()
+    const p = pages.length > 1
+      ? await invoke<string | null>('export_png_pages', { defaultName: `${base}.png`, pages })
+      : await invoke<string | null>('export_png_file', { defaultName: `${base}.png`, bytes: pages[0] })
     if (!p) {
       renderStats('已取消导出')
       return
     }
-    renderStats(`已导出 PNG · ${p}`)
+    renderStats(pages.length > 1 ? `已导出 ${pages.length} 张 PNG · ${p}` : `已导出 PNG · ${p}`)
   } catch (e) {
-    renderStats(`导出失败：${String(e)}`)
+    const msg = String(e).replace(/^Error:\s*/, '')
+    reportFailure(msg.includes('太长') ? msg : `导出失败：${msg}`, {
+      label: '再试一次',
+      run: () => void doExport(kind),
+    })
   }
 }
 
@@ -3851,25 +4600,45 @@ async function preparePrintStage(): Promise<{ stage: HTMLElement; cleanup: () =>
   })
   const stage = makeExportStage(htmls)
   stage.id = 'print-root'
-  // 屏幕上先放屏幕外，避免导出期间正文底部突然多出一大段；
-  // 打印时由 @media print 的 !important 改回正常文档流。
   stage.style.cssText =
-    'position:absolute;left:-30000px;top:0;width:760px;background:#fff;color:#1f2328;padding:0;margin:0'
+    'position:absolute;left:-30000px;top:0;width:760px;padding:0;margin:0;background:var(--paper,#fff);color:var(--ink,#1f2328)'
+  const title = (docPath || '未命名').split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '未命名'
+  const head = document.createElement('header')
+  head.className = 'pdf-head'
+  head.textContent = title
+  stage.prepend(head)
+  const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() }).catch(() => [] as OutlineItem[])
+  stage.querySelectorAll<HTMLElement>('.blk').forEach((el) => {
+    if ((el.textContent || '').trim() !== '[[toc]]') return
+    const nav = document.createElement('nav')
+    const strong = document.createElement('strong')
+    strong.textContent = '目录'
+    nav.appendChild(strong)
+    for (const o of items) {
+      if (o.text.trim() === '目录') continue
+      const p = document.createElement('p')
+      p.style.paddingLeft = `${(o.level - 1) * 12}px`
+      p.textContent = o.text
+      nav.appendChild(p)
+    }
+    if (nav.childElementCount === 1) {
+      const p = document.createElement('p')
+      p.textContent = '这篇还没有标题。'
+      nav.appendChild(p)
+    }
+    el.replaceChildren(nav)
+  })
   content.appendChild(stage)
-  const prevTheme = document.documentElement.dataset.theme
-  document.documentElement.dataset.theme = 'light'
   document.documentElement.dataset.printing = '1'
   const cleanup = () => {
     stage.remove()
     delete document.documentElement.dataset.printing
-    if (prevTheme) document.documentElement.dataset.theme = prevTheme
   }
   try {
     await renderMath(stage)
     await renderDiagrams(stage)
     await resolveLocalImages(stage)
     await waitImages(stage)
-    // 等一帧，确保打印布局（隐藏 chrome、重新流排）已经生效。
     await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
   } catch (e) {
     cleanup()
@@ -3878,17 +4647,68 @@ async function preparePrintStage(): Promise<{ stage: HTMLElement; cleanup: () =>
   return { stage, cleanup }
 }
 
+function rememberedPage(): { paper: string; margin: string } {
+  const paperRaw = localStorage.getItem('md-pdf-paper')
+  const marginRaw = localStorage.getItem('md-pdf-margin')
+  const paper = paperRaw === 'Letter' ? 'Letter' : 'A4'
+  const margin = marginRaw === '12mm' || marginRaw === '20mm' || marginRaw === '24mm' ? marginRaw : '16mm'
+  if (paperRaw !== paper) localStorage.setItem('md-pdf-paper', paper)
+  if (marginRaw !== margin) localStorage.setItem('md-pdf-margin', margin)
+  return { paper, margin }
+}
+
+async function printDocument(): Promise<void> {
+  try {
+    renderStats('正在准备打印…')
+    const { paper, margin } = rememberedPage()
+    let html = await invoke<string>('doc_html', { tab: tid() })
+    const page = `<style>@page{size:${paper};margin:${margin}}</style>`
+    html = html.includes('</head>') ? html.replace('</head>', `${page}</head>`) : page + html
+    printHtml(html)
+    renderStats(`已打开打印对话框 · ${paper} · 边距 ${margin}`)
+  } catch (e) {
+    reportFailure(`打印失败：${String(e).replace(/^Error:\s*/, '')}`, {
+      label: '再试一次',
+      run: () => void printDocument(),
+    })
+  }
+}
+
 async function exportPdfDirect(): Promise<void> {
-  const { cleanup } = await preparePrintStage()
+  const { stage, cleanup } = await preparePrintStage()
   try {
     renderStats('正在生成 PDF…')
-    const p = await invoke<string>('export_pdf_file', { tab: tid() })
+    const base = (docPath || '未命名').replace(/\.md$/i, '')
+    const title = base.split(/[\\/]/).pop() || '未命名'
+    const { paper, margin } = rememberedPage()
+    const p = await invoke<string | null>('export_pdf_file', {
+      tab: tid(),
+      defaultName: `${base}.pdf`,
+      html: pdfHtml(stage, title, paper, margin),
+    })
+    if (!p) {
+      renderStats('已取消导出')
+      return
+    }
     renderStats(`已导出 PDF · ${p}`)
   } catch (e) {
-    renderStats(`导出 PDF 失败：${String(e)}`)
+    reportFailure(`导出 PDF 失败：${String(e).replace(/^Error:\s*/, '')}`, {
+      label: '再试一次',
+      run: () => void exportPdfDirect(),
+    })
   } finally {
     cleanup()
   }
+}
+
+function pdfHtml(stage: HTMLElement, title: string, paper: string, margin: string): string {
+  const cs = getComputedStyle(document.documentElement)
+  const paperColor = cs.getPropertyValue('--paper').trim() || '#fff'
+  const ink = cs.getPropertyValue('--ink').trim() || '#1f2328'
+  const font = cs.getPropertyValue('--md-body-font').trim() || 'serif'
+  const size = cs.getPropertyValue('--md-font-size').trim() || '16.5px'
+  const safe = title.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'))
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${safe}</title><style>@page{size:${paper};margin:${margin}}body{margin:0;background:${paperColor};color:${ink};font:${size}/1.7 ${font}}header{font-size:12px;margin:0 0 16px;opacity:.7}img,svg,table{max-width:100%}</style></head><body>${stage.innerHTML}</body></html>`
 }
 
 /**
@@ -3897,7 +4717,7 @@ async function exportPdfDirect(): Promise<void> {
  * 直接截 `#content` 是不行的：虚拟滚动的块是绝对定位的，容器自身高度为 0
  * → 截出来是空画布（html2canvas 的 toBlob 返回 null）。
  */
-async function exportDocumentPng(): Promise<Uint8Array> {
+async function exportDocumentPngPages(): Promise<Uint8Array[]> {
   const htmls = await invoke<string[]>('get_blocks_html', {
     tab: tid(),
     from: 0,
@@ -3910,10 +4730,15 @@ async function exportDocumentPng(): Promise<Uint8Array> {
     await renderDiagrams(stage)
     await resolveLocalImages(stage)
     await waitImages(stage)
-    return await elementToPng(stage)
+    return await elementToPngPages(stage)
   } finally {
     stage.remove()
   }
+}
+
+async function exportDocumentPng(): Promise<Uint8Array> {
+  const pages = await exportDocumentPngPages()
+  return pages[0] ?? new Uint8Array()
 }
 
 // --- M6.4 主题 ----------------------------------------------------------
@@ -3959,6 +4784,27 @@ const settingsPanel = createSettingsPage({
     applySettings()
     renderStats(`代码主题：${codeThemeLabel(codeTheme)}`)
   },
+  onAbandon: (s, p, reading) => {
+    const recent = settings.recent
+    Object.assign(settings, s)
+    settings.recent = recent
+    prefs = { ...p }
+    savePrefs()
+    const t = cur()
+    if (t) {
+      t.reading = { ...reading }
+      rememberReading(t.path, t.reading)
+      applyReading(t.reading)
+    }
+    applySettings()
+    applyPrefs()
+    void applyUserCss()
+  },
+  onEditorAction: (id) => {
+    if (id === 'focus') toggleFocusMode()
+    else if (id === 'typewriter') toggleTypewriterMode()
+    else toggleZenMode()
+  },
   onOpenExport: () => void openExport(),
   onQuickExport: (kind) => void doExport(kind),
   onOpenTrash: () => trashPanel.show(),
@@ -3972,10 +4818,29 @@ const settingsPanel = createSettingsPage({
     const title = docPath.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '当前笔记'
     return { path: docPath, title: note?.title || title, tags: note?.tags ? [...note.tags] : [] }
   },
+  onWriteFrontMatter: async (tags) => {
+    const t = cur()
+    if (!t) return
+    const text = await invoke<string>('get_document_text', { tab: t.id })
+    await applyDocumentText(t, tagsToFrontMatter(text, tags))
+    renderStats('已写入文件开头，可以撤销')
+  },
+  onPickUserCss: async () => {
+    const path = await invoke<string | null>('pick_user_css')
+    if (!path) return null
+    settings.user_css = path
+    await applyUserCss()
+    return path
+  },
   onSetDocTags: async (tags) => {
     if (!docPath) {
       renderStats('请先保存文档再添加标签')
       return
+    }
+    const t = cur()
+    if (t) {
+      const text = await invoke<string>('get_document_text', { tab: t.id })
+      await applyDocumentText(t, tagsToFrontMatter(text, tags))
     }
     const note = library.findByPath(docPath) ?? {
       path: docPath,
@@ -3987,6 +4852,15 @@ const settingsPanel = createSettingsPage({
     }
     await updateNote(note, { tags })
     settingsPanel.refreshDocTags()
+  },
+  onGetReading: () => cur()?.reading ?? readingDefaults(),
+  onSetReading: (r) => {
+    const t = cur()
+    if (!t) return
+    t.reading = { ...r }
+    rememberReading(t.path, t.reading)
+    applyReading(t.reading)
+    updateDocInfo()
   },
 })
 
@@ -4024,6 +4898,8 @@ const historyPanel = createHistoryPanel({
   read: (path, id) => invoke('history_read', { path, id }),
   restore: (path, id) => restoreHistoryVersion(path, id),
   remove: (path, id) => invoke('history_delete', { path, id }),
+  trashed: (path) => invoke('history_trashed', { path }),
+  untrash: (path, id) => invoke('history_untrash', { path, id }),
   capture: (path) => invoke('history_capture', { path }).then(() => undefined),
   current: async (path) => {
     const t = tabs.find((x) => x.path === path)
@@ -4040,17 +4916,24 @@ const trashPanel = createTrashPanel({
   open: (path) => openDoc(path, true).then(() => undefined),
 })
 
+let revealPhrase = '在访达中显示'
+
 const baseCommands: CommandItem[] = [
-  { id: 'settings', group: '帮助', label: '设置', hint: 'Ctrl+,', run: () => void openSettings() },
-  { id: 'reading', group: '视图', label: '阅读设置（当前文档）', run: openReadingPanel },
-  { id: 'mode', group: '视图', label: '显示 / 隐藏侧边栏', hint: 'Ctrl+Shift+M', run: toggleSidebar },
+  { id: 'settings', group: '帮助', label: '设置', hint: shortcutLabel('CmdOrCtrl+,'), run: () => void openSettings() },
+  { id: 'command-palette', group: '帮助', label: '命令面板', hint: shortcutLabel('CmdOrCtrl+Shift+P'), run: () => openCommandPalette() },
+  { id: 'reading', group: '视图', label: '字号和版心（外观）', run: openReadingPanel },
+  { id: 'footnote', group: '段落', label: '插入脚注', run: () => void insertFootnote() },
+  { id: 'toc', group: '段落', label: '插入目录', run: () => void insertToc() },
+  { id: 'check-update', group: '帮助', label: '检查更新', run: () => void checkUpdates(true) },
+  { id: 'mode', group: '视图', label: '显示 / 隐藏侧边栏', hint: shortcutLabel('CmdOrCtrl+Shift+M'), run: toggleSidebar },
   { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.el.querySelector<HTMLElement>('#lib-nav')?.focus() } },
-  { id: 'new', group: '文件', label: '新建文档', hint: 'Ctrl+N', run: () => void newDoc() },
-  { id: 'open', group: '文件', label: '打开文档', hint: 'Ctrl+O', run: () => void doOpen() },
-  { id: 'save', group: '文件', label: '保存', hint: 'Ctrl+S', run: () => void doSave() },
-  { id: 'save-as', group: '文件', label: '另存为', hint: 'Ctrl+Shift+S', run: () => void doSaveAs() },
-  { id: 'save-all', group: '文件', label: '保存所有', hint: 'Ctrl+Alt+S', run: () => void saveAll() },
-  { id: 'reveal-in-finder', group: '文件', label: '在访达中显示', run: () => void revealInFinder() },
+  { id: 'new', group: '文件', label: '新建文档', hint: shortcutLabel('CmdOrCtrl+N'), run: () => void newDoc() },
+  { id: 'open', group: '文件', label: '打开文档', hint: shortcutLabel('CmdOrCtrl+O'), run: () => void doOpen() },
+  { id: 'save', group: '文件', label: '保存', hint: shortcutLabel('CmdOrCtrl+S'), run: () => void doSave() },
+  { id: 'save-as', group: '文件', label: '另存为', hint: shortcutLabel('CmdOrCtrl+Shift+S'), run: () => void doSaveAs() },
+  { id: 'save-all', group: '文件', label: '保存所有', hint: shortcutLabel('CmdOrCtrl+Alt+S'), run: () => void saveAll() },
+  { id: 'close-tab', group: '文件', label: '关闭标签', hint: shortcutLabel('CmdOrCtrl+W'), run: () => { if (curId) await_closeTab(curId) } },
+  { id: 'reveal-in-finder', group: '文件', label: revealPhrase, run: () => void revealInFinder() },
   { id: 'copy-path', group: '文件', label: '复制路径', run: () => void copyDocPath() },
   { id: 'rename', group: '文件', label: '重命名…', run: () => void renameCurrentDoc() },
   { id: 'edit-tags', group: '文件', label: '编辑标签…', run: () => void openSettings('general') },
@@ -4063,14 +4946,23 @@ const baseCommands: CommandItem[] = [
   { id: 'quick-export', group: '文件', label: '按默认格式导出', run: () => void doExport(prefs.exportFormat) },
   { id: 'copy-plain', group: '格式', label: '复制为纯文本', run: () => void copyPlainText() },
   { id: 'copy-html', group: '格式', label: '复制为 HTML', run: () => void copyHtml() },
-  { id: 'search', group: '编辑', label: '查找 / 替换', hint: 'Ctrl+F', run: () => void openSearch() },
-  { id: 'source', group: '视图', label: '切换源码模式', hint: 'Ctrl+E', run: () => void toggleSourceMode() },
-  { id: 'split', group: '视图', label: '分栏预览', hint: 'Ctrl+Alt+/', run: () => void toggleSplitPreview() },
-  { id: 'outline', group: '视图', label: '大纲', hint: 'Ctrl+Shift+O', run: () => void toggleOutline() },
+  { id: 'copy-markdown', group: '格式', label: '复制为 Markdown', hint: shortcutLabel('CmdOrCtrl+Shift+C'), run: () => void copyMarkdown() },
+  ...INLINE_ITEMS.map((c) => ({
+    id: c.cmd,
+    group: '格式',
+    label: c.label,
+    hint: c.accel ? shortcutLabel(c.accel) : undefined,
+    run: () => void runInline(c.cmd),
+  })),
+  { id: 'insert-image', group: '格式', label: '插入图片…', run: () => pickImage() },
+  { id: 'search', group: '编辑', label: '查找 / 替换', hint: shortcutLabel('CmdOrCtrl+F'), run: () => void openSearch() },
+  { id: 'source', group: '视图', label: '切换源码模式', hint: shortcutLabel('CmdOrCtrl+/'), run: () => void toggleSourceMode() },
+  { id: 'split', group: '视图', label: '分栏预览', hint: shortcutLabel('CmdOrCtrl+Alt+/'), run: () => void toggleSplitPreview() },
+  { id: 'outline', group: '视图', label: '大纲', hint: shortcutLabel('CmdOrCtrl+Shift+O'), run: () => void toggleOutline() },
   { id: 'focus', group: '视图', label: '专注模式', hint: 'F8', run: toggleFocusMode },
   { id: 'typewriter', group: '视图', label: '打字机模式', hint: 'F9', run: toggleTypewriterMode },
-  { id: 'zen', group: '视图', label: '禅模式', hint: 'Ctrl+Shift+Enter', run: () => toggleZenMode() },
-  { id: 'mindmap', group: '视图', label: '思维导图', hint: 'Ctrl+Alt+M', run: () => void openMindmap() },
+  { id: 'zen', group: '视图', label: '禅模式', hint: shortcutLabel('CmdOrCtrl+Shift+Enter'), run: () => toggleZenMode() },
+  { id: 'mindmap', group: '视图', label: '思维导图', hint: shortcutLabel('CmdOrCtrl+Alt+M'), run: () => void openMindmap() },
   { id: 'present', group: '视图', label: '演示模式', hint: 'F5', run: () => void openPresent() },
   { id: 'toggle-statusbar', group: '视图', label: '显示 / 隐藏状态栏', run: toggleStatusbar },
   { id: 'word-count', group: '视图', label: '字数统计', run: showWordCount },
@@ -4084,9 +4976,9 @@ const baseCommands: CommandItem[] = [
   })),
   { id: 'read-only', group: '视图', label: '只读模式', run: () => void setReadOnly(!readOnly) },
   { id: 'fullscreen', group: '视图', label: '全屏', hint: 'F11', run: () => void toggleFullscreen() },
-  { id: 'zoom-in', group: '视图', label: '放大', hint: 'Ctrl+=', run: () => void applyZoom(viewZoom + 0.1) },
-  { id: 'zoom-out', group: '视图', label: '缩小', hint: 'Ctrl+-', run: () => void applyZoom(viewZoom - 0.1) },
-  { id: 'zoom-reset', group: '视图', label: '实际大小（100%）', hint: 'Ctrl+Alt+0', run: () => void applyZoom(1) },
+  { id: 'zoom-in', group: '视图', label: '放大', hint: shortcutLabel('CmdOrCtrl+='), run: () => void applyZoom(viewZoom + 0.1) },
+  { id: 'zoom-out', group: '视图', label: '缩小', hint: shortcutLabel('CmdOrCtrl+-'), run: () => void applyZoom(viewZoom - 0.1) },
+  { id: 'zoom-reset', group: '视图', label: '实际大小（100%）', hint: shortcutLabel('CmdOrCtrl+Alt+0'), run: () => void applyZoom(1) },
   { id: 'default', group: '帮助', label: '设为默认 Markdown 编辑器', run: () => void setDefaultApp() },
 ]
 
@@ -4098,16 +4990,25 @@ function openSettingsCategory(category: string): void {
 
 function openRecentDocument(index: number): void {
   void (async () => {
+    const remembered = settings.recent[index] || ''
     try {
       const path = await invoke<string | null>('claim_recent', { index })
-      if (path) await openDoc(path, true)
+      if (!path) return
+      await openDoc(path, true)
+      updateWelcome(true)
     } catch (e) {
-      renderStats(`打开最近文档失败：${String(e)}`)
+      if (remembered) {
+        settings.recent = settings.recent.filter((p) => p !== remembered)
+        void invoke('save_settings', { settings }).then(() => invoke('refresh_app_menu').catch(() => undefined))
+      }
+      reportFailure(`打不开：${String(e).replace(/^Error:\s*/, '')}`)
     }
   })()
 }
 
 function openCommandPalette(): void {
+  const title = commandPalette.el.querySelector('.command-title')
+  if (title) title.textContent = `命令面板 · ${shortcutLabel('CmdOrCtrl+Shift+P')}`
   const staticAndContext: CommandItem[] = [...baseCommands]
 
   for (const t of tabs) {
@@ -4275,17 +5176,11 @@ function closeReadingPanel(): void {
 }
 
 function openReadingPanel(): void {
-  settingsPanel.close()
-  readingPanel.show()
-  if (!readingDocked) positionReadingPanel()
-  const btn = readingButton()
-  btn?.classList.add('active')
-  btn?.setAttribute('aria-expanded', 'true')
+  void openSettings('appearance')
 }
 
 function toggleReadingPanel(): void {
-  if (readingPanel.visible) closeReadingPanel()
-  else openReadingPanel()
+  openReadingPanel()
 }
 
 async function openSettings(category?: string) {
@@ -4314,7 +5209,7 @@ async function trashCurrentFile(): Promise<void> {
     renderStats('当前文档还没有保存路径')
     return
   }
-  if (!window.confirm(`把「${pathLabel(t.path)}」移入回收站？`)) return
+  if (!(await askInApp(`把「${pathLabel(t.path)}」移入系统回收站？文件还在，可以再放回。`, '移入回收站'))) return
   if (t.dirty && !(await saveTab(t))) return
   try {
     await invoke('trash_file', { path: t.path })
@@ -4376,16 +5271,33 @@ async function syncCurrent(): Promise<void> {
     const suffix = r.conflict_path ? ` · ${pathLabel(r.conflict_path)}` : ''
     renderStats(`${r.message}${suffix}`)
   } catch (e) {
-    renderStats(`同步失败：${String(e).replace(/^Error:\s*/, '')}`)
+    reportFailure(`同步失败：${String(e).replace(/^Error:\s*/, '')}`, {
+      label: '打开设置',
+      run: () => void openSettings(),
+    })
   }
 }
 
-async function syncRoot(): Promise<void> {
+async function syncRoot(allowDelete = false): Promise<void> {
   renderStats('正在同步整个笔记目录…')
   try {
     const r = await invoke<SyncRootResult>('sync_root', {
       openPaths: tabs.filter((t) => t.path).map((t) => t.path),
+      allowDelete,
     })
+    if (!allowDelete && r.pending_deletes > 0) {
+      const names = (r.pending_delete_names || []).slice(0, 12).join('\n')
+      const ok = await askInApp(
+        `有 ${r.pending_deletes} 处删除会在本地和远端一起发生。\n${names}`,
+        '继续删除',
+      )
+      if (ok) {
+        await syncRoot(true)
+        return
+      }
+      renderStats('已跳过删除')
+      return
+    }
     const bits = [
       `上传 ${r.uploaded}`,
       `下载 ${r.downloaded}`,
@@ -4400,7 +5312,10 @@ async function syncRoot(): Promise<void> {
       renderStats(`目录同步完成：${bits.join(' · ')} · 冲突副本 ${r.conflict_paths.length} 个`)
     }
   } catch (e) {
-    renderStats(`目录同步失败：${String(e).replace(/^Error:\s*/, '')}`)
+    reportFailure(`目录同步失败：${String(e).replace(/^Error:\s*/, '')}`, {
+      label: '打开设置',
+      run: () => void openSettings(),
+    })
   }
 }
 
@@ -4410,6 +5325,7 @@ async function saveSettings(s: Settings) {
   settings = s
   applySettings()
   await invoke('save_settings', { settings })
+  await applyUserCss()
   settingsPanel.close()
   requestAnimationFrame(() => v?.update())
   renderStats('设置已保存')
@@ -4447,14 +5363,25 @@ async function writeClipboardText(text: string, done: string): Promise<void> {
     renderStats(done)
   } catch (e) {
     if (legacyCopy(text)) renderStats(done)
-    else renderStats(`复制失败：${String(e)}`)
+    else reportFailure(`复制失败：${String(e)}`, { label: '再试一次', run: () => void writeClipboardText(text, done) })
   }
 }
 
-/** Ctrl+C：复制当前块（整篇选中模式下复制全文）的**源码**。 */
-async function copySource() {
-  const text = activeRaw
-  await writeClipboardText(text, `已复制 ${text.length} 字符${wholeDoc ? '（全文）' : '（当前块）'}`)
+async function writeClipboardRich(plain: string, html: string, done: string): Promise<void> {
+  const text = stripPlaceholderZwsp(plain)
+  const markup = stripPlaceholderZwsp(html)
+  try {
+    await navigator.clipboard.write([
+      new ClipboardItem({
+        'text/html': new Blob([markup], { type: 'text/html' }),
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+      }),
+    ])
+    renderStats(done)
+  } catch (e) {
+    if (legacyCopy(text)) renderStats(done)
+    else reportFailure(`复制失败：${String(e)}`, { label: '再试一次', run: () => void writeClipboardRich(text, markup, done) })
+  }
 }
 
 /** 老办法复制：临时 textarea + execCommand（剪贴板 API 不可用时的退路）。 */
@@ -4500,7 +5427,8 @@ function applyFocusMark(): void {
   root.classList.toggle('focus-mode', focusMode)
   if (ui.statusFocus && focusChipOn !== focusMode) {
     ui.statusFocus.classList.toggle('on', focusMode)
-    ui.statusFocus.textContent = focusMode ? '专注模式：开' : '专注模式：关'
+    ui.statusFocus.textContent = '专注'
+    ui.statusFocus.setAttribute('aria-pressed', focusMode ? 'true' : 'false')
     focusChipOn = focusMode
   }
   const want = focusMode && !wholeDoc ? activeBlock : -1
@@ -4529,7 +5457,8 @@ let zenPrevSidebar: boolean | null = null
 function applyTypewriterChrome(): void {
   if (ui.statusTypewriter) {
     ui.statusTypewriter.classList.toggle('on', typewriterMode)
-    ui.statusTypewriter.textContent = typewriterMode ? '打字机：开' : '打字机：关'
+    ui.statusTypewriter.textContent = '打字机'
+    ui.statusTypewriter.setAttribute('aria-pressed', typewriterMode ? 'true' : 'false')
   }
 }
 
@@ -4554,8 +5483,9 @@ function applyZenChrome(): void {
   document.documentElement.dataset.zen = zenMode ? '1' : '0'
   if (ui.statusZen) {
     ui.statusZen.classList.toggle('on', zenMode)
-    ui.statusZen.textContent = zenMode ? '禅：开' : '禅：关'
-    ui.statusZen.title = zenMode ? '禅模式：开（Esc 退出）' : '禅模式 (Ctrl+Shift+Enter)'
+    ui.statusZen.textContent = '禅'
+    ui.statusZen.setAttribute('aria-pressed', zenMode ? 'true' : 'false')
+    ui.statusZen.title = zenMode ? '禅（Esc 退出）' : `禅 (${shortcutLabel('CmdOrCtrl+Shift+Enter')})`
   }
   requestAnimationFrame(() => v?.update())
 }
@@ -4869,46 +5799,420 @@ function htmlToText(html: string): string {
   return out.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
+type Copied = { plain: string; html: string; markdown: string }
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'))
+}
+
+function fragmentOf(el: HTMLElement, src: string, s: number, e: number): { plain: string; html: string } | null {
+  const a = sourceToDom(el, src, s)
+  const b = sourceToDom(el, src, e)
+  if (!a || !b) return null
+  const range = document.createRange()
+  try {
+    range.setStart(a.node, a.off)
+    range.setEnd(b.node, b.off)
+  } catch {
+    return null
+  }
+  const box = document.createElement('div')
+  box.appendChild(range.cloneContents())
+  return { plain: box.innerText, html: box.innerHTML }
+}
+
+async function gatherCopy(): Promise<Copied> {
+  if (document.activeElement === srcMode) {
+    const a = srcMode.selectionStart ?? 0
+    const b = srcMode.selectionEnd ?? a
+    const slice = stripPlaceholderZwsp(a === b ? srcMode.value : srcMode.value.slice(Math.min(a, b), Math.max(a, b)))
+    return { plain: slice, html: `<pre>${escapeHtml(slice)}</pre>`, markdown: slice }
+  }
+  const ord = spanOrdered()
+  if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) return gatherSpan(ord)
+  if (wholeDoc) {
+    const html = await invoke<string>('doc_html', { tab: tid() })
+    const md = stripPlaceholderZwsp(await invoke<string>('get_document_text', { tab: tid() }))
+    return { plain: stripPlaceholderZwsp(htmlToText(html)), html, markdown: md }
+  }
+  const a = proxy.ta.selectionStart ?? 0
+  const b = proxy.ta.selectionEnd ?? a
+  if (a !== b && activeBlock >= 0) {
+    const s = normToRaw(activeRaw, Math.min(a, b))
+    const e = normToRaw(activeRaw, Math.max(a, b))
+    const md = stripPlaceholderZwsp(activeRaw.slice(s, e))
+    const el = v?.nodeAt(activeBlock)
+    const frag = el ? fragmentOf(el, activeRaw, s, e) : null
+    const plain = stripPlaceholderZwsp(frag?.plain || roughPlain(md))
+    return { plain, html: frag?.html || `<p>${escapeHtml(plain)}</p>`, markdown: md }
+  }
+  const md = stripPlaceholderZwsp(activeRaw)
+  const el = v?.nodeAt(activeBlock)
+  const plain = stripPlaceholderZwsp(el?.innerText || roughPlain(md))
+  return { plain, html: el?.innerHTML || `<p>${escapeHtml(plain)}</p>`, markdown: md }
+}
+
+async function gatherSpan(ord: { b0: number; r0: number; b1: number; r1: number }): Promise<Copied> {
+  const text = await invoke<string>('get_document_text', { tab: tid() })
+  const m0 = v.metaAt(ord.b0)
+  const m1 = v.metaAt(ord.b1)
+  const markdown = stripPlaceholderZwsp(
+    m0 && m1 ? text.slice(m0.u16_start + ord.r0, m1.u16_start + ord.r1) : '',
+  )
+  const plains: string[] = []
+  const htmls: string[] = []
+  const n = v.metaCount()
+  for (let i = ord.b0; i <= ord.b1; i++) {
+    const meta = v.metaAt(i)
+    if (!meta) continue
+    const bEnd = i + 1 < n ? (v.metaAt(i + 1)?.u16_start ?? text.length) : text.length
+    const localS = i === ord.b0 ? ord.r0 : 0
+    const localE = i === ord.b1 ? ord.r1 : bEnd - meta.u16_start
+    const full = text.slice(meta.u16_start, bEnd)
+    const slice = full.slice(localS, localE)
+    const el = v.nodeAt(i)
+    const frag = el ? fragmentOf(el, full, localS, localE) : null
+    plains.push(stripPlaceholderZwsp(frag?.plain || roughPlain(slice)))
+    htmls.push(frag?.html || `<p>${escapeHtml(roughPlain(slice))}</p>`)
+  }
+  return { plain: plains.join('\n'), html: htmls.join(''), markdown }
+}
+
+/** ⌘C：看见的字，并带上 text/html。 */
+async function copyRendered(): Promise<void> {
+  const c = await gatherCopy()
+  await writeClipboardRich(c.plain, c.html, `已复制 ${c.plain.length} 字符`)
+}
+
+/** ⌘⇧C / 复制为 Markdown：源码，先去掉占位零宽字符。 */
+async function copyMarkdown(): Promise<void> {
+  const c = await gatherCopy()
+  await writeClipboardText(c.markdown, `已复制 Markdown ${c.markdown.length} 字符`)
+}
+
 /** 复制为纯文本：选区 → 渲染后的文字；没选区 → 当前块；整篇选中 → 整篇。 */
 async function copyPlainText(): Promise<void> {
-  const sel = window.getSelection()
-  let text: string
-  if (sel && !sel.isCollapsed) {
-    text = sel.toString()
-  } else if (wholeDoc) {
-    text = htmlToText(await invoke<string>('doc_html', { tab: tid() }))
-  } else {
-    text = v?.nodeAt(activeBlock)?.innerText ?? ''
-  }
-  await writeClipboardText(text, `已复制纯文本 ${text.length} 字符`)
+  const c = await gatherCopy()
+  await writeClipboardText(c.plain, `已复制纯文本 ${c.plain.length} 字符`)
 }
 
 /** 复制为 HTML：剪贴板里带 `text/html`，粘到 Word / 邮件里是排好版的。 */
 async function copyHtml(): Promise<void> {
-  const sel = window.getSelection()
-  let html: string
-  if (sel && !sel.isCollapsed) {
-    const box = document.createElement('div')
-    box.appendChild(sel.getRangeAt(0).cloneContents())
-    html = box.innerHTML
-  } else if (wholeDoc) {
-    html = await invoke<string>('doc_html', { tab: tid() })
-  } else {
-    html = v?.nodeAt(activeBlock)?.outerHTML ?? ''
+  const c = await gatherCopy()
+  await writeClipboardRich(c.plain, c.html, `已复制 HTML ${c.html.length} 字符`)
+}
+
+/** 欢迎页、更多菜单、顶栏按钮上的快捷键，按当前系统写成 ⌘ 或 Ctrl。 */
+function paintShortcutChrome(): void {
+  document.querySelectorAll<HTMLElement>('[data-accel]').forEach((el) => {
+    const accel = el.dataset.accel
+    if (!accel) return
+    const label = shortcutLabel(accel)
+    if (el.tagName === 'KBD') el.textContent = label
+    else if (el.hasAttribute('title')) {
+      const name = el.getAttribute('aria-label') || ''
+      el.title = name ? `${name} (${label})` : label
+    }
+  })
+}
+
+/** 查找框、设置框：编辑快捷键不要抢走。代理框和源码框不算。 */
+function focusInForeignField(): boolean {
+  const ae = document.activeElement as HTMLElement | null
+  if (!ae || ae === proxy.ta || ae === srcMode) return false
+  const tag = ae.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return ae.isContentEditable
+}
+
+function editorFocused(): boolean {
+  if (readOnly || focusInForeignField()) return false
+  const ae = document.activeElement
+  if (ae === proxy.ta || ae === srcMode) return true
+  return viewMode !== 'source'
+}
+
+function editingSource(): boolean {
+  if (viewMode === 'source') return true
+  return viewMode === 'split' && document.activeElement === srcMode
+}
+
+function hasEditorSelection(): boolean {
+  if (document.activeElement === srcMode) {
+    return (srcMode.selectionStart ?? 0) !== (srcMode.selectionEnd ?? 0)
   }
-  const done = `已复制 HTML ${html.length} 字符`
+  const ord = spanOrdered()
+  if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) return true
+  if (wholeDoc) return true
+  const a = proxy.ta.selectionStart ?? 0
+  return a !== (proxy.ta.selectionEnd ?? a)
+}
+
+function handleFormatChord(e: KeyboardEvent): boolean {
+  if (e.altKey) return false
+  const k = e.key.toLowerCase()
+  if (k === 'b' && !e.shiftKey) {
+    void runInline('bold')
+    return true
+  }
+  if (k === 'i' && !e.shiftKey) {
+    void runInline('italic')
+    return true
+  }
+  if (k === 'x' && e.shiftKey) {
+    void runInline('strike')
+    return true
+  }
+  if (k === 'h' && e.shiftKey) {
+    void runInline('highlight')
+    return true
+  }
+  if (e.code === 'Backquote' && e.shiftKey) {
+    void runInline('inline-code')
+    return true
+  }
+  if (!e.shiftKey && (k === '\\' || e.code === 'Backslash')) {
+    void runInline('clear-format')
+    return true
+  }
+  return false
+}
+
+function placeProxySel(raw: string, selStart: number, selEnd: number): void {
+  const ns = rawToNorm(raw, Math.max(0, Math.min(selStart, raw.length)))
+  const ne = rawToNorm(raw, Math.max(0, Math.min(selEnd, raw.length)))
+  proxy.ta.setSelectionRange(Math.min(ns, ne), Math.max(ns, ne))
+  caretRaw = Math.min(selStart, raw.length)
+  drawCaret()
+}
+
+async function runInline(cmd: InlineCommand): Promise<void> {
+  if (readOnly) return
+  if (editingSource()) {
+    const tab = tid()
+    const norm = srcMode.value
+    const a = srcMode.selectionStart ?? 0
+    const b = srcMode.selectionEnd ?? a
+    const r = applyInline(norm, a, b, cmd)
+    if (r.selectionOnly) {
+      srcMode.setSelectionRange(r.selStart, r.selEnd)
+      return
+    }
+    const start = normToRaw(srcRaw, r.start)
+    const end = normToRaw(srcRaw, r.end)
+    lastEdit = enqueueTabEdit(tab, async () => {
+      const out = await invoke<EditOut>('edit', {
+        tab,
+        start,
+        end,
+        text: r.text.replace(/\n/g, eolOf(srcRaw)),
+      })
+      applyEdit(out, false, tab)
+      await syncSourceView(tab)
+      srcMode.focus()
+      srcMode.setSelectionRange(r.selStart, r.selEnd)
+    })
+    return
+  }
+  const ord = spanOrdered()
+  if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1) && ord.b0 !== ord.b1) {
+    await runInlineSpan(cmd, ord)
+    return
+  }
+  if (activeBlock < 0) return
+  const tab = tid()
+  const index = activeBlock
+  const raw = activeRaw
+  const a = normToRaw(raw, proxy.ta.selectionStart ?? 0)
+  const b = normToRaw(raw, proxy.ta.selectionEnd ?? a)
+  const lo = ord && ord.b0 === ord.b1 ? Math.min(ord.r0, ord.r1) : Math.min(a, b)
+  const hi = ord && ord.b0 === ord.b1 ? Math.max(ord.r0, ord.r1) : Math.max(a, b)
+  const r = applyInline(raw, lo, hi, cmd)
+  if (r.selectionOnly) {
+    placeProxySel(raw, r.selStart, r.selEnd)
+    proxy.ta.focus({ preventScroll: true })
+    return
+  }
+  lastEdit = enqueueTabEdit(tab, async () => {
+    const meta = blockMeta(tab, index)
+    if (!meta) return
+    const out = await invoke<EditOut>('edit', {
+      tab,
+      start: meta.u16_start + r.start,
+      end: meta.u16_start + r.end,
+      text: r.text.replace(/\n/g, eolOf(raw)),
+    })
+    applyEdit(out, false, tab)
+    await syncSourceView(tab)
+    if (tab === curId) {
+      placeProxySel(activeRaw, r.selStart, r.selEnd)
+      proxy.ta.focus({ preventScroll: true })
+    }
+  })
+}
+
+async function runInlineSpan(
+  cmd: InlineCommand,
+  ord: { b0: number; r0: number; b1: number; r1: number },
+): Promise<void> {
+  const tab = tid()
+  const jobs: { index: number; src: string; s: number; e: number }[] = []
+  for (let i = ord.b0; i <= ord.b1; i++) {
+    const src = await sourceOf(i)
+    if (src == null) continue
+    const s = i === ord.b0 ? ord.r0 : 0
+    const e = i === ord.b1 ? ord.r1 : src.length
+    if (e <= s) continue
+    jobs.push({ index: i, src, s, e })
+  }
+  clearSpan()
+  lastEdit = enqueueTabEdit(tab, async () => {
+    for (const job of jobs.reverse()) {
+      const r = applyInline(job.src, job.s, job.e, cmd)
+      if (r.selectionOnly) continue
+      const meta = blockMeta(tab, job.index)
+      if (!meta) continue
+      const out = await invoke<EditOut>('edit', {
+        tab,
+        start: meta.u16_start + r.start,
+        end: meta.u16_start + r.end,
+        text: r.text.replace(/\n/g, eolOf(job.src)),
+      })
+      applyEdit(out, false, tab)
+    }
+    await syncSourceView(tab)
+    if (tab === curId) proxy.ta.focus({ preventScroll: true })
+  })
+}
+
+function selectAroundCaret(re: RegExp): void {
+  if (activeBlock < 0) return
+  const src = activeRaw
+  const at = caretRaw
+  re.lastIndex = 0
+  let m: RegExpExecArray | null
+  const flags = re.flags.includes('g') ? re : new RegExp(re.source, re.flags + 'g')
+  while ((m = flags.exec(src))) {
+    const end = m.index + m[0].length
+    if (at >= m.index && at <= end) {
+      placeProxySel(src, m.index, end)
+      proxy.ta.focus({ preventScroll: true })
+      return
+    }
+  }
+}
+
+async function cutSelection(): Promise<void> {
+  if (!hasEditorSelection()) return
+  await copyRendered()
+  await replaceEditorText('')
+}
+
+async function replaceEditorText(text: string): Promise<void> {
+  const ord = spanOrdered()
+  if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) {
+    await replaceSpan(text)
+    await lastEdit
+    return
+  }
+  if (editingSource() || document.activeElement === srcMode) {
+    const tab = tid()
+    const a = srcMode.selectionStart ?? 0
+    const b = srcMode.selectionEnd ?? a
+    const start = normToRaw(srcRaw, Math.min(a, b))
+    const end = normToRaw(srcRaw, Math.max(a, b))
+    lastEdit = enqueueTabEdit(tab, async () => {
+      const out = await invoke<EditOut>('edit', {
+        tab,
+        start,
+        end,
+        text: text.replace(/\n/g, eolOf(srcRaw)),
+      })
+      applyEdit(out, false, tab)
+      await syncSourceView(tab)
+    })
+    await lastEdit
+    return
+  }
+  if (activeBlock < 0 && !wholeDoc) return
+  const tab = tid()
+  const index = activeBlock
+  const raw = activeRaw
+  const a = normToRaw(raw, proxy.ta.selectionStart ?? 0)
+  const b = normToRaw(raw, proxy.ta.selectionEnd ?? a)
+  lastEdit = enqueueTabEdit(tab, async () => {
+    if (wholeDoc || index < 0) {
+      const base = (await invoke<string>('get_document_text', { tab })) || ''
+      const out = await invoke<EditOut>('edit', {
+        tab,
+        start: 0,
+        end: base.length,
+        text: text.replace(/\n/g, eolOf(base)),
+      })
+      applyEdit(out, false, tab)
+      await syncSourceView(tab)
+      return
+    }
+    const meta = blockMeta(tab, index)
+    if (!meta) return
+    const out = await invoke<EditOut>('edit', {
+      tab,
+      start: meta.u16_start + Math.min(a, b),
+      end: meta.u16_start + Math.max(a, b),
+      text: text.replace(/\n/g, eolOf(raw)),
+    })
+    applyEdit(out, false, tab)
+    await syncSourceView(tab)
+  })
+  await lastEdit
+}
+
+function pickImage(): void {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.onchange = () => {
+    const f = input.files?.[0]
+    if (f) void insertImage(f)
+  }
+  input.click()
+}
+
+async function pasteFromClipboard(): Promise<void> {
+  if (focusInForeignField()) return
+  let html = ''
+  let plain = ''
   try {
-    await navigator.clipboard.write([
-      new ClipboardItem({
-        'text/html': new Blob([html], { type: 'text/html' }),
-        'text/plain': new Blob([htmlToText(html)], { type: 'text/plain' }),
-      }),
-    ])
-    renderStats(done)
-  } catch (e) {
-    if (legacyCopy(html)) renderStats(done)
-    else renderStats(`复制失败：${String(e)}`)
+    const items = await navigator.clipboard.read()
+    for (const item of items) {
+      if (item.types.includes('text/html')) html = await (await item.getType('text/html')).text()
+      if (item.types.includes('text/plain')) plain = await (await item.getType('text/plain')).text()
+    }
+  } catch {
+    try {
+      plain = await navigator.clipboard.readText()
+    } catch (e) {
+      reportFailure(`无法读取剪贴板：${String(e)}`)
+      return
+    }
   }
+  await insertClipboard(html, plain)
+}
+
+async function insertClipboard(html: string, plain: string): Promise<void> {
+  if (html.length > MAX_HTML) {
+    reportFailure('HTML 超过 1 MB，已按纯文本粘贴')
+    if (plain) await replaceEditorText(plain)
+    return
+  }
+  if (html) {
+    const md = htmlToMarkdown(html)
+    if (md) {
+      await replaceEditorText(md)
+      return
+    }
+  }
+  if (plain) await replaceEditorText(plain)
 }
 
 // --- 段落命令 + 右键菜单 -----------------------------------------------
@@ -4920,8 +6224,29 @@ async function copyHtml(): Promise<void> {
  * 光标映射全都自动生效，不需要另建历史机制。
  */
 async function runBlockCommand(cmd: BlockCommand) {
-  if (viewMode === 'source') {
-    renderStats('源码模式下不支持段落命令')
+  if (readOnly) return
+  if (editingSource()) {
+    const tab = tid()
+    const norm = srcMode.value
+    const a = srcMode.selectionStart ?? 0
+    const b = srcMode.selectionEnd ?? a
+    const span = sourceLineSpan(norm, a, b)
+    const text = rewrite(cmd, span.lines)
+    const start = normToRaw(srcRaw, span.start)
+    const end = normToRaw(srcRaw, span.end)
+    lastEdit = enqueueTabEdit(tab, async () => {
+      const out = await invoke<EditOut>('edit', {
+        tab,
+        start,
+        end,
+        text: text.replace(/\n/g, eolOf(srcRaw)),
+      })
+      applyEdit(out, false, tab)
+      await syncSourceView(tab)
+      const at = span.start
+      srcMode.focus()
+      srcMode.setSelectionRange(at, at + text.length)
+    })
     return
   }
   const tab = tid()
@@ -4951,20 +6276,1021 @@ async function runBlockCommand(cmd: BlockCommand) {
   })
 }
 
-/** 右键菜单：段落命令 + 常用操作。 */
-const ctxMenu = createContextMenu([
-  ...BLOCK_COMMANDS.map((c) => ({
-    label: c.label,
-    hint: c.hint,
-    onPick: () => void runBlockCommand(c.cmd),
-  })),
-  { sep: true },
-  { label: '复制为 Markdown', onPick: () => void copySource() },
-  { label: '撤销', onPick: () => void doUndo() },
-  { label: '重做', onPick: () => void doRedo() },
-  { label: '查找', onPick: () => void openSearch() },
-  { label: '保存', onPick: () => void doSave() },
-])
+/** 右键菜单打开时现组：链接、有选区时的行内格式、块类型。 */
+const ctxMenu = createContextMenu([])
+
+let fmOpen = false
+let selectedImg: HTMLImageElement | null = null
+let findGen = 0
+let vaultGen = 0
+
+function applyRevealPhrase(os: string): void {
+  revealPhrase =
+    os === 'windows' ? '在资源管理器中显示' : os === 'linux' ? '在文件管理器中显示' : '在访达中显示'
+  document.querySelectorAll<HTMLButtonElement>('button[data-cmd="reveal-in-finder"]').forEach((b) => {
+    b.textContent = revealPhrase
+  })
+  const item = baseCommands.find((c) => c.id === 'reveal-in-finder')
+  if (item) item.label = revealPhrase
+}
+
+function showNote(title: string, body: HTMLElement): void {
+  const back = document.createElement('div')
+  back.className = 'modal-back'
+  const box = document.createElement('div')
+  box.className = 'modal-box'
+  const h = document.createElement('p')
+  h.textContent = title
+  const close = document.createElement('button')
+  close.type = 'button'
+  close.textContent = '关闭'
+  close.onclick = () => back.remove()
+  box.append(h, body, close)
+  back.appendChild(box)
+  back.addEventListener('click', (e) => {
+    if (e.target === back) back.remove()
+  })
+  document.body.appendChild(back)
+}
+
+async function showAbout(): Promise<void> {
+  let ver = ''
+  try {
+    ver = await invoke<string>('app_version')
+  } catch {
+    ver = ''
+  }
+  const body = document.createElement('div')
+  const p = document.createElement('p')
+  p.textContent = `墨 ${ver} 是免费的所见即所得 Markdown 编辑器。文件仍是 Markdown。长文只排版屏幕上的块。可以导出 HTML、PDF、Word 和 PNG。这个版本没有签名。`
+  const a = document.createElement('button')
+  a.type = 'button'
+  a.textContent = '打开 Releases'
+  a.onclick = () => void openUrl('https://github.com/laoertongxue/MarkEditor/releases')
+  body.append(p, a)
+  showNote('关于墨', body)
+}
+
+function showShortcuts(): void {
+  const body = document.createElement('div')
+  const lines = [
+    `加粗 ${shortcutLabel('CmdOrCtrl+B')}`,
+    `斜体 ${shortcutLabel('CmdOrCtrl+I')}`,
+    `链接 ${shortcutLabel('CmdOrCtrl+K')}`,
+    `查找 ${shortcutLabel('CmdOrCtrl+F')}`,
+    `命令面板 ${shortcutLabel('CmdOrCtrl+Shift+P')}`,
+    `复制为 Markdown ${shortcutLabel('CmdOrCtrl+Shift+C')}`,
+    `源码模式 ${shortcutLabel('CmdOrCtrl+/')}`,
+    `保存 ${shortcutLabel('CmdOrCtrl+S')}`,
+  ]
+  for (const line of lines) {
+    const p = document.createElement('p')
+    p.textContent = line
+    body.appendChild(p)
+  }
+  showNote('快捷键', body)
+}
+
+async function lookUpSelection(): Promise<void> {
+  let text = ''
+  if (document.activeElement === srcMode) {
+    const a = srcMode.selectionStart ?? 0
+    const b = srcMode.selectionEnd ?? a
+    text = srcMode.value.slice(Math.min(a, b), Math.max(a, b))
+  } else {
+    const a = proxy.ta.selectionStart ?? 0
+    const b = proxy.ta.selectionEnd ?? a
+    text = proxy.ta.value.slice(Math.min(a, b), Math.max(a, b))
+    if (!text.trim() && dragPlain.trim()) text = dragPlain
+  }
+  const phrase = text.trim()
+  if (!phrase) {
+    renderStats('先选中要查询的文字')
+    return
+  }
+  try {
+    await invoke('lookup_text', { text: phrase })
+  } catch (e) {
+    renderStats(String(e).replace(/^Error:\s*/, ''))
+  }
+}
+
+async function applyUserCss(): Promise<void> {
+  const path = settings.user_css || ''
+  let style = document.getElementById('user-css') as HTMLStyleElement | null
+  if (!path) {
+    style?.remove()
+    return
+  }
+  try {
+    const css = await invoke<string>('read_user_css', { path })
+    if (!style) {
+      style = document.createElement('style')
+      style.id = 'user-css'
+      document.head.appendChild(style)
+    }
+    style.textContent = scopeUserCss(css)
+    v?.remeasure()
+  } catch (e) {
+    reportFailure(String(e).replace(/^Error:\s*/, ''))
+  }
+}
+
+let welcomeFill = 0
+async function fillWelcomeRecent(): Promise<void> {
+  const host = document.getElementById('welcome-recent')
+  if (!host) return
+  const gen = ++welcomeFill
+  const paths = settings.recent.slice(0, 5)
+  let drafts: { key: string; title: string; path: string }[] = []
+  try {
+    drafts = await invoke('list_untitled_drafts')
+  } catch {
+    drafts = []
+  }
+  const untitled = drafts.filter((d) => !d.path).slice(0, 5)
+  if (gen !== welcomeFill) return
+  host.replaceChildren()
+  if (!paths.length && !untitled.length) return
+  const kicker = document.createElement('div')
+  kicker.className = 'kicker'
+  kicker.textContent = '最近'
+  host.appendChild(kicker)
+  for (const path of paths) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.textContent = path.split(/[\\/]/).pop() || path
+    b.onclick = () => void openRecentPath(path)
+    host.appendChild(b)
+  }
+  for (const d of untitled) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.textContent = `${d.title || '未命名'} · 未保存`
+    b.onclick = () => void openUntitledDraft(d.key)
+    host.appendChild(b)
+  }
+}
+
+async function openRecentPath(path: string): Promise<void> {
+  try {
+    await openDoc(path, true)
+    updateWelcome(true)
+  } catch (e) {
+    settings.recent = settings.recent.filter((p) => p !== path)
+    void invoke('save_settings', { settings }).then(() => invoke('refresh_app_menu').catch(() => undefined))
+    reportFailure(`打不开：${String(e).replace(/^Error:\s*/, '')}`)
+  }
+}
+
+async function openUntitledDraft(key: string): Promise<void> {
+  const draft = await invoke<{ text: string } | null>('read_draft', { key })
+  if (!draft?.text) return
+  await newDoc()
+  const t = cur()
+  if (!t) return
+  await applyDocumentText(t, draft.text)
+  t.restoredPending = true
+  updateWelcome(true)
+}
+
+function wireFrontMatter(el: HTMLElement, index: number): void {
+  if (!el.querySelector('.md-fm') || el.querySelector('.fm-toggle')) return
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'fm-toggle'
+  btn.textContent = fmOpen ? '收起文件开头' : '文件开头'
+  btn.title = '这段写在文件里，导出时会带上。'
+  el.classList.toggle('fm-collapsed', !fmOpen)
+  btn.onclick = (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    fmOpen = el.classList.contains('fm-collapsed')
+    el.classList.toggle('fm-collapsed', !fmOpen)
+    btn.textContent = fmOpen ? '收起文件开头' : '文件开头'
+    v.remeasure(index)
+  }
+  el.prepend(btn)
+  v.remeasure(index)
+}
+
+function paintFindMarks(): void {
+  const gen = ++findGen
+  overlay.querySelectorAll('.md-find').forEach((n) => n.remove())
+  const panel = document.getElementById('search-panel')
+  if (!searchHits.length || !v) {
+    if (panel) panel.style.top = ''
+    return
+  }
+  void (async () => {
+    const byBlock = new Map<number, SearchHit[]>()
+    for (const h of searchHits) {
+      const list = byBlock.get(h.block) || []
+      list.push(h)
+      byBlock.set(h.block, list)
+    }
+    const blocks = [...byBlock.keys()].sort((a, b) => a - b)
+    const host = content.getBoundingClientRect()
+    if (blocks.length > SPAN_BAND_MAX) {
+      const a = v.blockFrame(blocks[0]!)
+      const b = v.blockFrame(blocks[blocks.length - 1]!)
+      if (a && b && gen === findGen) paintFindBand(a.top, Math.max(1, b.top + b.height - a.top))
+      if (gen === findGen) nudgeFindClear()
+      return
+    }
+    for (const block of blocks) {
+      if (gen !== findGen) return
+      const el = v.nodeAt(block)
+      const frame = v.blockFrame(block)
+      const meta = v.metaAt(block)
+      if (!el || !meta) {
+        if (frame) paintFindBand(frame.top, frame.height)
+        continue
+      }
+      const src = block === activeBlock && activeRaw ? activeRaw : await sourceOf(block)
+      if (gen !== findGen || src == null) continue
+      for (const h of byBlock.get(block) || []) {
+        const rects = sourceRangeRects(el, src, h.u16_start - meta.u16_start, h.u16_end - meta.u16_start)
+        for (const rect of rects) {
+          if (rect.width < 1) continue
+          const mark = document.createElement('div')
+          mark.className = 'md-find'
+          mark.style.left = `${rect.left - host.left + content.scrollLeft}px`
+          mark.style.top = `${rect.top - host.top + content.scrollTop}px`
+          mark.style.width = `${rect.width}px`
+          mark.style.height = `${Math.max(2, rect.height)}px`
+          overlay.appendChild(mark)
+        }
+      }
+    }
+    if (gen === findGen) nudgeFindClear()
+  })()
+}
+
+function paintFindBand(top: number, height: number): void {
+  if (height < 1) return
+  const mark = document.createElement('div')
+  mark.className = 'md-find'
+  mark.style.left = '0px'
+  mark.style.top = `${top}px`
+  mark.style.width = `${Math.max(content.clientWidth, 1)}px`
+  mark.style.height = `${height}px`
+  overlay.appendChild(mark)
+}
+
+/** 查找面板盖住命中时，先把正文往下让；已经到顶就改把面板挪到命中下面。 */
+function nudgeFindClear(): void {
+  const panel = document.getElementById('search-panel')
+  if (!panel || panel.hidden) {
+    if (panel) panel.style.top = ''
+    return
+  }
+  const marks = [...overlay.querySelectorAll<HTMLElement>('.md-find')]
+  if (!marks.length) return
+  const pr = panel.getBoundingClientRect()
+  const covered = marks.find((m) => {
+    const r = m.getBoundingClientRect()
+    return r.width >= 1 && r.bottom > pr.top && r.top < pr.bottom && r.right > pr.left && r.left < pr.right
+  })
+  if (!covered) {
+    panel.style.top = ''
+    return
+  }
+  const r = covered.getBoundingClientRect()
+  const delta = pr.bottom - r.top + 12
+  if (scroller.scrollTop - delta >= 0) {
+    scroller.scrollTop -= delta
+    panel.style.top = ''
+    return
+  }
+  panel.style.top = `${Math.round(r.bottom + 8)}px`
+}
+
+async function searchVault(query: string): Promise<void> {
+  const q = query.trim()
+  const host = document.getElementById('vault-hits')
+  if (!q) {
+    renderStats('先输入要查找的文字')
+    return
+  }
+  if (!settings.notes_root) {
+    renderStats('还没有笔记库。选择一个文件夹后，才能在笔记库中查找。')
+    return
+  }
+  const gen = ++vaultGen
+  renderStats('正在笔记库中查找…')
+  const hits = await invoke<{ path: string; line: number; preview: string }[]>('search_notes', {
+    query: q,
+    limit: 80,
+  })
+  if (gen !== vaultGen || !host) return
+  host.replaceChildren()
+  if (!hits.length) {
+    renderStats('笔记库里没有找到')
+    return
+  }
+  for (const hit of hits) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'panel-btn'
+    b.textContent = `${hit.path.split(/[\\/]/).pop() || hit.path} · ${hit.preview}`
+    b.onclick = () => {
+      vaultGen++
+      void openDoc(hit.path, true).then(() => {
+        if (hit.line > 0) void jumpToDocLine(hit.line)
+      })
+    }
+    host.appendChild(b)
+  }
+  renderStats(`笔记库 ${hits.length} 处`)
+}
+
+function handleListTab(shift: boolean): boolean {
+  if (viewMode === 'source' || readOnly || wholeDoc || activeBlock < 0) return false
+  const next = indentList(activeRaw, caretRaw, shift)
+  if (next == null) return false
+  if (next === activeRaw) return true
+  let i = 0
+  while (i < activeRaw.length && i < next.length && activeRaw[i] === next[i]) i++
+  let tail = 0
+  while (
+    tail < activeRaw.length - i &&
+    tail < next.length - i &&
+    activeRaw[activeRaw.length - 1 - tail] === next[next.length - 1 - tail]
+  ) {
+    tail++
+  }
+  const oldEnd = activeRaw.length - tail
+  const inserted = next.slice(i, next.length - tail)
+  const want = Math.max(0, Math.min(next.length, caretRaw + (next.length - activeRaw.length)))
+  const tab = tid()
+  const index = activeBlock
+  const meta = blockMeta(tab, index)
+  if (!meta) return true
+  lastEdit = enqueueTabEdit(tab, async () => {
+    const out = await invoke<EditOut>('edit', {
+      tab,
+      start: meta.u16_start + i,
+      end: meta.u16_start + oldEnd,
+      text: inserted,
+    })
+    applyEdit(out, false, tab)
+    if (tab !== curId) return
+    caretRaw = Math.min(want, activeRaw.length)
+    const t = tabs.find((x) => x.id === tab)
+    if (t) t.caretRaw = caretRaw
+    placeProxySel(activeRaw, caretRaw, caretRaw)
+  })
+  return true
+}
+
+function handleTableTab(shift: boolean): boolean {
+  if (viewMode === 'source' || readOnly || wholeDoc || activeBlock < 0 || !isTable(activeRaw)) return false
+  const at = tableCellOffset(activeRaw, caretRaw, shift ? -1 : 1)
+  if (at === 'add') {
+    const next = tableAddRow(activeRaw)
+    void mutateBlock(activeBlock, () => next)
+    return true
+  }
+  if (typeof at === 'number') {
+    caretRaw = at
+    placeProxySel(activeRaw, at, at)
+    drawCaret()
+    return true
+  }
+  return false
+}
+
+function mutateBlock(index: number, map: (src: string) => string): Promise<void> {
+  const tab = tid()
+  const job = enqueueTabEdit(tab, async () => {
+    const src =
+      index === activeBlock
+        ? activeRaw
+        : await invoke<string | null>('get_block_source', { tab, index })
+    if (src == null) return
+    const next = map(src)
+    if (next === src) return
+    const meta = blockMeta(tab, index)
+    if (!meta) return
+    const out = await invoke<EditOut>('edit', {
+      tab,
+      start: meta.u16_start,
+      end: meta.u16_start + src.length,
+      text: next,
+    })
+    applyEdit(out, false, tab)
+  })
+  lastEdit = job
+  return job
+}
+
+function selectImage(img: HTMLImageElement): void {
+  content.querySelectorAll('img.md-selected').forEach((n) => n.classList.remove('md-selected'))
+  selectedImg = img
+  img.classList.add('md-selected')
+  let handle = document.getElementById('img-handle')
+  if (!handle) {
+    handle = document.createElement('div')
+    handle.id = 'img-handle'
+    content.appendChild(handle)
+    handle.addEventListener('pointerdown', (e) => {
+      if (!selectedImg) return
+      e.preventDefault()
+      e.stopPropagation()
+      const target = selectedImg
+      const startX = e.clientX
+      const startW = target.getBoundingClientRect().width
+      const move = (ev: PointerEvent) => {
+        target.style.width = `${Math.max(32, Math.round(startW + ev.clientX - startX))}px`
+      }
+      const up = (ev: PointerEvent) => {
+        window.removeEventListener('pointermove', move)
+        window.removeEventListener('pointerup', up)
+        const w = Math.max(32, Math.round(startW + ev.clientX - startX))
+        target.style.width = ''
+        if (Math.abs(w - startW) < 4) return
+        const host = target.closest('.blk') as HTMLElement | null
+        const index = Number(host?.dataset.index)
+        const url = target.dataset.rel || ''
+        if (!Number.isFinite(index) || !url) return
+        void mutateBlock(index, (src) => withImageWidth(src, url, w))
+      }
+      window.addEventListener('pointermove', move)
+      window.addEventListener('pointerup', up)
+    })
+  }
+  const ir = img.getBoundingClientRect()
+  const cr = content.getBoundingClientRect()
+  handle.style.left = `${ir.right - cr.left + content.scrollLeft - 6}px`
+  handle.style.top = `${ir.bottom - cr.top + content.scrollTop - 6}px`
+}
+
+function replaceImageFile(index: number, url: string): void {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.onchange = () => {
+    const file = input.files?.[0]
+    if (!file) return
+    void (async () => {
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer())
+        const ext = (file.name.split('.').pop() || 'png').toLowerCase()
+        const saved = await invoke<SavedImage>('save_image', {
+          tab: tid(),
+          bytes: buf,
+          ext,
+          folder: settings.image_folder || '',
+        })
+        await mutateBlock(index, (src) => (url ? src.split(url).join(saved.rel_path) : src))
+      } catch (e) {
+        reportFailure(`图片替换失败：${String(e).replace(/^Error:\s*/, '')}`, {
+          label: '重新选择',
+          run: () => replaceImageFile(index, url),
+        })
+      }
+    })()
+  }
+  input.click()
+}
+
+function markImageFail(img: HTMLImageElement): void {
+  const note = document.createElement('span')
+  note.className = 'img-fail'
+  note.textContent = '图片打不开'
+  img.replaceWith(note)
+}
+
+let startupNoticesDone = false
+
+function maybeStartupNotices(): void {
+  if (startupNoticesDone) return
+  startupNoticesDone = true
+  try {
+    if (!localStorage.getItem('md-seen-open-help')) {
+      localStorage.setItem('md-seen-open-help', '1')
+      const body = document.createElement('div')
+      const p = document.createElement('p')
+      p.textContent = '第一次打开若被系统拦住：在访达里对「墨」右键，选「打开」。这个版本没有签名。已发布的安装包只有 Apple Silicon，Intel 要等下一次发布。'
+      body.appendChild(p)
+      showNote('第一次打开', body)
+    }
+  } catch {
+    /* 隐私模式忽略 */
+  }
+  queueMicrotask(() => void checkUpdates(false))
+}
+
+function offerAutosaveOnce(): void {
+  if (settings.autosave_secs !== 0) return
+  if (document.getElementById('draft-banner') || document.getElementById('autosave-ask')) return
+  try {
+    if (localStorage.getItem('md-autosave-asked')) return
+  } catch {
+    return
+  }
+  showAutosaveAsk()
+}
+
+function showAutosaveAsk(): void {
+  if (document.getElementById('autosave-ask') || document.getElementById('draft-banner')) return
+  try {
+    localStorage.setItem('md-autosave-asked', '1')
+  } catch {
+    /* */
+  }
+  const bar = document.createElement('div')
+  bar.id = 'autosave-ask'
+  const title = document.createElement('strong')
+  title.textContent = '自动保存'
+  const msg = document.createElement('span')
+  msg.textContent = '现在关着。打开后，停笔一会儿会写入文件。只问这一次。'
+  const on = document.createElement('button')
+  on.type = 'button'
+  on.textContent = '打开'
+  on.onclick = () => {
+    bar.remove()
+    try {
+      localStorage.setItem('md-autosave-asked', '1')
+    } catch {
+      /* */
+    }
+    settings.autosave_secs = 10
+    applyAutosave()
+    void invoke('save_settings', { settings })
+    renderStats('自动保存已打开，间隔 10 秒')
+  }
+  const keep = document.createElement('button')
+  keep.type = 'button'
+  keep.textContent = '保持关闭'
+  keep.onclick = () => {
+    bar.remove()
+    try {
+      localStorage.setItem('md-autosave-asked', '1')
+    } catch {
+      /* */
+    }
+  }
+  bar.append(title, msg, on, keep)
+  ;(document.getElementById('workarea') || document.body).prepend(bar)
+}
+
+async function checkUpdates(manual: boolean): Promise<void> {
+  try {
+    const res = await fetch('https://api.github.com/repos/laoertongxue/MarkEditor/releases/latest')
+    if (!res.ok) throw new Error(String(res.status))
+    const data = (await res.json()) as {
+      tag_name?: string
+      assets?: { name: string; browser_download_url: string }[]
+    }
+    const latest = (data.tag_name || '').replace(/^v/, '')
+    const cur = await invoke<string>('app_version')
+    if (!latest || latest === cur) {
+      if (manual) renderStats('已是最新版本')
+      return
+    }
+    const [os, arch] = await Promise.all([invoke<string>('app_platform'), invoke<string>('app_arch')])
+    const url = pickUpdateUrl(data.assets || [], os, arch)
+    reportFailure(`有新版本 ${latest}`, {
+      label: url ? '下载' : '打开发布页',
+      run: () => {
+        if (!url) {
+          void openUrl('https://github.com/laoertongxue/MarkEditor/releases')
+          return
+        }
+        void invoke<string>('download_update', { url })
+          .then((p) => renderStats(`已下载到 ${p}`))
+          .catch((e) => reportFailure(`下载失败：${String(e).replace(/^Error:\s*/, '')}`))
+      },
+    })
+  } catch (e) {
+    if (manual) reportFailure(`检查更新失败：${String(e).replace(/^Error:\s*/, '')}`)
+  }
+}
+
+function pickUpdateUrl(
+  assets: { name: string; browser_download_url: string }[],
+  os: string,
+  arch: string,
+): string {
+  const arm = arch === 'aarch64' || arch === 'arm64'
+  const hit = assets.find((a) => {
+    const n = a.name.toLowerCase()
+    if (os === 'macos') return n.endsWith('.dmg') && (arm ? /aarch64|arm64/.test(n) : /x64|x86_64|intel/.test(n))
+    if (os === 'windows') return n.endsWith('.msi') && (arm ? /aarch64|arm64/.test(n) : !/aarch64|arm64/.test(n))
+    return n.endsWith('.appimage') || n.endsWith('.deb')
+  })
+  return hit?.browser_download_url || ''
+}
+
+async function insertFootnote(): Promise<void> {
+  if (readOnly) return
+  const tab = tid()
+  lastEdit = enqueueTabEdit(tab, async () => {
+    const fresh = await invoke<string>('get_document_text', { tab })
+    let n = 1
+    while (fresh.includes(`[^${n}]`)) n++
+    const meta = !wholeDoc && activeBlock >= 0 ? blockMeta(tab, activeBlock) : undefined
+    const at = meta ? Math.min(fresh.length, meta.u16_start + caretRaw) : Math.min(fresh.length, caretRaw)
+    let out = await invoke<EditOut>('edit', {
+      tab,
+      start: fresh.length,
+      end: fresh.length,
+      text: `\n\n[^${n}]: `,
+    })
+    applyEdit(out, true, tab)
+    out = await invoke<EditOut>('edit', {
+      tab,
+      start: at,
+      end: at,
+      text: `[^${n}]`,
+    })
+    applyEdit(out, false, tab)
+  })
+}
+
+async function insertToc(): Promise<void> {
+  if (readOnly) return
+  const tab = tid()
+  const fresh = await invoke<string>('get_document_text', { tab })
+  if (fresh.includes('[[toc]]')) {
+    renderStats('这篇已经有目录')
+    return
+  }
+  lastEdit = enqueueTabEdit(tab, async () => {
+    const out = await invoke<EditOut>('edit', { tab, start: 0, end: 0, text: '[[toc]]\n\n' })
+    applyEdit(out, false, tab)
+  })
+}
+
+function applyImageWidths(el: HTMLElement, src: string): void {
+  const widths = imageWidths(src)
+  if (!widths.length) return
+  el.querySelectorAll<HTMLImageElement>('img').forEach((img) => {
+    const rel = img.dataset.rel || img.getAttribute('src') || ''
+    const hit = widths.find((w) => rel === w.url || rel.endsWith(`/${w.url}`) || w.url.endsWith(rel))
+    if (hit) img.style.width = `${hit.width}px`
+  })
+  const texts: Text[] = []
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let node: Node | null
+  while ((node = walker.nextNode())) texts.push(node as Text)
+  for (const t of texts) {
+    if (!t.data.includes('{width=') || t.parentElement?.closest('code, pre')) continue
+    t.data = t.data.replace(/\{width=\d+\}/g, '')
+  }
+}
+
+function applyTableWidths(el: HTMLElement, src: string): void {
+  const widths = tableColWidths(src)
+  const table = el.querySelector('table')
+  if (!table || !widths.length) return
+  table.style.tableLayout = 'fixed'
+  table.querySelectorAll('tr').forEach((tr) => {
+    ;[...tr.children].forEach((cell, i) => {
+      const w = widths[i]
+      if (w && cell instanceof HTMLElement) cell.style.width = `${w}px`
+    })
+  })
+}
+
+function wireTable(el: HTMLElement, index: number): void {
+  if (el.dataset.tableWired === '1') return
+  const table = el.querySelector('table')
+  if (!table) return
+  el.dataset.tableWired = '1'
+  const row = table.querySelector('tr')
+  if (!row) return
+  ;[...row.children].forEach((cell, col) => {
+    if (!(cell instanceof HTMLElement)) return
+    const grip = document.createElement('div')
+    grip.className = 'col-resize'
+    grip.addEventListener('pointerdown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const startX = e.clientX
+      const start = cell.getBoundingClientRect().width
+      const move = (ev: PointerEvent) => {
+        cell.style.width = `${Math.max(48, Math.round(start + ev.clientX - startX))}px`
+      }
+      const up = (ev: PointerEvent) => {
+        window.removeEventListener('pointermove', move)
+        window.removeEventListener('pointerup', up)
+        const w = Math.max(48, Math.round(start + ev.clientX - startX))
+        void mutateBlock(index, (src) => tableSetColWidth(src, col, w))
+      }
+      window.addEventListener('pointermove', move)
+      window.addEventListener('pointerup', up)
+    })
+    cell.appendChild(grip)
+  })
+  table.addEventListener('pointerdown', (e) => {
+    if ((e.target as HTMLElement).closest('.col-resize')) return
+    const hit = cellAt(table, e.target as Element)
+    if (!hit) return
+    if (e.shiftKey && cellRange?.index === index) {
+      cellRange = { index, r0: cellRange.r0, c0: cellRange.c0, r1: hit.r, c1: hit.c }
+    } else {
+      cellRange = { index, r0: hit.r, c0: hit.c, r1: hit.r, c1: hit.c }
+    }
+    paintCellRange(table)
+  })
+  table.addEventListener('pointerover', (e) => {
+    if ((e.buttons & 1) === 0 || cellRange?.index !== index) return
+    const hit = cellAt(table, e.target as Element)
+    if (!hit) return
+    cellRange = { index, r0: cellRange.r0, c0: cellRange.c0, r1: hit.r, c1: hit.c }
+    paintCellRange(table)
+  })
+}
+
+function cellAt(table: HTMLTableElement, el: Element): { r: number; c: number } | null {
+  const cell = el.closest('td, th')
+  if (!cell || !table.contains(cell)) return null
+  const row = cell.parentElement
+  if (!(row instanceof HTMLTableRowElement)) return null
+  const r = [...table.rows].indexOf(row)
+  const c = [...row.children].indexOf(cell)
+  if (r < 0 || c < 0) return null
+  return { r, c }
+}
+
+let cellRange: { index: number; r0: number; c0: number; r1: number; c1: number } | null = null
+
+function paintCellRange(table: HTMLTableElement): void {
+  table.querySelectorAll('td, th').forEach((n) => n.classList.remove('md-cell-range'))
+  if (!cellRange) return
+  const top = Math.min(cellRange.r0, cellRange.r1)
+  const bottom = Math.max(cellRange.r0, cellRange.r1)
+  const left = Math.min(cellRange.c0, cellRange.c1)
+  const right = Math.max(cellRange.c0, cellRange.c1)
+  ;[...table.rows].forEach((row, r) => {
+    if (r < top || r > bottom) return
+    ;[...row.children].forEach((cell, c) => {
+      if (c >= left && c <= right) cell.classList.add('md-cell-range')
+    })
+  })
+}
+
+async function moveBlock(from: number, to: number): Promise<void> {
+  if (readOnly || from === to) return
+  const tab = tid()
+  const srcMeta = blockMeta(tab, from)
+  const dstMeta = blockMeta(tab, to)
+  if (!srcMeta || !dstMeta) return
+  const text = await invoke<string>('get_document_text', { tab })
+  const next = blockMeta(tab, from + 1)
+  const start = srcMeta.u16_start
+  const end = next ? next.u16_start : text.length
+  const chunk = text.slice(start, end)
+  if (!chunk) return
+  const insertAt = dstMeta.u16_start
+  lastEdit = enqueueTabEdit(tab, async () => {
+    if (insertAt <= start) {
+      let out = await invoke<EditOut>('edit', { tab, start, end, text: '' })
+      applyEdit(out, true, tab)
+      out = await invoke<EditOut>('edit', { tab, start: insertAt, end: insertAt, text: chunk })
+      applyEdit(out, false, tab)
+    } else {
+      let out = await invoke<EditOut>('edit', { tab, start: insertAt, end: insertAt, text: chunk })
+      applyEdit(out, true, tab)
+      out = await invoke<EditOut>('edit', { tab, start, end, text: '' })
+      applyEdit(out, false, tab)
+    }
+  })
+}
+
+function wireLinkHints(el: HTMLElement): void {
+  el.querySelectorAll<HTMLAnchorElement>('a[href], a.md-wikilink').forEach((a) => {
+    if (a.closest('sup.footnote-ref')) return
+    a.title = '单击打开，⌥ 单击编辑'
+  })
+}
+
+function wireBlockGrip(el: HTMLElement, index: number): void {
+  if (el.querySelector('.blk-grip')) return
+  const grip = document.createElement('button')
+  grip.type = 'button'
+  grip.className = 'blk-grip'
+  grip.draggable = true
+  grip.title = '拖动调整这段的顺序'
+  grip.textContent = '⋮⋮'
+  grip.addEventListener('dragstart', (e) => {
+    e.dataTransfer?.setData('application/x-mo-block', String(index))
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+  })
+  el.appendChild(grip)
+  el.querySelectorAll<HTMLElement>('li').forEach((li, i) => {
+    if (li.querySelector('.li-grip')) return
+    const g = document.createElement('button')
+    g.type = 'button'
+    g.className = 'li-grip'
+    g.draggable = true
+    g.title = '拖动调整这一条'
+    g.textContent = '⋮'
+    g.addEventListener('dragstart', (e) => {
+      e.stopPropagation()
+      e.dataTransfer?.setData('application/x-mo-li', `${index}:${i}`)
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+    })
+    g.addEventListener('dragover', (e) => e.preventDefault())
+    g.addEventListener('drop', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const raw = e.dataTransfer?.getData('application/x-mo-li') || ''
+      const [fromBlock, fromLine] = raw.split(':').map(Number)
+      if (fromBlock !== index || !Number.isFinite(fromLine)) return
+      void mutateBlock(index, (src) => reorderLines(src, fromLine, i) ?? src)
+    })
+    li.prepend(g)
+  })
+}
+
+async function fillLiveToc(el: HTMLElement, src: string): Promise<void> {
+  if (src.trim() !== '[[toc]]') return
+  const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() })
+  const box = document.createElement('nav')
+  box.className = 'toc-live'
+  const title = document.createElement('strong')
+  title.textContent = '目录'
+  box.appendChild(title)
+  if (!items.length) {
+    const empty = document.createElement('p')
+    empty.textContent = '这篇还没有标题。'
+    box.appendChild(empty)
+  }
+  for (const o of items) {
+    if (o.text.trim() === '目录') continue
+    const a = document.createElement('button')
+    a.type = 'button'
+    a.className = 'toc-jump'
+    a.style.paddingLeft = `${(o.level - 1) * 12}px`
+    a.textContent = o.text
+    a.onclick = (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      void jumpTo(o.block, o.u16_start, true)
+    }
+    box.appendChild(a)
+  }
+  el.replaceChildren(box)
+}
+
+function wireDocAnchors(el: HTMLElement): void {
+  el.querySelectorAll<HTMLAnchorElement>('a[href^="#"]').forEach((a) => {
+    if (a.dataset.tocWired) return
+    a.dataset.tocWired = '1'
+    a.addEventListener('click', (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      if (a.closest('sup.footnote-ref')) return
+      e.preventDefault()
+      const label = (a.textContent || '').trim()
+      const href = decodeURIComponent((a.getAttribute('href') || '').slice(1))
+      void (async () => {
+        const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() })
+        const hit = items.find((o) => o.text.trim() === label || o.text.trim() === href)
+        if (hit) await jumpTo(hit.block, hit.u16_start, true)
+      })()
+    })
+  })
+}
+
+function paintTableCell(): void {
+  content.querySelectorAll('td.md-cell, th.md-cell').forEach((n) => n.classList.remove('md-cell'))
+  if (wholeDoc || activeBlock < 0 || !isTable(activeRaw)) return
+  const blk = v?.nodeAt(activeBlock)
+  if (!blk) return
+  const i = tableDataIndex(activeRaw, caretRaw)
+  if (i < 0) return
+  blk.querySelectorAll('td, th')[i]?.classList.add('md-cell')
+}
+
+function announceSelection(): void {
+  let live = document.getElementById('selection-live')
+  if (!live) {
+    live = document.createElement('div')
+    live.id = 'selection-live'
+    live.className = 'sr-only'
+    live.setAttribute('aria-live', 'polite')
+    document.body.appendChild(live)
+  }
+  live.textContent = selectionChars > 0 ? `已选 ${selectionChars} 字` : ''
+}
+
+function syncImeStrip(): void {
+  const strip = document.getElementById('ime-strip')
+  if (!strip) return
+  strip.hidden = true
+  strip.textContent = ''
+}
+
+function showEditorContextMenu(x: number, y: number, target: HTMLElement): void {
+  const items: ContextMenuItem[] = []
+  const img = target.closest?.('img') as HTMLImageElement | null
+  const blk = target.closest?.('.blk') as HTMLElement | null
+  const index = Number(blk?.dataset.index)
+  if (img && Number.isFinite(index)) {
+    const url = img.dataset.rel || img.getAttribute('src') || ''
+    items.push({
+      label: '替换',
+      onPick: () => replaceImageFile(index, url),
+    })
+    items.push({
+      label: '写图注',
+      onPick: () => {
+        void askText('图注会写进图片的说明', img.alt || '', '写入').then((alt) => {
+          if (alt == null) return
+          void mutateBlock(index, (src) => withImageAlt(src, url, alt))
+        })
+      },
+    })
+    for (const [label, w] of [
+      ['小', 240],
+      ['中', 480],
+      ['大', 720],
+    ] as const) {
+      items.push({
+        label,
+        onPick: () => void mutateBlock(index, (src) => withImageWidth(src, url, w)),
+      })
+    }
+    items.push({ sep: true })
+  }
+  if (blk?.querySelector('table') && Number.isFinite(index)) {
+    items.push({ label: '左对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'left')) })
+    items.push({ label: '居中', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'center')) })
+    items.push({ label: '右对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'right')) })
+    items.push({
+      label: '下方加一行',
+      onPick: () => void mutateBlock(index, (src) => tableAddRow(src)),
+    })
+    items.push({
+      label: '右侧加一列',
+      onPick: () => void mutateBlock(index, (src) => tableInsertCol(src, index === activeBlock ? caretRaw : 0)),
+    })
+    items.push({
+      label: '删除此行',
+      onPick: () => void mutateBlock(index, (src) => tableDeleteRow(src, index === activeBlock ? caretRaw : 0)),
+    })
+    if (cellRange && cellRange.index === index && (cellRange.r0 !== cellRange.r1 || cellRange.c0 !== cellRange.c1)) {
+      const range = cellRange
+      items.push({
+        label: '合并单元格',
+        onPick: () => {
+          void mutateBlock(index, (src) => tableMerge(src, range.r0, range.c0, range.r1, range.c1))
+          cellRange = null
+        },
+      })
+    }
+    items.push({ sep: true })
+  }
+  const wiki = target.closest?.('a.md-wikilink') as HTMLAnchorElement | null
+  const link = !wiki ? (target.closest?.('a[href]') as HTMLAnchorElement | null) : null
+  if (wiki) {
+    const title = wiki.dataset.wiki || wiki.textContent || ''
+    items.push({ label: '编辑双链', onPick: () => selectAroundCaret(/\[\[[^\]]+\]\]/) })
+    items.push({ label: '打开笔记', onPick: () => void openWikilink(title) })
+    items.push({ sep: true })
+  } else if (link) {
+    const href = link.getAttribute('href') ?? ''
+    if (/^(https?:|mailto:)/i.test(href)) {
+      items.push({ label: '编辑链接', onPick: () => void runInline('link') })
+      items.push({ label: '打开链接', onPick: () => void openUrl(href) })
+      items.push({ sep: true })
+    }
+  }
+  if (hasEditorSelection()) {
+    for (const c of INLINE_ITEMS) {
+      items.push({
+        label: c.label,
+        hint: c.accel ? shortcutLabel(c.accel) : undefined,
+        onPick: () => void runInline(c.cmd),
+      })
+    }
+    items.push({ sep: true })
+  }
+  for (const c of BLOCK_COMMANDS) {
+    items.push({
+      label: c.label,
+      hint: c.accel ? shortcutLabel(c.accel) : undefined,
+      onPick: () => void runBlockCommand(c.cmd),
+    })
+  }
+  items.push({ sep: true })
+  items.push({ label: '复制', onPick: () => void copyRendered() })
+  items.push({
+    label: '复制为 Markdown',
+    hint: shortcutLabel('CmdOrCtrl+Shift+C'),
+    onPick: () => void copyMarkdown(),
+  })
+  items.push({ label: '撤销', onPick: () => void doUndo() })
+  items.push({ label: '重做', onPick: () => void doRedo() })
+  items.push({ label: '查找', onPick: () => void openSearch() })
+  items.push({ label: '保存', onPick: () => void doSave() })
+  ctxMenu.setItems(items)
+  ctxMenu.show(x, y)
+}
 
 // --- M5 图片：粘贴 / 拖入 -----------------------------------------------
 
@@ -5043,7 +7369,7 @@ async function openWikilink(title: string): Promise<void> {
   const q = title.trim()
   if (!q) return
   if (!settings.notes_root) {
-    renderStats('先在侧栏选择笔记目录，才能打开双链。')
+    renderStats('还没有笔记库。选择一个文件夹后，才能打开双链。')
     return
   }
   const notes = await ensureWikiNotes()
@@ -5068,11 +7394,15 @@ async function resolveLocalImages(el: HTMLElement, index?: number): Promise<void
     img.removeAttribute('srcset')
     const src = img.getAttribute('src') ?? ''
     if (!src) continue
+    img.dataset.rel = src
     if (assetImage(src)) {
-      img.removeAttribute('src')
+      markImageFail(img)
       continue
     }
-    if (remoteImage(src)) continue
+    if (remoteImage(src)) {
+      img.addEventListener('error', () => markImageFail(img), { once: true })
+      continue
+    }
     img.removeAttribute('src')
     if (tab !== curId || !img.isConnected) continue
     try {
@@ -5096,8 +7426,7 @@ async function resolveLocalImages(el: HTMLElement, index?: number): Promise<void
         img.addEventListener('load', () => v.remeasure(index), { once: true })
       }
     } catch (e) {
-      /* 出了文档目录，或文件不存在：不显示，也不去读 */
-      // 但留个日志：图片整体不显示时，这是唯一能查的线索。
+      markImageFail(img)
       console.warn('读取本地图片失败', src, e)
     }
   }
@@ -5127,18 +7456,27 @@ async function waitImages(el: HTMLElement, timeout = 3000): Promise<void> {
   )
 }
 
-/** 粘贴的图片 → 存盘 → 在光标处插入 markdown。 */
+/** 粘贴：图片仍存盘；网页 / Word 的 HTML 转成 Markdown 再插入。 */
 document.addEventListener('paste', (e) => {
-  const items = e.clipboardData?.items
-  if (!items) return
-  for (const it of items) {
-    if (!it.type.startsWith('image/')) continue
-    const f = it.getAsFile()
-    if (!f) continue
-    e.preventDefault()
-    void insertImage(f)
-    return
+  if (focusInForeignField()) return
+  const data = e.clipboardData
+  if (!data) return
+  const items = data.items
+  if (items) {
+    for (const it of items) {
+      if (!it.type.startsWith('image/')) continue
+      const f = it.getAsFile()
+      if (!f) continue
+      e.preventDefault()
+      void insertImage(f)
+      return
+    }
   }
+  const html = data.getData('text/html')
+  if (!html) return
+  e.preventDefault()
+  const plain = data.getData('text/plain')
+  void insertClipboard(html, plain)
 })
 
 /** 拖进来的图片文件 → 存盘 → 插入 markdown。 */
@@ -5174,7 +7512,10 @@ async function insertImage(file: File) {
     await insertAtCaret(`![${alt}](${saved.rel_path})`)
     renderStats(`图片已保存 · ${saved.abs_path}`)
   } catch (e) {
-    renderStats(`图片插入失败：${String(e)}`)
+    reportFailure(`图片插入失败：${String(e).replace(/^Error:\s*/, '')}`, {
+      label: '重新选择',
+      run: () => pickImage(),
+    })
   }
 }
 

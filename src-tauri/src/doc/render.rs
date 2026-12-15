@@ -28,6 +28,9 @@ pub fn render_block(doc: &Document, block: &Block, defs: &DocDefs) -> String {
     if block.kind == BlockKind::RefDef {
         return render_refdef(src);
     }
+    if block.kind == BlockKind::FrontMatter {
+        return render_front_matter(src);
+    }
     let mut opts = super::options();
     opts.render.sourcepos = true;
 
@@ -51,7 +54,51 @@ pub fn render_block(doc: &Document, block: &Block, defs: &DocDefs) -> String {
     highlight_code_block(&mut html, src, block);
 
     rewrite_sourcepos(&TextIndex::new(src), src, &mut html);
+    // `{width=N}` 不是 CommonMark，会落在图片后面。文件里留着，画面上收进图片宽度。
+    apply_image_width_token(&mut html);
     html
+}
+
+fn apply_image_width_token(html: &mut String) {
+    let mut i = 0;
+    let mut out = String::with_capacity(html.len());
+    while i < html.len() {
+        let rest = &html[i..];
+        if let Some(tag_at) = rest.find("<img") {
+            out.push_str(&rest[..tag_at]);
+            let from = i + tag_at;
+            let Some(end_rel) = html[from..].find('>') else {
+                out.push_str(&html[from..]);
+                break;
+            };
+            let tag_end = from + end_rel;
+            let after = html[tag_end + 1..].trim_start();
+            let skipped = html[tag_end + 1..].len() - after.len();
+            if let Some(num) = after.strip_prefix("{width=").and_then(|s| {
+                let end = s.find('}')?;
+                let n = &s[..end];
+                if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                Some((n.to_string(), end))
+            }) {
+                let mut tag = html[from..=tag_end].to_string();
+                let style = format!("width:{}px", num.0);
+                if let Some(gt) = tag.rfind('>') {
+                    tag.insert_str(gt, &format!(" style=\"{style}\""));
+                }
+                out.push_str(&tag);
+                i = tag_end + 1 + skipped + "{width=".len() + num.1 + 1;
+                continue;
+            }
+            out.push_str(&html[from..=tag_end]);
+            i = tag_end + 1;
+            continue;
+        }
+        out.push_str(rest);
+        break;
+    }
+    *html = out;
 }
 
 /// 这些语言的代码块**不由前端渲染**（前端用 KaTeX / mermaid 接管），
@@ -133,6 +180,21 @@ fn replace_code_content(html: &mut String, new_content: &str) {
     };
     let content_end = content_start + rel_end;
     html.replace_range(content_start..content_end, new_content);
+}
+
+/// 文首信息：整块保留在文件里，阅读时由前端收成一行。
+fn render_front_matter(src: &str) -> String {
+    let u16: usize = src.chars().map(char::len_utf16).sum();
+    let mut body = String::new();
+    for ch in src.chars() {
+        match ch {
+            '&' => body.push_str("&amp;"),
+            '<' => body.push_str("&lt;"),
+            '>' => body.push_str("&gt;"),
+            _ => body.push(ch),
+        }
+    }
+    format!(r#"<div class="md-fm" data-src="0:{u16}"><pre class="fm-body">{body}</pre></div>"#)
 }
 
 /// 引用式链接定义行 → 一行原样文本（可编辑）。
@@ -760,6 +822,28 @@ fn 单块渲染与整篇解析一致_脚注的各种摆法() {
         assert!(html.contains("这是提示内容"), "正文丢了：{html}");
         // 标记行不是正文 → 块内偏移区间仍覆盖整块
         assert!(html.contains("data-src="), "偏移信息丢了：{html}");
+    }
+
+    #[test]
+    fn 文首单独成块并可折叠() {
+        let src = "---\ntitle: 墨\n---\n\n正文\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        assert!(idx.len() >= 2, "文首应该单独成块：{}", idx.len());
+        let html = render_with_defs(&doc, &idx.blocks[0]);
+        assert!(html.contains("md-fm"), "文首没有标记：{html}");
+        assert!(html.contains("title: 墨"), "文首正文丢了：{html}");
+    }
+
+    #[test]
+    fn 图片宽度记号收进样式() {
+        let src = "![猫](cat.png){width=240}\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let html = render_with_defs(&doc, &idx.blocks[0]);
+        assert!(html.contains("width:240px"), "宽度没写上：{html}");
+        assert!(!html.contains("{width=240}"), "记号还露在画面上：{html}");
+        assert!(html.contains("cat.png"), "图片地址丢了：{html}");
     }
 
     #[test]

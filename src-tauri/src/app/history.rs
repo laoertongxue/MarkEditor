@@ -24,6 +24,9 @@ pub struct VersionEntry {
     /// save / autosave / manual / restore
     pub source: String,
     pub hash: String,
+    /// 从列表拿掉，文件还在，可以放回。
+    #[serde(default)]
+    pub trashed: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -111,10 +114,15 @@ fn prune(dir: &Path, idx: &mut Index, keep: usize, days: u32) -> Result<(), Stri
             }
         }
     }
-    while idx.versions.len() > keep {
-        if let Some(old) = idx.versions.pop() {
-            let _ = fs::remove_file(version_file(dir, &old.id));
-        }
+    // 份数只计还留着的版本。回收站里的不占名额，也不会被份数挤掉。
+    let mut live = idx.versions.iter().filter(|v| !v.trashed).count();
+    while live > keep {
+        let Some(i) = idx.versions.iter().rposition(|v| !v.trashed) else {
+            break;
+        };
+        let old = idx.versions.remove(i);
+        let _ = fs::remove_file(version_file(dir, &old.id));
+        live -= 1;
     }
     Ok(())
 }
@@ -167,6 +175,7 @@ fn snapshot_in_with(
         size: bytes.len() as u64,
         source: source.to_string(),
         hash,
+        trashed: false,
     };
     idx.versions.insert(0, entry.clone());
     prune(&dir, &mut idx, keep, days)?;
@@ -189,13 +198,20 @@ pub fn snapshot_before_save(path: &str, source: &str) -> Result<(), String> {
 }
 
 pub fn list(path: &str) -> Result<Vec<HistoryVersion>, String> {
-    let root = history_root();
-    let dir = doc_dir(&root, path);
+    list_in(&history_root(), path, false)
+}
+
+pub fn list_trashed(path: &str) -> Result<Vec<HistoryVersion>, String> {
+    list_in(&history_root(), path, true)
+}
+
+fn list_in(root: &Path, path: &str, trashed: bool) -> Result<Vec<HistoryVersion>, String> {
+    let dir = doc_dir(root, path);
     let idx = load_index(&dir, path);
     Ok(idx
         .versions
         .into_iter()
-        .filter(|v| version_file(&dir, &v.id).exists())
+        .filter(|v| v.trashed == trashed && version_file(&dir, &v.id).exists())
         .map(|v| HistoryVersion {
             id: v.id,
             ts: v.ts,
@@ -214,14 +230,32 @@ pub fn read(path: &str, id: &str) -> Result<String, String> {
 }
 
 pub fn delete(path: &str, id: &str) -> Result<(), String> {
+    delete_in(&history_root(), path, id)
+}
+
+pub fn untrash(path: &str, id: &str) -> Result<(), String> {
+    untrash_in(&history_root(), path, id)
+}
+
+/// 移入版本回收站：文件留着，列表里先看不见。
+fn delete_in(root: &Path, path: &str, id: &str) -> Result<(), String> {
+    set_trashed(root, path, id, true)
+}
+
+fn untrash_in(root: &Path, path: &str, id: &str) -> Result<(), String> {
+    set_trashed(root, path, id, false)
+}
+
+fn set_trashed(root: &Path, path: &str, id: &str, trashed: bool) -> Result<(), String> {
     if !safe_id(id) {
         return Err("版本编号不合法".to_string());
     }
-    let root = history_root();
-    let dir = doc_dir(&root, path);
+    let dir = doc_dir(root, path);
     let mut idx = load_index(&dir, path);
-    idx.versions.retain(|v| v.id != id);
-    let _ = fs::remove_file(version_file(&dir, id));
+    let Some(v) = idx.versions.iter_mut().find(|v| v.id == id) else {
+        return Err("没有这个版本".to_string());
+    };
+    v.trashed = trashed;
     save_index(&dir, &idx)
 }
 
@@ -270,5 +304,32 @@ mod tests {
         assert_eq!(idx.versions.len(), MAX_VERSIONS);
         let dir = doc_dir(&root, file);
         assert!(version_file(&dir, &idx.versions[0].id).exists());
+    }
+
+    #[test]
+    fn delete_moves_to_trash_and_untrash_restores() {
+        let root = temp_root();
+        let file = "/tmp/trash-md.md";
+        let v = snapshot_in(&root, file, b"# one", "save").unwrap();
+        delete_in(&root, file, &v.id).unwrap();
+        assert!(list_in(&root, file, false).unwrap().is_empty());
+        assert_eq!(list_in(&root, file, true).unwrap().len(), 1);
+        assert!(version_file(&doc_dir(&root, file), &v.id).exists());
+        untrash_in(&root, file, &v.id).unwrap();
+        assert_eq!(list_in(&root, file, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prune_count_skips_trashed() {
+        let root = temp_root();
+        let file = "/tmp/c.md";
+        let a = snapshot_in_with(&root, file, b"# a", "save", 2, 0).unwrap();
+        let _b = snapshot_in_with(&root, file, b"# b", "save", 2, 0).unwrap();
+        delete_in(&root, file, &a.id).unwrap();
+        let _c = snapshot_in_with(&root, file, b"# c", "save", 2, 0).unwrap();
+        let trashed = list_in(&root, file, true).unwrap();
+        assert!(trashed.iter().any(|v| v.id == a.id));
+        assert!(version_file(&doc_dir(&root, file), &a.id).exists());
+        assert!(list_in(&root, file, false).unwrap().len() <= 2);
     }
 }

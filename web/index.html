@@ -11,10 +11,10 @@
         <div id="tabs" class="tabs"></div>
         <div class="topbar-spacer"></div>
         <div class="topbar-right">
-          <button id="icon-source" class="icon-btn" type="button" title="源码模式 (Ctrl+E)" aria-label="源码模式" aria-pressed="false">
+          <button id="icon-source" class="icon-btn" type="button" title="源码模式" data-accel="CmdOrCtrl+/" aria-label="源码模式" aria-pressed="false">
             <svg viewBox="0 0 24 24"><path d="M8.5 6.5 3 12l5.5 5.5M15.5 6.5 21 12l-5.5 5.5"/><path d="m13.2 5-2.4 14"/></svg>
           </button>
-          <button id="icon-split" class="icon-btn" type="button" title="分栏预览 (Ctrl+Alt+/)" aria-label="分栏预览" aria-pressed="false">
+          <button id="icon-split" class="icon-btn" type="button" title="分栏预览" data-accel="CmdOrCtrl+Alt+/" aria-label="分栏预览" aria-pressed="false">
             <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M12 5v14"/></svg>
           </button>
           <div class="more-wrap">
@@ -22,24 +22,17 @@
               <svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18" cy="12" r="1"/></svg>
             </button>
             <div id="more-menu" class="menu" hidden role="menu">
-              <button type="button" data-cmd="save" role="menuitem">保存<kbd>Ctrl+S</kbd></button>
-              <button type="button" data-cmd="save-as" role="menuitem">另存为…<kbd>Ctrl+Shift+S</kbd></button>
-              <div class="menu-sep"></div>
-              <button type="button" data-cmd="reveal-in-finder" role="menuitem">在访达中显示</button>
-              <button type="button" data-cmd="copy-path" role="menuitem">复制路径</button>
-              <button type="button" data-cmd="rename" role="menuitem">重命名…</button>
-              <button type="button" data-cmd="edit-tags" role="menuitem">编辑标签…</button>
-              <div class="menu-sep"></div>
-              <button type="button" data-cmd="sync" role="menuitem">同步当前文档</button>
-              <button type="button" data-cmd="history" role="menuitem">版本历史…</button>
-              <button type="button" data-cmd="trash-file" role="menuitem">移入回收站</button>
-              <div class="menu-sep"></div>
               <button type="button" data-cmd="export" role="menuitem">导出…</button>
               <button type="button" data-cmd="copy-plain" role="menuitem">复制为纯文本</button>
               <button type="button" data-cmd="copy-html" role="menuitem">复制为 HTML</button>
+              <button type="button" data-cmd="copy-markdown" role="menuitem">复制为 Markdown<kbd data-accel="CmdOrCtrl+Shift+C">Ctrl+Shift+C</kbd></button>
               <div class="menu-sep"></div>
-              <button type="button" data-cmd="reading-settings" role="menuitem">阅读设置…</button>
+              <button type="button" data-cmd="reading-settings" role="menuitem">外观与阅读…</button>
               <button type="button" data-cmd="word-count" role="menuitem">字数统计</button>
+              <div class="menu-sep"></div>
+              <button type="button" id="status-focus" role="menuitem" aria-pressed="false" title="专注模式 (F8)">专注</button>
+              <button type="button" id="status-typewriter" role="menuitem" aria-pressed="false" title="打字机模式 (F9)">打字机</button>
+              <button type="button" id="status-zen" role="menuitem" aria-pressed="false" title="禅模式">禅</button>
             </div>
           </div>
         </div>
@@ -65,15 +58,19 @@
           <div id="sidebar-rail" role="tablist" aria-label="侧栏面板">
             <button type="button" class="rail-btn" data-tab="files" role="tab" title="文件" aria-label="文件" aria-selected="true">
               <svg viewBox="0 0 24 24"><path d="M4 5.5h7l1.2 1.5H20v11H4z"/></svg>
+              <span class="rail-label">文件</span>
             </button>
             <button type="button" class="rail-btn" data-tab="outline" role="tab" title="大纲" aria-label="大纲" aria-selected="false">
               <svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h10M5 17h12"/></svg>
+              <span class="rail-label">大纲</span>
             </button>
-            <button type="button" class="rail-btn" data-tab="search" role="tab" title="搜索" aria-label="搜索" aria-selected="false">
+            <button type="button" class="rail-btn" data-tab="search" role="tab" title="筛文件" aria-label="筛文件" aria-selected="false">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+              <span class="rail-label">筛文件</span>
             </button>
             <button type="button" class="rail-btn" data-tab="backlinks" role="tab" title="反向链接" aria-label="反向链接" aria-selected="false">
               <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L11 5"/><path d="M14 11a5 5 0 0 0-7.1 0L4.8 13.1a5 5 0 0 0 7.1 7.1L13 19"/></svg>
+              <span class="rail-label">双链</span>
             </button>
             <button type="button" class="rail-btn rail-toggle" id="sidebar-toggle" title="显示 / 隐藏侧边栏" aria-label="显示 / 隐藏侧边栏">
               <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M9 5v14"/></svg>
@@ -92,15 +89,22 @@
             </div>
             <div class="welcome-actions" role="list">
               <button type="button" data-welcome="new" role="listitem">
-                <span>新建文档</span><kbd>⌘N</kbd>
+                <span>新建文档</span><kbd data-accel="CmdOrCtrl+N">⌘N</kbd>
               </button>
               <button type="button" data-welcome="open" role="listitem">
-                <span>打开文件</span><kbd>⌘O</kbd>
+                <span>打开文件</span><kbd data-accel="CmdOrCtrl+O">⌘O</kbd>
               </button>
-              <button type="button" data-welcome="folder" role="listitem">
-                <span>打开文件夹</span>
+              <button type="button" data-welcome="sample" role="listitem">
+                <span>写出第一段</span>
               </button>
             </div>
+            <button type="button" class="welcome-folder" data-welcome="folder">选择笔记库文件夹</button>
+            <ul class="welcome-notes">
+              <li>正文是排好的。</li>
+              <li>光标走进加粗、高亮或链接时才看见标记。</li>
+              <li>长文只排屏幕上的段落，打开仍然快。</li>
+            </ul>
+            <div id="welcome-recent" class="welcome-recent"></div>
             <p class="welcome-side">墨落纸上，文现眼前。</p>
           </div>
 
@@ -118,17 +122,12 @@
           <span id="status-saved">已保存</span>
           <button type="button" id="status-chars" class="status-chip">0 字</button>
           <span id="status-line" class="status-chip faint">第 1 行</span>
-          <span class="status-chip faint">UTF-8</span>
         </div>
-        <div class="status-center" title="渲染与按键耗时">
+        <div class="status-center" title="选区">
           <span id="status-perf" class="status-chip faint"></span>
         </div>
-        <div class="status-right">
-          <button type="button" id="status-focus" class="status-chip" title="专注模式 (F8)">专注模式：关</button>
-          <button type="button" id="status-typewriter" class="status-chip" title="打字机模式 (F9)">打字机：关</button>
-          <button type="button" id="status-zen" class="status-chip" title="禅模式 (Ctrl+Shift+Enter)">禅：关</button>
-        </div>
       </div>
+      <div id="ime-strip" hidden>正在输入</div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -244,6 +244,23 @@ fn history_delete(path: String, id: String, state: tauri::State<AppState>) -> Re
     history::delete(&key, &id)
 }
 
+/// 版本回收站里的条目。
+#[tauri::command]
+fn history_trashed(
+    path: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<app::history::HistoryVersion>, String> {
+    let key = require_grant(&state, &path)?;
+    history::list_trashed(&key)
+}
+
+/// 把回收站里的版本放回列表。
+#[tauri::command]
+fn history_untrash(path: String, id: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let key = require_grant(&state, &path)?;
+    history::untrash(&key, &id)
+}
+
 /// 立即给当前文件留一版（手动“保存版本”）。
 #[tauri::command]
 fn history_capture(
@@ -358,9 +375,13 @@ async fn pick_sync_root(app: tauri::AppHandle) -> Result<Option<String>, String>
 
 /// 手动同步配置的整个笔记根目录（不删除文件）。
 #[tauri::command]
-async fn sync_root(open_paths: Vec<String>) -> Result<app::s3_sync::SyncRootResult, String> {
+async fn sync_root(
+    open_paths: Vec<String>,
+    allow_delete: Option<bool>,
+) -> Result<app::s3_sync::SyncRootResult, String> {
     let cfg = app::settings::load_settings().sync;
-    tauri::async_runtime::spawn_blocking(move || app::s3_sync::sync_root(&cfg, &open_paths))
+    let allow = allow_delete.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || app::s3_sync::sync_root(&cfg, &open_paths, allow))
         .await
         .map_err(|e| format!("同步任务失败：{e}"))?
 }
@@ -650,58 +671,7 @@ async fn export_png_file(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
-/// 把 `foo (1).pdf`、`foo (2).pdf` 这类候选找一个不存在的。
-#[cfg(target_os = "windows")]
-fn unique_pdf_path(base: PathBuf) -> PathBuf {
-    if !base.exists() {
-        return base;
-    }
-    let parent = base.parent().map(Path::to_path_buf).unwrap_or_default();
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("未命名")
-        .to_string();
-    let ext = base
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("pdf")
-        .to_string();
-    for n in 1..1000 {
-        let candidate = parent.join(format!("{stem} ({n}).{ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    base
-}
-
-/// PDF 直接落盘的位置：优先文档同目录同名 `.pdf`；未保存文档放「文档/墨」。
-#[cfg(target_os = "windows")]
-fn pdf_output_path(app: &tauri::AppHandle, doc_path: &str) -> Result<PathBuf, String> {
-    if doc_path.is_empty() {
-        let dir = app
-            .path()
-            .document_dir()
-            .map_err(|e| format!("取文档目录失败：{e}"))?
-            .join("墨");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败：{e}"))?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        return Ok(unique_pdf_path(dir.join(format!("未命名-{stamp}.pdf"))));
-    }
-    let p = Path::new(doc_path);
-    let parent = p.parent().ok_or_else(|| "文档没有父目录".to_string())?;
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("未命名");
-    Ok(unique_pdf_path(parent.join(format!("{stem}.pdf"))))
-}
-
-/// 直接导出 PDF：用 WebView2 的 `PrintToPdf` 写文件，**不弹系统打印框**。
+/// 直接导出 PDF：用 WebView2 的 `PrintToPdf` 写到用户选的路径。取消则不写文件。
 ///
 /// 前端会先把整篇文档摆到一个 `#print-root` 里、切到打印布局，再调这个命令。
 /// `PrintToPdf` 是异步的，完成回调可能回到 UI 线程，所以命令通过 channel 等结果，
@@ -712,9 +682,21 @@ async fn export_pdf_file(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     tab: String,
-) -> Result<String, String> {
-    let doc_path = with_doc(&state, &tab, |s| s.path.clone())?;
-    let out = pdf_output_path(&app, &doc_path)?;
+    default_name: String,
+    html: String,
+) -> Result<Option<String>, String> {
+    let _ = with_doc(&state, &tab, |s| s.path.clone())?;
+    let _ = html;
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("PDF", &["pdf"])
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let out = file.into_path().map_err(|e| e.to_string())?;
     let out_str = out.to_string_lossy().into_owned();
     let print_path = out_str.clone();
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -787,18 +769,412 @@ async fn export_pdf_file(
     .map_err(|e| e.to_string())?
     .map_err(|_| "导出 PDF 超时".to_string())?;
     printed?;
-    Ok(out_str)
+    Ok(Some(out_str))
 }
 
-/// 非 Windows（项目主要目标是 Windows）没有 WebView2，保留明确报错。
-#[cfg(not(target_os = "windows"))]
+/// macOS：把当前已经摆好的打印页交给 WKWebView 写成 PDF 文件。
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn export_pdf_file(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    tab: String,
+    default_name: String,
+    html: String,
+) -> Result<Option<String>, String> {
+    let _ = html;
+    let _ = with_doc(&state, &tab, |s| s.path.clone())?;
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("PDF", &["pdf"])
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let out = file.into_path().map_err(|e| e.to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "找不到主窗口".to_string())?;
+    window
+        .with_webview(move |webview| {
+            use block2::RcBlock;
+            use objc2::rc::Retained;
+            use objc2_foundation::{NSData, NSError};
+            use objc2_web_kit::WKWebView;
+            let tx = tx.clone();
+            unsafe {
+                let Some(view) = Retained::<WKWebView>::retain(webview.inner().cast()) else {
+                    let _ = tx.send(Err("找不到页面视图".into()));
+                    return;
+                };
+                let block = RcBlock::new(move |data: *mut NSData, err: *mut NSError| {
+                    if data.is_null() {
+                        let msg = if err.is_null() {
+                            "没有生成 PDF".to_string()
+                        } else {
+                            format!("生成 PDF 失败：{}", &*err)
+                        };
+                        let _ = tx.send(Err(msg));
+                        return;
+                    }
+                    let bytes = (&*data).to_vec();
+                    let _ = tx.send(Ok(bytes));
+                });
+                // 回调晚于这个闭包返回，块必须活到完成。
+                let block: &'static _ = Box::leak(Box::new(block));
+                view.createPDFWithConfiguration_completionHandler(None, block);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(120))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|_| "导出 PDF 超时".to_string())??;
+    app::atomic::atomic_write(&out, &bytes)?;
+    Ok(Some(out.to_string_lossy().into_owned()))
+}
+
+/// Linux：有无头浏览器就写成 PDF 文件；没有则告诉前端改走打印。
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn export_pdf_file(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, AppState>,
+    _tab: String,
+    default_name: String,
+    html: String,
+) -> Result<Option<String>, String> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("PDF", &["pdf"])
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let out = file.into_path().map_err(|e| e.to_string())?;
+    let tmp = std::env::temp_dir().join(format!("mo-pdf-{}.html", std::process::id()));
+    std::fs::write(&tmp, html.as_bytes()).map_err(|e| e.to_string())?;
+    let browsers = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
+    let mut ran = false;
+    for bin in browsers {
+        let ok = std::process::Command::new(bin)
+            .args([
+                "--headless",
+                "--disable-gpu",
+                &format!("--print-to-pdf={}", out.display()),
+                &tmp.display().to_string(),
+            ])
+            .status();
+        if ok.map(|s| s.success()).unwrap_or(false) && out.is_file() {
+            ran = true;
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    if !ran {
+        return Err("这台系统没有可用的无头浏览器，请改用「打印…」存成 PDF".into());
+    }
+    Ok(Some(out.to_string_lossy().into_owned()))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[tauri::command]
 async fn export_pdf_file(
     _app: tauri::AppHandle,
     _state: tauri::State<'_, AppState>,
     _tab: String,
-) -> Result<String, String> {
-    Err("直接导出 PDF 目前只支持 Windows（WebView2 PrintToPdf）".to_string())
+    _default_name: String,
+    _html: String,
+) -> Result<Option<String>, String> {
+    Err("这个系统还不能直接写成 PDF 文件".into())
+}
+
+#[derive(serde::Serialize)]
+struct DraftOut {
+    text: String,
+    path: String,
+    title: String,
+    mtime_ms: u64,
+    newer: bool,
+}
+
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn refresh_app_menu(app: tauri::AppHandle) -> Result<(), String> {
+    let menu = build_menu(&app).map_err(|e| e.to_string())?;
+    app.set_menu(menu).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_docx_file(
+    app: tauri::AppHandle,
+    tab: String,
+    default_name: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let (text, dir) = with_doc(&state, &tab, |s| {
+        let dir = Path::new(&s.path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        (s.editor.doc.text().to_string(), dir)
+    })?;
+    let bytes = app::docx::export_docx(&text, &dir);
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("Word", &["docx"])
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    app::atomic::atomic_write(&path, &bytes)?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+async fn export_png_pages(
+    app: tauri::AppHandle,
+    default_name: String,
+    pages: Vec<Vec<u8>>,
+) -> Result<Option<String>, String> {
+    if pages.is_empty() {
+        return Err("没有可以保存的图片".into());
+    }
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("PNG", &["png"])
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    app::atomic::atomic_write(&path, &pages[0])?;
+    if pages.len() > 1 {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
+        for (i, bytes) in pages.iter().enumerate().skip(1) {
+            let next = parent.join(format!("{stem}-{}.png", i + 1));
+            app::atomic::atomic_write(&next, bytes)?;
+        }
+    }
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn write_draft(key: String, path: String, title: String, text: String) -> Result<(), String> {
+    app::drafts::write_draft(&key, &path, &title, &text)
+}
+
+#[tauri::command]
+fn read_draft(key: String) -> Result<Option<DraftOut>, String> {
+    let Some((text, meta)) = app::drafts::read_draft(&key)? else {
+        return Ok(None);
+    };
+    let newer = if meta.path.is_empty() {
+        true
+    } else {
+        app::drafts::draft_is_newer(&meta.path, meta.mtime_ms)
+    };
+    Ok(Some(DraftOut {
+        text,
+        path: meta.path,
+        title: meta.title,
+        mtime_ms: meta.mtime_ms,
+        newer,
+    }))
+}
+
+#[tauri::command]
+fn list_untitled_drafts() -> Vec<app::drafts::DraftInfo> {
+    app::drafts::list_untitled()
+}
+
+#[tauri::command]
+fn delete_draft(key: String) -> Result<(), String> {
+    app::drafts::delete_draft(&key)
+}
+
+#[tauri::command]
+fn search_notes(query: String, limit: Option<usize>) -> Vec<app::search::VaultHit> {
+    let root = app::settings::load_settings().notes_root;
+    if root.is_empty() {
+        return Vec::new();
+    }
+    let gen = app::search::begin_vault_search();
+    app::search::search_vault(
+        Path::new(&root),
+        &query,
+        limit.unwrap_or(80),
+        gen,
+    )
+}
+
+fn read_css_file(path: &std::path::Path, depth: usize) -> Result<String, String> {
+    if depth > 4 {
+        return Err("样式引用太深".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读样式失败：{e}"))?;
+    if text.len() > 200_000 {
+        return Err("样式文件太大".into());
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("@import") {
+            if lower.contains("http://") || lower.contains("https://") {
+                return Err("不能引用网络样式".into());
+            }
+            let rel = t
+                .split(['"', '\''])
+                .nth(1)
+                .ok_or_else(|| "认不出 @import 的文件".to_string())?;
+            let next = path.parent().unwrap_or(std::path::Path::new(".")).join(rel);
+            out.push_str(&read_css_file(&next, depth + 1)?);
+            out.push('\n');
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn read_user_css(path: String) -> Result<String, String> {
+    if path.is_empty() {
+        return Ok(String::new());
+    }
+    read_css_file(std::path::Path::new(&path), 0)
+}
+
+/// 当前稿子所在文件夹里的 Markdown。没打开文件时用笔记库目录。
+#[tauri::command]
+fn list_folder_notes(state: tauri::State<AppState>, folder: String) -> Result<Vec<app::notes::NoteCard>, String> {
+    if folder.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let cards = app::notes::list(&folder)?;
+    for card in &cards {
+        let _ = grant(&state, &card.path);
+    }
+    Ok(cards)
+}
+
+#[tauri::command]
+fn app_arch() -> String {
+    std::env::consts::ARCH.to_string()
+}
+
+/// 只下载本仓库的发布文件到「下载」，并打开安装包。
+#[tauri::command]
+fn download_update(url: String) -> Result<String, String> {
+    let ok = url.starts_with("https://github.com/laoertongxue/MarkEditor/releases/download/")
+        || url.starts_with("https://release-assets.github.com/");
+    if !ok {
+        return Err("只下载这个仓库的发布文件".into());
+    }
+    let name = url.split('/').next_back().unwrap_or("update.bin");
+    let name = name.split('?').next().unwrap_or(name);
+    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("文件名无效".into());
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "找不到下载目录".to_string())?;
+    let dest = std::path::Path::new(&home).join("Downloads").join(name);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let bytes = reqwest::blocking::get(&url)
+        .map_err(|e| format!("下载失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("下载失败：{e}"))?
+        .bytes()
+        .map_err(|e| format!("下载失败：{e}"))?;
+    if bytes.len() > 200_000_000 {
+        return Err("安装包太大".into());
+    }
+    app::atomic::atomic_write(&dest, &bytes)?;
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(&dest).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &dest.to_string_lossy()])
+        .spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(&dest).spawn();
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn pick_user_css(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("CSS", &["css"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn lookup_text(text: String) -> Result<(), String> {
+    let phrase = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if phrase.is_empty() {
+        return Err("先选中要查询的文字".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let enc = percent_encode(&phrase);
+        std::process::Command::new("open")
+            .arg(format!("dict://{enc}"))
+            .spawn()
+            .map_err(|e| format!("打开词典失败：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = phrase;
+        Err("查询所选文字目前交给 macOS 词典".into())
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn spellcheck_text(text: String) -> Result<app::spell::SpellOut, String> {
+    app::spell::check(&text)
 }
 
 
@@ -808,11 +1184,19 @@ fn search_document(
     tab: String,
     query: String,
     limit: Option<usize>,
+    case_sensitive: Option<bool>,
+    whole_word: Option<bool>,
+    regex: Option<bool>,
     state: tauri::State<AppState>,
 ) -> Result<Vec<SearchHit>, String> {
-    Ok(with_doc(&state, &tab, |s| {
-        app::search::search_doc(&s.editor, &query, limit.unwrap_or(200))
-    })?)
+    let flags = app::search::SearchFlags {
+        case_sensitive: case_sensitive.unwrap_or(false),
+        whole_word: whole_word.unwrap_or(false),
+        regex: regex.unwrap_or(false),
+    };
+    with_doc(&state, &tab, |s| {
+        app::search::search_with(&s.editor, &query, limit.unwrap_or(200), flags)
+    })?
 }
 
 /// 大纲（M6.2）：标题列表（块索引 + 级别 + 纯文本）。
@@ -908,10 +1292,16 @@ const MENU: &[MenuGroup] = &[
         &[
             ("new", "新建文档", Some("CmdOrCtrl+N")),
             ("open", "打开…", Some("CmdOrCtrl+O")),
+            ("pick-notes-root", "选择笔记库文件夹…", None),
             ("", "", None),
             ("save", "保存", Some("CmdOrCtrl+S")),
             ("save-as", "另存为…", Some("CmdOrCtrl+Shift+S")),
             ("save-all", "保存所有", Some("CmdOrCtrl+Alt+S")),
+            ("", "", None),
+            ("quick-export", "按默认格式导出", None),
+            ("export", "导出…", None),
+            ("export-docx", "导出 Word…", None),
+            ("print", "打印…", None),
             ("", "", None),
             ("reveal-in-finder", "在访达中显示", None),
             ("copy-path", "复制路径", None),
@@ -925,10 +1315,7 @@ const MENU: &[MenuGroup] = &[
             ("trash", "回收站…", None),
             ("trash-file", "移入回收站", None),
             ("", "", None),
-            ("quick-export", "按默认格式导出", None),
-            ("export", "导出…", None),
-            ("", "", None),
-            ("close-tab", "关闭标签", None),
+            ("close-tab", "关闭标签", Some("CmdOrCtrl+W")),
         ],
     ),
     (
@@ -948,14 +1335,14 @@ const MENU: &[MenuGroup] = &[
     (
         "段落",
         &[
-            ("p", "正文", None),
+            ("p", "正文", Some("CmdOrCtrl+0")),
             ("", "", None),
-            ("h1", "标题 1", None),
-            ("h2", "标题 2", None),
-            ("h3", "标题 3", None),
-            ("h4", "标题 4", None),
-            ("h5", "标题 5", None),
-            ("h6", "标题 6", None),
+            ("h1", "标题 1", Some("CmdOrCtrl+1")),
+            ("h2", "标题 2", Some("CmdOrCtrl+2")),
+            ("h3", "标题 3", Some("CmdOrCtrl+3")),
+            ("h4", "标题 4", Some("CmdOrCtrl+4")),
+            ("h5", "标题 5", Some("CmdOrCtrl+5")),
+            ("h6", "标题 6", Some("CmdOrCtrl+6")),
             ("", "", None),
             ("quote", "引用", None),
             ("ul", "无序列表", None),
@@ -967,13 +1354,27 @@ const MENU: &[MenuGroup] = &[
             ("callout", "警告框", None),
             ("hr", "分割线", None),
             ("table", "表格", None),
+            ("", "", None),
+            ("footnote", "插入脚注", None),
+            ("toc", "插入目录", None),
         ],
     ),
     (
         "格式",
         &[
+            ("bold", "加粗", Some("CmdOrCtrl+B")),
+            ("italic", "斜体", Some("CmdOrCtrl+I")),
+            ("inline-code", "行内代码", Some("CmdOrCtrl+Shift+`")),
+            ("strike", "删除线", Some("CmdOrCtrl+Shift+X")),
+            ("highlight", "高亮", Some("CmdOrCtrl+Shift+H")),
+            ("link", "链接", Some("CmdOrCtrl+K")),
+            ("look-up", "查询所选文字", None),
+            ("clear-format", "清除格式", Some("CmdOrCtrl+\\")),
+            ("insert-image", "插入图片…", None),
+            ("", "", None),
             ("copy-plain", "复制为纯文本", None),
             ("copy-html", "复制为 HTML", None),
+            ("copy-markdown", "复制为 Markdown", Some("CmdOrCtrl+Shift+C")),
         ],
     ),
     (
@@ -983,7 +1384,7 @@ const MENU: &[MenuGroup] = &[
             ("library", "笔记库", None),
             ("outline", "大纲", Some("CmdOrCtrl+Shift+O")),
             ("", "", None),
-            ("source", "源码模式", Some("CmdOrCtrl+E")),
+            ("source", "源码模式", Some("CmdOrCtrl+/")),
             ("split", "分栏预览", Some("CmdOrCtrl+Alt+/")),
             ("reading-settings", "阅读设置…", None),
             ("", "", None),
@@ -1014,13 +1415,66 @@ const MENU: &[MenuGroup] = &[
     (
         "帮助",
         &[
-            ("command-palette", "命令面板…", Some("CmdOrCtrl+K")),
-            // Windows / Linux：设置放这里。macOS 在应用菜单里挂同 id，构建时跳过本条以免重复。
+            ("command-palette", "命令面板…", Some("CmdOrCtrl+Shift+P")),
+            ("shortcuts", "快捷键", None),
+            ("check-update", "检查更新", None),
+            // Windows / Linux：设置与关于放这里。macOS 在应用菜单里挂同 id，构建时跳过以免重复。
             ("app-settings", "设置…", Some("CmdOrCtrl+,")),
+            ("about", "关于墨", None),
             ("default", "设为默认 Markdown 编辑器", None),
         ],
     ),
 ];
+
+fn reveal_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "在资源管理器中显示"
+    } else if cfg!(target_os = "linux") {
+        "在文件管理器中显示"
+    } else {
+        "在访达中显示"
+    }
+}
+
+fn code_theme_labels() -> Vec<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        id: String,
+        zh: String,
+    }
+    let raw = include_str!("../../web/src/code-themes-data.json");
+    serde_json::from_str::<Vec<Item>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| (i.id, i.zh))
+        .collect()
+}
+
+fn recent_menu<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> tauri::Result<tauri::menu::Submenu<R>> {
+    use tauri::menu::{MenuItemBuilder, SubmenuBuilder};
+    let mut sub = SubmenuBuilder::new(app, "打开最近");
+    let top: Vec<String> = app::settings::load_settings()
+        .recent
+        .into_iter()
+        .take(10)
+        .collect();
+    if top.is_empty() {
+        let item = MenuItemBuilder::with_id("recent-empty", "没有最近文件").build(app)?;
+        sub = sub.item(&item);
+    } else {
+        for (i, path) in top.iter().enumerate() {
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path);
+            let item = MenuItemBuilder::with_id(format!("recent-{i}"), name).build(app)?;
+            sub = sub.item(&item);
+        }
+    }
+    sub.build()
+}
 
 fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -1032,11 +1486,12 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
     // 显示名：中文环境「墨」，其他环境「Mo」。
     #[cfg(target_os = "macos")]
     {
+        let about = MenuItemBuilder::with_id("about", "关于墨").build(app)?;
         let settings = MenuItemBuilder::with_id("app-settings", "设置…")
             .accelerator("CmdOrCtrl+,")
             .build(app)?;
         let app_menu = SubmenuBuilder::new(app, app_display_name())
-            .about(None)
+            .item(&about)
             .separator()
             .item(&settings)
             .separator()
@@ -1051,31 +1506,14 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
         bar = bar.item(&app_menu);
     }
 
-    // 与 web/src/code-themes-data.json 对齐的常用代码主题（原生子菜单；更多仍走设置）。
-    const CODE_THEME_ITEMS: &[(&str, &str)] = &[
-        ("auto", "跟随界面"),
-        ("github", "竹简 · GitHub"),
-        ("quiet", "晨雾 · Quiet"),
-        ("solarized-light", "素笺 · Solarized Light"),
-        ("xcode", "霜华 · Xcode"),
-        ("one-light", "清昼 · One Light"),
-        ("rose-dawn", "桃霞 · Rosé Pine Dawn"),
-        ("github-dark", "玄墨 · GitHub Dark"),
-        ("monokai", "焦墨 · Monokai"),
-        ("dracula", "紫夜 · Dracula"),
-        ("nord", "北溟 · Nord"),
-        ("one-dark", "夜窗 · One Dark"),
-        ("tokyo-night", "江户 · Tokyo Night"),
-        ("solarized-dark", "暮色 · Solarized Dark"),
-        ("ayu-mirage", "蜃楼 · Ayu Mirage"),
-    ];
+    let code_themes = code_theme_labels();
 
     for (title, items) in MENU {
         let mut group = SubmenuBuilder::new(app, *title);
         for (id, label, accel) in *items {
             // macOS 的设置已在应用菜单，这里跳过，避免同一 id 挂两次。
             #[cfg(target_os = "macos")]
-            if *id == "app-settings" {
+            if *id == "app-settings" || *id == "about" {
                 continue;
             }
             group = match *id {
@@ -1087,18 +1525,27 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
                 "copy" => group.item(&PredefinedMenuItem::copy(app, Some(*label))?),
                 "paste" => group.item(&PredefinedMenuItem::paste(app, Some(*label))?),
                 _ => {
-                    let mut item = MenuItemBuilder::with_id(*id, *label);
+                    let label = if *id == "reveal-in-finder" {
+                        reveal_label()
+                    } else {
+                        *label
+                    };
+                    let mut item = MenuItemBuilder::with_id(*id, label);
                     if let Some(accel) = accel {
                         item = item.accelerator(*accel);
                     }
-                    group.item(&item.build(app)?)
+                    let mut group = group.item(&item.build(app)?);
+                    if *id == "open" {
+                        group = group.item(&recent_menu(app)?);
+                    }
+                    group
                 }
             };
         }
         if *title == "主题" {
             let mut code_sub = SubmenuBuilder::new(app, "切换代码主题");
-            for (id, label) in CODE_THEME_ITEMS {
-                let item = MenuItemBuilder::with_id(format!("set-code-theme:{id}"), *label).build(app)?;
+            for (id, label) in &code_themes {
+                let item = MenuItemBuilder::with_id(format!("set-code-theme:{id}"), label).build(app)?;
                 code_sub = code_sub.item(&item);
             }
             group = group.item(&code_sub.build()?);
@@ -1209,7 +1656,25 @@ pub fn run() {
             export_html_file,
             export_png_file,
             export_pdf_file,
+            export_docx_file,
+            export_png_pages,
             save_image,
+            write_draft,
+            read_draft,
+            list_untitled_drafts,
+            delete_draft,
+            search_notes,
+            read_user_css,
+            pick_user_css,
+            list_folder_notes,
+            app_arch,
+            download_update,
+            app_version,
+            lookup_text,
+            spellcheck_text,
+            history_trashed,
+            history_untrash,
+            refresh_app_menu,
             load_settings,
             save_settings,
             app_platform,

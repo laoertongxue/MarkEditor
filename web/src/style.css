@@ -503,16 +503,16 @@ html[data-mode='minimal'] .contextbar {
   min-height: 0;
   background: var(--bg-outline);
   border-right: 1px solid var(--border);
-  width: calc(44px + var(--sidebar-w, 260px));
+  width: calc(72px + var(--sidebar-w, 260px));
 }
 
 html[data-sidebar='0'] #sidebar {
-  width: 44px;
+  width: 72px;
 }
 
 #sidebar-rail {
   flex: none;
-  width: 44px;
+  width: 72px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -522,16 +522,24 @@ html[data-sidebar='0'] #sidebar {
 }
 
 .rail-btn {
-  width: 32px;
-  height: 32px;
+  width: 64px;
+  height: auto;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--fg-dim);
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
   cursor: pointer;
-  padding: 0;
+  padding: 6px 0;
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.rail-label {
+  display: block;
 }
 
 .rail-btn svg {
@@ -923,6 +931,23 @@ html[data-sidebar='0'] #sidebar-split {
 
 button.status-chip {
   cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px 2px 22px;
+  position: relative;
+}
+
+button.status-chip::before {
+  content: '';
+  position: absolute;
+  left: 7px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 
 button.status-chip:hover,
@@ -2249,7 +2274,8 @@ html[data-theme='dark'] .settings-test-result.err {
 .md-sel {
   position: absolute;
   background: color-mix(in srgb, var(--accent, #3d6df2) 32%, transparent);
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: text;
 }
 
 #overlay {
@@ -2876,9 +2902,8 @@ html[data-mode='minimal'] #srcmode {
   filter: brightness(1.06);
 }
 
-/* 直接导出 PDF 的打印布局：只留 #print-root，其余 chrome 全隐藏。
-   PrintToPdf 走 print media，所以这些都放在 @media print 里。 */
-@media print {
+/* 直接导出 PDF：data-printing 在屏幕媒体下也要生效，WKWebView 的 createPDF 不走 print。 */
+@media all {
   @page {
     size: A4;
     margin: 14mm 13mm;
@@ -2886,7 +2911,8 @@ html[data-mode='minimal'] #srcmode {
 
   html[data-printing='1'] body {
     overflow: visible !important;
-    background: #fff !important;
+    background: var(--paper, #fff) !important;
+    color: var(--ink, #1f2328) !important;
   }
 
   html[data-printing='1'] #topbar,
@@ -2944,8 +2970,8 @@ html[data-mode='minimal'] #srcmode {
     width: auto !important;
     padding: 0 !important;
     margin: 0 !important;
-    background: #fff !important;
-    color: #1f2328 !important;
+    background: var(--paper, #fff) !important;
+    color: var(--ink, #1f2328) !important;
   }
 
   html[data-printing='1'] #print-root .blk {
@@ -2979,13 +3005,13 @@ html[data-mode='minimal'] #srcmode {
   }
 }
 
-@media print {
+@media all {
   html[data-printing='1'] #content {
     transform: none !important;
   }
 }
 
-@media print {
+@media all {
   html[data-printing='1'] #spacer {
     display: block !important;
     position: static !important;
@@ -2996,7 +3022,7 @@ html[data-mode='minimal'] #srcmode {
   }
 }
 
-@media print {
+@media all {
   /* 标题别单独留在页底/页首：让标题块和下个块一起走 */
   html[data-printing='1'] #print-root .blk:has(> h1),
   html[data-printing='1'] #print-root .blk:has(> h2),
@@ -3014,7 +3040,7 @@ html[data-mode='minimal'] #srcmode {
   }
 }
 
-@media print {
+@media all {
   html[data-printing='1'] #print-root .md-mermaid svg {
     max-height: 860px;
     width: auto;
@@ -4025,6 +4051,13 @@ textarea:focus-visible,
   display: none;
 }
 
+.command-title {
+  margin: 0;
+  padding: 12px 18px 0;
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
 .command-box {
   width: min(620px, 100%);
   max-height: min(560px, 72vh);
@@ -4103,6 +4136,34 @@ textarea:focus-visible,
   padding: 26px 10px;
   font-size: 12px;
   color: var(--fg-faint);
+}
+
+#fail-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 40px;
+  z-index: 80;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  max-width: min(520px, calc(100% - 32px));
+  padding: 8px 10px 8px 14px;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px var(--shadow);
+}
+
+#fail-toast button {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  padding: 2px 4px;
 }
 
 .command-foot {
@@ -4473,4 +4534,291 @@ html[data-zen='1']::after {
   padding: 12px 20px 18px;
   font-size: 12px;
   color: var(--fg-dim);
+}
+
+.welcome-notes {
+  margin: 18px auto 0;
+  max-width: 28em;
+  padding: 0;
+  list-style: none;
+  color: var(--fg-dim);
+  font-size: 13px;
+  line-height: 1.7;
+  text-align: center;
+}
+.welcome-recent {
+  margin: 22px auto 0;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.welcome-recent button {
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--fg);
+  padding: 6px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.welcome-recent button:hover { background: var(--hover, rgba(0,0,0,.05)); }
+.welcome-recent .kicker {
+  font-size: 12px;
+  color: var(--fg-dim);
+  padding: 0 10px;
+}
+
+#content { font-family: var(--md-body-font, var(--md-font)); }
+
+.status-chip[aria-pressed='true'] {
+  background: var(--accent-soft, rgba(0,0,0,.08));
+  color: var(--fg);
+}
+
+button.status-chip[aria-pressed='true']::before {
+  background: #b83a2e;
+  box-shadow: none;
+}
+
+.md-find {
+  position: absolute;
+  background: rgba(255, 214, 10, .45);
+  pointer-events: none;
+  border-radius: 2px;
+}
+.spell-miss {
+  position: absolute;
+  border-bottom: 2px dotted #d1242f;
+  pointer-events: none;
+  height: 0;
+}
+.img-fail {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--fg-dim);
+  border-radius: 8px;
+  color: var(--fg-dim);
+  font-size: 13px;
+}
+img.md-selected { outline: 2px solid var(--accent, #0969da); outline-offset: 2px; }
+#img-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  margin: 0;
+  background: var(--accent, #0969da);
+  border-radius: 2px;
+  cursor: ew-resize;
+  z-index: 5;
+}
+.fm-toggle {
+  display: block;
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--fg-dim);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.blk.fm-collapsed pre, .blk.fm-collapsed .fm-body { display: none; }
+#math-bar {
+  position: absolute;
+  z-index: 6;
+  max-width: 420px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line, rgba(0,0,0,.12));
+  color: var(--fg-dim);
+  font-size: 12px;
+  pointer-events: none;
+}
+.settings-details { margin-top: 8px; }
+.settings-details summary { cursor: pointer; color: var(--fg); }
+.side-panel-empty button, .panel-empty button {
+  display: inline-block;
+  margin-top: 8px;
+}
+
+.menu-note {
+  margin: 0;
+  padding: 8px 12px 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+}
+
+#content mark {
+  background: #fff3a3;
+  color: inherit;
+}
+
+#content td.md-cell,
+#content th.md-cell {
+  outline: 2px solid #b83a2e;
+  outline-offset: -2px;
+}
+
+#content td,
+#content th {
+  position: relative;
+}
+
+.col-resize {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+}
+
+.math-inblock {
+  display: block;
+  margin-top: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  color: var(--fg-dim);
+}
+
+#ime-strip {
+  position: fixed;
+  left: 50%;
+  bottom: 52px;
+  transform: translateX(-50%);
+  z-index: 40;
+  max-width: min(520px, 80vw);
+  padding: 6px 12px;
+  background: var(--bg-panel, #fff);
+  color: var(--fg, #1f2328);
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: 8px;
+  font-size: 16px;
+  box-shadow: 0 8px 24px var(--shadow, rgba(0,0,0,.12));
+}
+
+#draft-banner,
+#autosave-ask {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 8px 16px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  font-size: 13px;
+}
+
+#draft-banner {
+  border-color: var(--accent, #3d6df2);
+}
+
+#autosave-ask {
+  background: transparent;
+}
+
+.welcome-folder {
+  margin-top: 12px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.blk-grip,
+.li-grip {
+  border: 0;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: grab;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 4px;
+}
+
+.blk-grip {
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  z-index: 2;
+  opacity: 0.35;
+}
+
+.blk:hover .blk-grip {
+  opacity: 1;
+}
+
+.math-edit {
+  display: block;
+  width: 100%;
+  min-height: 4.5em;
+  margin-top: 6px;
+  font: 13px/1.5 ui-monospace, monospace;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.md-cell-range {
+  outline: 2px solid var(--accent, #3d6df2);
+  outline-offset: -2px;
+}
+
+.toc-live,
+.toc-jump {
+  font: inherit;
+}
+
+.toc-jump {
+  display: block;
+  border: 0;
+  background: transparent;
+  color: var(--accent, #3d6df2);
+  cursor: pointer;
+  text-align: left;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+.pdf-head {
+  font-size: 12px;
+  opacity: 0.7;
+  margin: 0 0 12px;
+}
+
+#status-saved.is-dirty {
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.settings-history {
+  margin-top: 28px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+#reading-in-appearance {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+#reading-in-appearance .reading-font-seg button.on {
+  background: var(--accent-soft, rgba(0,0,0,.08));
 }

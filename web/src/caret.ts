@@ -149,7 +149,7 @@ function deepest(root: HTMLElement, offset: number): Element | null {
 
 /** 行内可展开源码标记的标签（Inkora：光标进入时显示 `**` / `*` / `` ` ``）。 */
 export function isInlineMarkEl(el: Element): boolean {
-  return /^(STRONG|B|EM|I|CODE|DEL|S|A)$/i.test(el.tagName)
+  return /^(STRONG|B|EM|I|CODE|DEL|S|A|MARK)$/i.test(el.tagName)
 }
 
 /** 源码偏移（块内 UTF-16）→ DOM 位置。 */

@@ -27,9 +27,12 @@ pub struct Settings {
     /// 图片存放子目录（相对文档目录），空 = 默认 `<文档名>.assets`
     #[serde(default)]
     pub image_folder: String,
-    /// 自动保存间隔（秒），0 = 关闭
+    /// 自动保存间隔（秒），0 = 关闭。新装默认 10；文件里写了 0 就保持关闭。
     #[serde(default)]
     pub autosave_secs: u32,
+    /// 只注入正文的用户 CSS 路径。空 = 不用。
+    #[serde(default)]
+    pub user_css: String,
     /// S3 预签名服务配置（**本地绝不存 AWS 密钥**，只存服务端点与桶名）
     #[serde(default)]
     pub s3: S3Config,
@@ -59,11 +62,12 @@ impl Default for Settings {
             code_theme: "auto".to_string(),
             font_size: 0.0,
             image_folder: String::new(),
-            autosave_secs: 0,
+            autosave_secs: 10,
+            user_css: String::new(),
             s3: S3Config::default(),
             sync: SyncConfig::default(),
             history_limit: 100,
-            history_days: 90,
+            history_days: 0,
             recent: Vec::new(),
             notes_root: String::new(),
         }
@@ -116,6 +120,12 @@ pub struct SyncConfig {
     /// 是否已有密钥（可能已在系统钥匙串里，前端只看到这个标记）
     #[serde(default)]
     pub has_secret: bool,
+    /// Linux 上 Secret Service 失败后，密钥留在设置文件里。成功走钥匙串时为 false。
+    #[serde(default)]
+    pub secret_in_file: bool,
+    /// 用户确认过「删除会双向传播」之后才允许打开目录同步。
+    #[serde(default)]
+    pub delete_ack: bool,
 }
 
 /// 设置文件的存放位置（Windows: %APPDATA%/MarkEditor/settings.json；
@@ -137,9 +147,9 @@ pub fn settings_path() -> PathBuf {
 /// 读设置；文件不存在 / 读失败 / JSON 损坏 → 返回**默认值**（不能崩）。
 pub fn load_settings() -> Settings {
     let mut s = load_settings_from(&settings_path());
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
-        // 老版本把 secret 写在文件里：读到时迁移到系统钥匙串。
+        // 老版本把 secret 写在文件里：读到时迁移到系统钥匙串。Linux 先试 Secret Service。
         if !s.sync.secret_key.is_empty() {
             let secret = s.sync.secret_key.clone();
             if secrets::set_secret(&secret).is_ok() {
@@ -149,13 +159,16 @@ pub fn load_settings() -> Settings {
         if let Ok(Some(_)) = secrets::get_secret() {
             s.sync.secret_key.clear();
             s.sync.has_secret = true;
+            s.sync.secret_in_file = false;
         } else {
             s.sync.has_secret = !s.sync.secret_key.is_empty();
+            s.sync.secret_in_file = s.sync.has_secret;
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         s.sync.has_secret = !s.sync.secret_key.is_empty();
+        s.sync.secret_in_file = s.sync.has_secret;
     }
     s
 }
@@ -173,7 +186,7 @@ pub(crate) fn load_settings_from(path: &Path) -> Settings {
 /// 写设置（原子写：先写临时文件再改名，避免写一半断电损坏文件）。
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     let mut clean = s.clone();
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
         let mut stored = false;
         if !s.sync.secret_key.is_empty() {
@@ -184,13 +197,16 @@ pub fn save_settings(s: &Settings) -> Result<(), String> {
         if stored || secrets::has_secret() {
             clean.sync.secret_key.clear();
             clean.sync.has_secret = true;
+            clean.sync.secret_in_file = false;
         } else {
             clean.sync.has_secret = !clean.sync.secret_key.is_empty();
+            clean.sync.secret_in_file = clean.sync.has_secret;
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         clean.sync.has_secret = !clean.sync.secret_key.is_empty();
+        clean.sync.secret_in_file = clean.sync.has_secret;
     }
     save_settings_to(&settings_path(), &clean)
 }
@@ -385,6 +401,16 @@ mod tests {
         let s = load_settings_from(&p);
         assert_eq!(s.theme, "light");
         assert_eq!(s.font_size, 0.0);
+        assert_eq!(s.autosave_secs, 10, "没有设置文件时用新装默认");
+    }
+
+    #[test]
+    fn 写成0的自动保存保持关闭() {
+        let p = tmp_settings_path("autosave0");
+        std::fs::write(&p, r#"{"autosave_secs":0}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.autosave_secs, 0);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

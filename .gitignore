@@ -39,6 +39,7 @@ release-assets/
 # 本机验收截图（体积大，不进仓库）
 docs/verify-r1/
 docs/verify-r2/
+docs/verify-plan/
 docs/inkora-ref/
 docs/menu-*.png
 docs/menu-*.jpg

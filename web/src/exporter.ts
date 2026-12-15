@@ -8,6 +8,7 @@
  */
 
 import html2canvas from 'html2canvas'
+import { PNG_PAGE_PX, blockTooTall, groupHeights } from './png-pages'
 
 /**
  * 在隐藏 iframe 里打印一段 HTML。
@@ -65,6 +66,37 @@ export function makeExportStage(htmls: string[]): HTMLElement {
     stage.appendChild(d)
   }
   return stage
+}
+
+/**
+ * 超长文档按块高分页。单块超过画布上限时说明太长，请改用 PDF。
+ * 只在导出时调用。
+ */
+export async function elementToPngPages(stage: HTMLElement): Promise<Uint8Array[]> {
+  const blocks = [...stage.querySelectorAll<HTMLElement>(':scope > .blk')]
+  const heights = blocks.map((b) => b.offsetHeight || 1)
+  if (blockTooTall(heights, PNG_PAGE_PX)) {
+    throw new Error('这篇太长，一张图画不下。请改用打印或 PDF。')
+  }
+  const groups = heights.length ? groupHeights(heights, PNG_PAGE_PX) : [[0]]
+  if (groups.length <= 1) return [await elementToPng(stage)]
+  const pages: Uint8Array[] = []
+  for (const group of groups) {
+    const page = document.createElement('div')
+    page.className = 'md-export-stage'
+    page.style.cssText = stage.style.cssText
+    for (const i of group) {
+      const node = blocks[i]
+      if (node) page.appendChild(node.cloneNode(true))
+    }
+    ;(stage.parentElement ?? document.body).appendChild(page)
+    try {
+      pages.push(await elementToPng(page))
+    } finally {
+      page.remove()
+    }
+  }
+  return pages
 }
 
 /** 把元素画成 PNG 字节。 */

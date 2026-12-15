@@ -37,6 +37,8 @@ pub fn options() -> Options<'static> {
     o.extension.math_code = true;
     o.extension.alerts = true;
     o.extension.footnotes = true;
+    // 文首 `---` 单独成块，阅读时可以收成一行。
+    o.extension.front_matter_delimiter = Some("---".to_owned());
     o.render.r#unsafe = true;
     o
 }

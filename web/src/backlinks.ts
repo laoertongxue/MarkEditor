@@ -13,7 +13,7 @@ export type BacklinksPanel = {
   el: HTMLElement
   setOpen: (open: boolean) => void
   setItems: (items: BacklinkHit[], targetLabel: string) => void
-  setEmpty: (msg: string) => void
+  setEmpty: (msg: string, action?: { label: string; run: () => void }) => void
   get visible(): boolean
 }
 
@@ -27,6 +27,10 @@ export function createBacklinksPanel(onOpen: (path: string, line?: number) => vo
   head.className = 'panel-title'
   head.textContent = '反向链接'
   el.appendChild(head)
+  const hint = document.createElement('p')
+  hint.className = 'panel-empty'
+  hint.textContent = '写作之外：笔记库里谁链到这篇。'
+  el.appendChild(hint)
 
   const sub = document.createElement('p')
   sub.className = 'side-panel-sub'
@@ -77,12 +81,21 @@ export function createBacklinksPanel(onOpen: (path: string, line?: number) => vo
         list.appendChild(btn)
       }
     },
-    setEmpty(msg) {
+    setEmpty(msg: string, action?: { label: string; run: () => void }) {
       sub.textContent = '反向链接'
       list.innerHTML = ''
-      const empty = document.createElement('p')
+      const empty = document.createElement('div')
       empty.className = 'side-panel-empty'
-      empty.textContent = msg
+      const p = document.createElement('p')
+      p.textContent = msg
+      empty.appendChild(p)
+      if (action) {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.textContent = action.label
+        btn.onclick = () => action.run()
+        empty.appendChild(btn)
+      }
       list.appendChild(empty)
     },
     get visible() {

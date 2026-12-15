@@ -1,0 +1,151 @@
+//! 崩溃草稿：写在应用数据目录的 drafts/，不进版本历史，也不写用户的文件。
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use super::atomic::atomic_write;
+use super::settings::settings_path;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DraftInfo {
+    pub key: String,
+    pub path: String,
+    pub title: String,
+    pub mtime_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DraftMeta {
+    pub path: String,
+    pub title: String,
+    pub mtime_ms: u64,
+}
+
+fn drafts_root() -> PathBuf {
+    let settings = settings_path();
+    let data = settings.parent().unwrap_or_else(|| Path::new("."));
+    data.join("drafts")
+}
+
+fn safe_key(key: &str) -> Result<String, String> {
+    if key.is_empty() || key.len() > 200 || key.contains('/') || key.contains('\\') || key.contains("..") {
+        return Err("草稿键无效".into());
+    }
+    if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("草稿键无效".into());
+    }
+    Ok(key.to_string())
+}
+
+pub fn draft_key_for_path(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(path.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+pub fn write_draft(key: &str, path: &str, title: &str, text: &str) -> Result<(), String> {
+    let key = safe_key(key)?;
+    let dir = drafts_root();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建草稿目录失败：{e}"))?;
+    let meta = DraftMeta {
+        path: path.to_string(),
+        title: title.to_string(),
+        mtime_ms: now_ms(),
+    };
+    let json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    atomic_write(&dir.join(format!("{key}.json")), json.as_bytes())?;
+    atomic_write(&dir.join(format!("{key}.md")), text.as_bytes())?;
+    Ok(())
+}
+
+pub fn read_draft(key: &str) -> Result<Option<(String, DraftMeta)>, String> {
+    let key = safe_key(key)?;
+    let dir = drafts_root();
+    let meta_path = dir.join(format!("{key}.json"));
+    let body_path = dir.join(format!("{key}.md"));
+    if !body_path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&body_path).map_err(|e| e.to_string())?;
+    let meta = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(DraftMeta {
+            path: String::new(),
+            title: String::new(),
+            mtime_ms: 0,
+        });
+    Ok(Some((text, meta)))
+}
+
+/// 草稿比磁盘上的文件新，才值得问要不要恢复。文件不存在时也算更新。
+pub fn draft_is_newer(path: &str, draft_mtime_ms: u64) -> bool {
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let file_ms = modified
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    draft_mtime_ms > file_ms
+}
+
+pub fn delete_draft(key: &str) -> Result<(), String> {
+    let key = safe_key(key)?;
+    let dir = drafts_root();
+    let _ = std::fs::remove_file(dir.join(format!("{key}.json")));
+    let _ = std::fs::remove_file(dir.join(format!("{key}.md")));
+    Ok(())
+}
+
+pub fn list_untitled() -> Vec<DraftInfo> {
+    let dir = drafts_root();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        let Some(key) = name.strip_suffix(".json") else { continue };
+        if !key.starts_with("untitled-") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(ent.path()) else { continue };
+        let Ok(meta) = serde_json::from_str::<DraftMeta>(&text) else { continue };
+        if !meta.path.is_empty() {
+            continue;
+        }
+        out.push(DraftInfo {
+            key: key.to_string(),
+            path: meta.path,
+            title: if meta.title.is_empty() { "未命名".into() } else { meta.title },
+            mtime_ms: meta.mtime_ms,
+        });
+    }
+    out.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+    out.truncate(5);
+    out
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 路径键只含十六进制() {
+        let k = draft_key_for_path("/tmp/a.md");
+        assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(safe_key(&k).is_ok());
+        assert!(safe_key("../x").is_err());
+    }
+}

@@ -113,6 +113,207 @@ fn preview_of(doc: &Document, line: usize) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchFlags {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+/// 带大小写 / 整词 / 正则。区分大小写时不把整篇转成小写副本。
+/// 正则在大约 50ms 后停，避免一条坏表达式卡住导出以外的查找。
+pub fn search_with(
+    editor: &Editor,
+    query: &str,
+    limit: usize,
+    flags: SearchFlags,
+) -> Result<Vec<SearchHit>, String> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if flags.regex {
+        return search_regex(editor, query, limit, flags);
+    }
+    if flags.case_sensitive {
+        return Ok(search_literal(editor, editor.doc.text(), query, limit, flags.whole_word));
+    }
+    let cap = if flags.whole_word { 0 } else { limit };
+    let mut hits = search_doc(editor, query, cap);
+    if flags.whole_word {
+        let text = editor.doc.text();
+        hits.retain(|h| {
+            let s = editor.doc.utf16_to_byte(h.u16_start as usize);
+            let e = editor.doc.utf16_to_byte(h.u16_end as usize);
+            whole_word(text, s, e)
+        });
+        if limit > 0 && hits.len() > limit {
+            hits.truncate(limit);
+        }
+    }
+    Ok(hits)
+}
+
+fn search_literal(
+    editor: &Editor,
+    text: &str,
+    needle: &str,
+    limit: usize,
+    whole: bool,
+) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(needle) {
+        let s = from + rel;
+        let e = s + needle.len();
+        if !whole || whole_word(text, s, e) {
+            hits.push(hit_of(editor, s, e));
+            if limit > 0 && hits.len() >= limit {
+                break;
+            }
+        }
+        from = if e > s { e } else { s + 1 };
+    }
+    hits
+}
+
+fn search_regex(
+    editor: &Editor,
+    query: &str,
+    limit: usize,
+    flags: SearchFlags,
+) -> Result<Vec<SearchHit>, String> {
+    let started = std::time::Instant::now();
+    let cap = std::time::Duration::from_millis(50);
+    let re = regex::RegexBuilder::new(query)
+        .case_insensitive(!flags.case_sensitive)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .map_err(|e| format!("正则无效：{e}"))?;
+    let text = editor.doc.text();
+    let mut hits = Vec::new();
+    let mut from = 0usize;
+    let mut timed_out = false;
+    while from < text.len() {
+        if started.elapsed() > cap {
+            timed_out = true;
+            break;
+        }
+        let mut end = (from + 32 * 1024).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        if let Some(m) = re.find(&text[from..end]) {
+            let s = from + m.start();
+            let e = from + m.end();
+            if e > s && (!flags.whole_word || whole_word(text, s, e)) {
+                hits.push(hit_of(editor, s, e));
+                if limit > 0 && hits.len() >= limit {
+                    break;
+                }
+            }
+            from = if e > from { e } else { from + 1 };
+        } else {
+            let step = end.saturating_sub(64);
+            from = if step > from { step } else { end.max(from + 1) };
+            if from > text.len() {
+                break;
+            }
+        }
+    }
+    if timed_out {
+        return Err("表达式太慢，已停止".into());
+    }
+    Ok(hits)
+}
+
+fn whole_word(text: &str, s: usize, e: usize) -> bool {
+    if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        return false;
+    }
+    let before = text[..s].chars().next_back().map(|c| !is_word(c)).unwrap_or(true);
+    let after = text[e..].chars().next().map(|c| !is_word(c)).unwrap_or(true);
+    before && after
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// 笔记库查找。新一次查找会让上一次在文件循环里停下来。启动时不要调用。
+static VAULT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct VaultHit {
+    pub path: String,
+    pub line: u32,
+    pub preview: String,
+}
+
+pub fn begin_vault_search() -> u64 {
+    VAULT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+pub fn search_vault(root: &std::path::Path, query: &str, limit: usize, gen: u64) -> Vec<VaultHit> {
+    if query.trim().is_empty() || !root.is_dir() {
+        return Vec::new();
+    }
+    let needle = query.to_lowercase();
+    let mut hits = Vec::new();
+    let mut files = 0usize;
+    let started = std::time::Instant::now();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if VAULT_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(2) || files >= 300 {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if path.is_dir() {
+                if name.starts_with('.') || name == "node_modules" || name == "target" {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !name.ends_with(".md") {
+                continue;
+            }
+            files += 1;
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if meta.len() > 1_000_000 {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let lower = text.to_lowercase();
+            if let Some(at) = lower.find(&needle) {
+                let line = text[..at].bytes().filter(|b| *b == b'\n').count() as u32 + 1;
+                let preview: String = text
+                    .lines()
+                    .nth((line - 1) as usize)
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect();
+                hits.push(VaultHit {
+                    path: path.to_string_lossy().into_owned(),
+                    line,
+                    preview,
+                });
+                if limit > 0 && hits.len() >= limit {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
+}
+
 /// 把小写串里的字节偏移换算回原文的字节偏移。
 ///
 /// `to_lowercase()` 会改变字节长度（'İ' → "i̇"）→ 两边的偏移不是一一对应。
@@ -301,5 +502,33 @@ mod tests {
         assert_eq!(hits[0].u16_start, 6);
         assert_eq!(hits[0].u16_end, 11);
         assert_eq!(hits[0].preview, "Hello World");
+    }
+
+    #[test]
+    fn 区分大小写不把全文转小写() {
+        let e = ed("Hello hello\n");
+        let flags = SearchFlags { case_sensitive: true, ..SearchFlags::default() };
+        let hits = search_with(&e, "Hello", 0, flags).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].u16_start, 0);
+        let lower = search_with(&e, "hello", 0, flags).unwrap();
+        assert_eq!(lower.len(), 1);
+        assert_eq!(lower[0].u16_start, 6);
+    }
+
+    #[test]
+    fn 整词不命中词中() {
+        let e = ed("hello hell\n");
+        let flags = SearchFlags { whole_word: true, ..SearchFlags::default() };
+        let hits = search_with(&e, "hell", 0, flags).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&"hello hell"[hits[0].u16_start as usize..hits[0].u16_end as usize], "hell");
+    }
+
+    #[test]
+    fn 坏正则返回错误() {
+        let e = ed("a\n");
+        let flags = SearchFlags { regex: true, ..SearchFlags::default() };
+        assert!(search_with(&e, "(", 0, flags).is_err());
     }
 }

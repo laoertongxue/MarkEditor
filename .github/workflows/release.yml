@@ -5,7 +5,7 @@
 #
 # ⚠ 签名说明：本仓库目前**没有**代码签名证书。
 #    没配置下面的 secret 时，流程照常出包，只是产物是**未签名**的（不会因此失败）：
-#      - macOS：首次打开需右键打开，或 xattr -dr com.apple.quarantine <app>
+#      - macOS：首次打开在访达里对应用点右键，选「打开」，再点「打开」
 #      - Windows：会弹 SmartScreen「未知发布者」警告
 #    需要哪些 secret、怎么配，见本文件的环境变量说明。
 name: Release
@@ -25,7 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: macos-15-intel
+          - os: windows-latest
     env:
       # secrets 不能直接写进 step 的 if 表达式，先在 job 级 env 里折成布尔字符串
       HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
@@ -187,7 +191,7 @@ jobs:
           if [ "$SIGNED" = "true" ]; then
             note="macOS 产物已签名并完成公证。"
           else
-            note="> 仓库暂未配置代码签名证书：macOS 产物**未签名**，首次打开需右键打开（或 xattr -dr com.apple.quarantine <app>）；Windows 产物会弹 SmartScreen 警告。"
+            note="> 仓库暂未配置代码签名证书：macOS 产物**未签名**。首次打开时，在访达里对应用点右键，选「打开」，再点「打开」。Windows 产物会弹 SmartScreen 警告。"
           fi
           printf '%s\n\n%s\n' "由 GitHub Actions 自动发布（见 .github/workflows/release.yml）。" "$note" > NOTES.md
 

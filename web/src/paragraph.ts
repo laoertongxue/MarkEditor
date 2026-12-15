@@ -30,19 +30,19 @@ export type BlockCommand =
 export type BlockCommandItem = {
   cmd: BlockCommand
   label: string
-  /** 快捷键提示。 */
-  hint?: string
+  /** 与原生菜单相同的加速键，显示时再换成平台写法。 */
+  accel?: string
 }
 
 /** 段落命令表（顺序 = 菜单顺序）。 */
 export const BLOCK_COMMANDS: BlockCommandItem[] = [
-  { cmd: 'h1', label: '标题 1', hint: 'Ctrl+1' },
-  { cmd: 'h2', label: '标题 2', hint: 'Ctrl+2' },
-  { cmd: 'h3', label: '标题 3', hint: 'Ctrl+3' },
-  { cmd: 'h4', label: '标题 4', hint: 'Ctrl+4' },
-  { cmd: 'h5', label: '标题 5', hint: 'Ctrl+5' },
-  { cmd: 'h6', label: '标题 6', hint: 'Ctrl+6' },
-  { cmd: 'p', label: '正文', hint: 'Ctrl+0' },
+  { cmd: 'h1', label: '标题 1', accel: 'CmdOrCtrl+1' },
+  { cmd: 'h2', label: '标题 2', accel: 'CmdOrCtrl+2' },
+  { cmd: 'h3', label: '标题 3', accel: 'CmdOrCtrl+3' },
+  { cmd: 'h4', label: '标题 4', accel: 'CmdOrCtrl+4' },
+  { cmd: 'h5', label: '标题 5', accel: 'CmdOrCtrl+5' },
+  { cmd: 'h6', label: '标题 6', accel: 'CmdOrCtrl+6' },
+  { cmd: 'p', label: '正文', accel: 'CmdOrCtrl+0' },
   { cmd: 'quote', label: '引用' },
   { cmd: 'ul', label: '无序列表' },
   { cmd: 'ol', label: '有序列表' },
@@ -53,6 +53,29 @@ export const BLOCK_COMMANDS: BlockCommandItem[] = [
   { cmd: 'hr', label: '分割线' },
   { cmd: 'table', label: '表格' },
 ]
+
+/**
+ * 源码框里，选区盖住的那些行（textarea 已是 LF）。
+ * `end` 不含行尾换行。没有选区时只取光标所在行。
+ */
+export function sourceLineSpan(
+  norm: string,
+  a: number,
+  b: number,
+): { start: number; end: number; lines: string[] } {
+  const from = Math.max(0, Math.min(a, b))
+  const to = Math.max(0, Math.min(Math.max(a, b), norm.length))
+  const start = norm.lastIndexOf('\n', Math.max(0, from - 1)) + 1
+  let end = to
+  if (to > from && norm[to - 1] === '\n') end = to - 1
+  else {
+    const nl = norm.indexOf('\n', to)
+    end = nl < 0 ? norm.length : nl
+  }
+  if (end < start) end = start
+  const slice = norm.slice(start, end)
+  return { start, end, lines: slice.length ? slice.split('\n') : [''] }
+}
 
 /** 插入的表格模板。 */
 const TABLE_TEMPLATE = ['| 列 1 | 列 2 |', '| --- | --- |', '|  |  |'].join('\n')

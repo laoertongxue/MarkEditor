@@ -2,7 +2,8 @@
  * 斜杠菜单：行首（或空白后）输入 `/` 后弹出，复用段落命令表。
  */
 
-import { BLOCK_COMMANDS, type BlockCommand, type BlockCommandItem } from './paragraph'
+import { BLOCK_COMMANDS, type BlockCommand, type BlockCommandItem } from './paragraph.ts'
+import { shortcutLabel } from './shortcuts.ts'
 
 export type SlashMatch = {
   /** `/` 在源码中的起点（与 caret 同一坐标系）。 */
@@ -17,10 +18,8 @@ export function detectSlash(src: string, caret: number): SlashMatch | null {
   let i = caret - 1
   while (i >= 0 && src[i] !== '\n' && src[i] !== '/') i--
   if (i < 0 || src[i] !== '/') return null
-  if (i > 0) {
-    const prev = src[i - 1]!
-    if (prev !== '\n' && prev !== ' ' && prev !== '\t') return null
-  }
+  // 只在行首。空白后面的 / 会撞上路径和英文，不弹出。
+  if (i > 0 && src[i - 1] !== '\n') return null
   const query = src.slice(i + 1, caret)
   if (!query) return { start: i, query: '' }
   if (/[\s\n]/.test(query)) return null
@@ -34,7 +33,7 @@ export function filterSlashItems(query: string): BlockCommandItem[] {
     (c) =>
       c.cmd.includes(q) ||
       c.label.toLowerCase().includes(q) ||
-      (c.hint?.toLowerCase().includes(q) ?? false),
+      (c.accel ? shortcutLabel(c.accel).toLowerCase().includes(q) : false),
   )
 }
 
@@ -105,6 +104,10 @@ export function createSlashMenu(onPick: (cmd: BlockCommand, match: SlashMatch) =
 
   function paint(): void {
     el.innerHTML = ''
+    const hint = document.createElement('p')
+    hint.className = 'slash-empty'
+    hint.textContent = '行首输入 / 插入块，Esc 关闭'
+    el.appendChild(hint)
     if (state.items.length === 0) {
       const empty = document.createElement('p')
       empty.className = 'slash-empty'
@@ -121,9 +124,9 @@ export function createSlashMenu(onPick: (cmd: BlockCommand, match: SlashMatch) =
       const label = document.createElement('span')
       label.textContent = item.label
       btn.appendChild(label)
-      if (item.hint) {
+      if (item.accel) {
         const kbd = document.createElement('kbd')
-        kbd.textContent = item.hint.replace(/^Ctrl\+/, '⌘')
+        kbd.textContent = shortcutLabel(item.accel)
         btn.appendChild(kbd)
       }
       btn.addEventListener('mousedown', (e) => {

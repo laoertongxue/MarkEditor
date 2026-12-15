@@ -76,6 +76,12 @@ pub fn export_html(editor: &Editor, title: &str) -> String {
     let defs = DocDefs::scan(editor.doc.text());
     let mut body = String::new();
     for b in &index.blocks {
+        // Enter 占位的单独 U+200B 不写进导出件，和保存时的刮除同一条规则。
+        let src = b.source(&editor.doc);
+        if matches!(src, "\u{200b}" | "\u{200b}\n" | "\u{200b}\r\n") {
+            body.push_str("<p></p>");
+            continue;
+        }
         let rendered = strip_internal_attrs(&render_block(&editor.doc, b, &defs));
         body.push_str(&sanitize_html(&rendered));
     }

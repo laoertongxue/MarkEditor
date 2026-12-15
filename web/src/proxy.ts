@@ -41,7 +41,7 @@ export class Proxy {
     ta.className = 'md-proxy'
     ta.spellcheck = false
     ta.setAttribute('autocomplete', 'off')
-    ta.setAttribute('aria-label', 'Markdown 编辑代理')
+    ta.setAttribute('aria-label', '正文')
     this.ta = ta
     this.overlay.appendChild(ta)
 
@@ -56,7 +56,10 @@ export class Proxy {
     let enterShift = false
     ta.addEventListener('keydown', (e) => {
       if (isEnterKey(e)) enterShift = e.shiftKey
-      if (h.onKey?.(e)) e.preventDefault()
+      if (h.onKey?.(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
     })
     ta.addEventListener('keyup', (e) => {
       if (isEnterKey(e)) enterShift = false

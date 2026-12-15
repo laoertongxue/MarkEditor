@@ -1,7 +1,7 @@
 {
   "name": "mo",
-  "version": "0.2.5",
-  "description": "墨 / Mo — Typora-style WYSIWYG Markdown editor with block-level virtualization, built with Tauri 2 + Rust + comrak.",
+  "version": "0.3.0",
+  "description": "墨 / Mo — WYSIWYG Markdown editor with block-level virtualization, built with Tauri 2 + Rust + comrak.",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -13,7 +13,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types web/test/virtual-fold.test.mjs",
+    "test": "node --experimental-strip-types web/test/virtual-fold.test.mjs && node --experimental-strip-types web/test/inline-format.test.ts && node --experimental-strip-types web/test/phase.test.ts",
     "tauri": "tauri"
   },
   "dependencies": {

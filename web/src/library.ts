@@ -22,25 +22,34 @@ type Handlers = {
   onCreate: () => void
   onTrash: () => void
   onTags: (note: NoteCard, tags: string[]) => void
+  /** 点了某个分类 / 标签：切回笔记列表（收起筛文件 / 双链视图）。 */
+  onShowList: () => void
 }
 
 export function createLibrary(h: Handlers) {
-  const el = document.createElement('aside')
-  el.id = 'library'
-  el.innerHTML = `
-    <nav id="lib-nav" aria-label="笔记分类"></nav>
-    <section id="lib-list">
-      <header class="lib-list-head">
-        <strong id="lib-title">全部笔记</strong>
-        <button type="button" id="lib-new" class="lib-text">新建</button>
-      </header>
-      <div id="lib-cards"></div>
-    </section>
+  const ICON = {
+    doc: '<svg viewBox="0 0 24 24"><path d="M5 4h9l4 4v12H5z"/><path d="M14 4v4h4"/></svg>',
+    tag: '<svg viewBox="0 0 24 24"><path d="M4 12V5h7l8 8-7 7z"/><circle cx="8" cy="9" r="1"/></svg>',
+    star: '<svg viewBox="0 0 24 24"><path d="m12 4 2.4 5 5.6.8-4 3.9 1 5.6-5-2.7-5 2.7 1-5.6-4-3.9 5.6-.8z"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12"/></svg>',
+    folder: '<svg viewBox="0 0 24 24"><path d="M4 6h6l1.5 2H20v11H4z"/></svg>',
+  }
+  const nav = document.createElement('nav')
+  nav.id = 'lib-nav'
+  nav.setAttribute('aria-label', '笔记分类')
+  nav.tabIndex = -1
+  const listEl = document.createElement('section')
+  listEl.id = 'lib-list'
+  listEl.innerHTML = `
+    <header class="lib-list-head">
+      <strong id="lib-title">全部笔记</strong>
+      <button type="button" id="lib-new" class="lib-text">新建</button>
+    </header>
+    <div id="lib-cards"></div>
   `
-  const nav = el.querySelector<HTMLElement>('#lib-nav')!
-  const title = el.querySelector<HTMLElement>('#lib-title')!
-  const cards = el.querySelector<HTMLElement>('#lib-cards')!
-  el.querySelector('#lib-new')!.addEventListener('click', () => h.onCreate())
+  const title = listEl.querySelector<HTMLElement>('#lib-title')!
+  const cards = listEl.querySelector<HTMLElement>('#lib-cards')!
+  listEl.querySelector('#lib-new')!.addEventListener('click', () => h.onCreate())
 
   let notes: NoteCard[] = []
   let root = ''
@@ -59,11 +68,11 @@ export function createLibrary(h: Handlers) {
     const current = filter
     const tags = [...new Set(notes.flatMap((n) => n.tags))].sort((a, b) => a.localeCompare(b, 'zh'))
     nav.replaceChildren()
-    const addBtn = (label: string, count: number, on: boolean, click: () => void) => {
+    const addBtn = (label: string, count: number, on: boolean, click: () => void, icon = '') => {
       const b = document.createElement('button')
       b.type = 'button'
       b.className = 'lib-nav-btn' + (on ? ' on' : '')
-      b.innerHTML = `<span>${label}</span><em>${count}</em>`
+      b.innerHTML = `<span class="lib-nav-label">${icon}<span>${label}</span></span><em>${count}</em>`
       b.onclick = click
       nav.appendChild(b)
     }
@@ -81,25 +90,27 @@ export function createLibrary(h: Handlers) {
     } else {
       const aside = document.createElement('p')
       aside.className = 'lib-cap'
-      aside.textContent = '这里是当前稿子所在的文件夹。笔记库要在设置里另选。标签会写进文件开头。'
+      aside.textContent = '当前稿子所在的文件夹；笔记库在设置里另选。'
       nav.appendChild(aside)
-      addBtn('全部笔记', notes.length, filter.kind === 'all', () => setFilter({ kind: 'all' }))
+      addBtn('全部笔记', notes.length, filter.kind === 'all', () => setFilter({ kind: 'all' }), ICON.doc)
       addBtn(
         '无标签',
         notes.filter((n) => n.tags.length === 0).length,
         filter.kind === 'untagged',
         () => setFilter({ kind: 'untagged' }),
+        ICON.tag,
       )
       addBtn(
         '星标',
         notes.filter((n) => n.starred).length,
         filter.kind === 'starred',
         () => setFilter({ kind: 'starred' }),
+        ICON.star,
       )
       const trash = document.createElement('button')
       trash.type = 'button'
       trash.className = 'lib-nav-btn'
-      trash.innerHTML = `<span>回收站</span>`
+      trash.innerHTML = `<span class="lib-nav-label">${ICON.trash}<span>回收站</span></span>`
       trash.onclick = () => h.onTrash()
       nav.appendChild(trash)
       if (tags.length) {
@@ -119,7 +130,7 @@ export function createLibrary(h: Handlers) {
       const change = document.createElement('button')
       change.type = 'button'
       change.className = 'lib-nav-btn faint'
-      change.textContent = '更换目录'
+      change.innerHTML = `<span class="lib-nav-label">${ICON.folder}<span>更换目录</span></span>`
       change.onclick = () => h.onPickRoot()
       nav.appendChild(change)
     }
@@ -136,7 +147,10 @@ export function createLibrary(h: Handlers) {
     const list = filtered()
     cards.replaceChildren()
     if (!root) {
-      cards.innerHTML = ''
+      const p = document.createElement('p')
+      p.className = 'lib-empty'
+      p.textContent = '打开一篇 Markdown，或选一个文件夹作为笔记库。'
+      cards.appendChild(p)
       return
     }
     if (list.length === 0) {
@@ -190,12 +204,17 @@ export function createLibrary(h: Handlers) {
   const setFilter = (next: LibraryFilter) => {
     filter = next
     paint()
+    h.onShowList()
   }
 
   return {
-    el,
+    navEl: nav,
+    listEl,
     setOpen(on: boolean) {
-      el.hidden = !on
+      nav.hidden = !on
+    },
+    setListOpen(on: boolean) {
+      listEl.hidden = !on
     },
     setRoot(path: string) {
       root = path

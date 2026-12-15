@@ -767,7 +767,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     prefs.showSidebar = v
     h.onPrefsChange(prefs)
   })
-  gWorkspace.appendChild(rowEl('显示侧边栏', hintEl('左侧：文件；选了笔记库之后还有筛文件和双链。大纲在右侧浮层，用顶栏的列表按钮打开。'), sidebarSwitch))
+  gWorkspace.appendChild(rowEl('显示侧边栏', hintEl('左侧两栏：笔记导航 + 列表；关闭即简洁模式，只留正文。大纲在右侧浮层，用顶栏的列表按钮打开。'), sidebarSwitch))
   const statusbarSwitch = switchEl(() => prefs.showStatusbar, (v) => {
     prefs.showStatusbar = v
     h.onPrefsChange(prefs)
@@ -1430,7 +1430,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       showOutline: false,
       showSidebar: true,
       sidebarTab: 'files',
-      sidebarWidth: 260,
+      sidebarWidth: 224,
       exportFormat: 'html',
       startup: 'last',
       recordRecent: true,

@@ -481,7 +481,7 @@ function loadPrefs(): SettingsPrefs {
     showOutline: legacyOutline || read(PREF.outlineOpen) === '1',
     showSidebar,
     sidebarTab: tab === 'search' || tab === 'files' || tab === 'backlinks' ? tab : 'files',
-    sidebarWidth: width >= 180 && width <= 480 ? width : 260,
+    sidebarWidth: width >= 168 && width <= 360 ? width : 224,
     exportFormat: (['html', 'pdf', 'png'] as const).includes(
       read(PREF.export) as 'html' | 'pdf' | 'png',
     )
@@ -610,11 +610,11 @@ const sidebarSearchEl = (() => {
   el.id = 'sidebar-search'
   el.hidden = true
   el.innerHTML = `
-    <div class="panel-title">筛选侧栏</div>
-    <input type="search" placeholder="按文件名筛选" aria-label="按文件名筛选侧栏" />
-    <div class="panel-empty">这里只按文件名筛侧栏。在本文查找用菜单里的查找。下面是在笔记库正文里查找。</div>
+    <div class="panel-title">筛文件</div>
+    <input type="search" placeholder="按文件名筛选" aria-label="按文件名筛选笔记" />
+    <div class="panel-empty">按文件名筛选；也可以按正文在整个笔记库中查找。</div>
     <div id="file-filter-hits"></div>
-    <button type="button" id="vault-search" class="panel-btn">在笔记库中查找</button>
+    <button type="button" id="vault-search" class="panel-btn">在笔记库中查找正文</button>
     <div id="vault-hits"></div>
   `
   const input = el.querySelector('input')!
@@ -658,6 +658,13 @@ const library = createLibrary({
   onCreate: () => void createLibraryNote(),
   onTrash: () => trashPanel.show(),
   onTags: (note, tags) => void updateNote(note, { tags }),
+  onShowList: () => {
+    if (prefs.sidebarTab === 'files' && prefs.showSidebar) return
+    prefs.sidebarTab = 'files'
+    prefs.showSidebar = true
+    savePrefs()
+    applyPrefs()
+  },
 })
 
 const proxy = new Proxy(overlay, {
@@ -818,11 +825,12 @@ async function main() {
 
   wireInput()
   paintShortcutChrome()
-  // 侧栏面板槽：文件 / 筛文件 / 双链互斥；大纲是右侧浮层。
-  const sidebarPanelHost = document.querySelector<HTMLElement>('#sidebar-panel')!
-  sidebarPanelHost.appendChild(library.el)
-  sidebarPanelHost.appendChild(sidebarSearchEl)
-  sidebarPanelHost.appendChild(backlinksPanel.el)
+  // 左两栏：笔记导航 + 笔记列表（筛文件 / 双链也落在列表栏）；大纲是右侧浮层。
+  document.querySelector('#sidebar-nav-slot')!.appendChild(library.navEl)
+  const sidebarListHost = document.querySelector<HTMLElement>('#sidebar-list')!
+  sidebarListHost.appendChild(library.listEl)
+  sidebarListHost.appendChild(sidebarSearchEl)
+  sidebarListHost.appendChild(backlinksPanel.el)
   void refreshLibrary()
   document.body.appendChild(settingsPanel.el)
   document.body.appendChild(readingPanel.el)
@@ -1541,9 +1549,12 @@ function applyPrefs(): void {
   applySidebarPanels()
   outlinePanel.setOpen(prefs.showOutline)
   document
+    .querySelector<HTMLButtonElement>('#icon-sidebar')
+    ?.setAttribute('aria-pressed', prefs.showSidebar ? 'true' : 'false')
+  document
     .querySelector<HTMLButtonElement>('#icon-outline')
     ?.setAttribute('aria-pressed', prefs.showOutline ? 'true' : 'false')
-  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-rail .rail-btn[data-tab]')) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-nav [data-tab]')) {
     const on = prefs.showSidebar && b.dataset.tab === prefs.sidebarTab
     b.setAttribute('aria-selected', on ? 'true' : 'false')
   }
@@ -1554,7 +1565,9 @@ function applyPrefs(): void {
 
 function applySidebarPanels(): void {
   const open = prefs.showSidebar
-  library.setOpen(open && prefs.sidebarTab === 'files')
+  library.setOpen(open)
+  library.setListOpen(open && prefs.sidebarTab === 'files')
+  library.navEl.classList.toggle('in-tool', prefs.sidebarTab !== 'files')
   sidebarSearchEl.hidden = !(open && prefs.sidebarTab === 'search')
   backlinksPanel.setOpen(open && prefs.sidebarTab === 'backlinks')
   if (open && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
@@ -1587,15 +1600,15 @@ function toggleMode(): void {
 
 
 function wireSidebarChrome(): void {
-  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-rail .rail-btn[data-tab]')) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-nav [data-tab]')) {
     b.addEventListener('click', () => {
       const tab = b.dataset.tab as SidebarTab
       if (!tab) return
-      if (prefs.showSidebar && prefs.sidebarTab === tab) toggleSidebar()
+      if (prefs.showSidebar && prefs.sidebarTab === tab) setSidebarTab('files')
       else setSidebarTab(tab)
     })
   }
-  document.querySelector('#sidebar-toggle')?.addEventListener('click', () => toggleSidebar())
+  document.querySelector('#sidebar-collapse')?.addEventListener('click', () => toggleSidebar())
   const split = document.querySelector<HTMLElement>('#sidebar-split')
   if (!split) return
   let dragging = false
@@ -1608,9 +1621,9 @@ function wireSidebarChrome(): void {
   })
   split.addEventListener('pointermove', (e) => {
     if (!dragging) return
-    const rail = 44
     const x = e.clientX
-    const next = Math.max(180, Math.min(480, x - rail))
+    const offset = document.getElementById('sidebar-nav')?.getBoundingClientRect().right ?? 176
+    const next = Math.max(168, Math.min(360, x - offset))
     prefs.sidebarWidth = next
     document.documentElement.style.setProperty('--sidebar-w', `${next}px`)
     v?.update()
@@ -2209,6 +2222,7 @@ function wireInput() {
 
   // 顶栏：源码切换。
   ui.sourceBtn?.addEventListener('click', () => void toggleSourceMode())
+  document.querySelector('#icon-sidebar')?.addEventListener('click', () => toggleSidebar())
   document.querySelector('#icon-outline')?.addEventListener('click', () => setOutline(!prefs.showOutline))
   ui.statusFocus?.addEventListener('click', () => toggleFocusMode())
   ui.statusTypewriter?.addEventListener('click', () => toggleTypewriterMode())
@@ -2395,7 +2409,7 @@ function wireInput() {
         break
       case 'library':
         setSidebarTab('files')
-        library.el.querySelector<HTMLElement>('#lib-nav')?.focus()
+        library.navEl.focus()
         break
       case 'sidebar':
         toggleSidebar()
@@ -4433,10 +4447,8 @@ async function refreshLibrary() {
 
 function paintVaultRails(): void {
   const on = !!settings.notes_root
-  for (const tab of ['search', 'backlinks']) {
-    const b = document.querySelector<HTMLButtonElement>(`#sidebar-rail .rail-btn[data-tab="${tab}"]`)
-    if (b) b.hidden = !on
-  }
+  const tools = document.getElementById('sidebar-nav-tools')
+  if (tools) tools.hidden = !on
   if (!on && (prefs.sidebarTab === 'search' || prefs.sidebarTab === 'backlinks')) {
     prefs.sidebarTab = 'files'
     savePrefs()
@@ -4925,7 +4937,7 @@ const baseCommands: CommandItem[] = [
   { id: 'toc', group: '段落', label: '插入目录', run: () => void insertToc() },
   { id: 'check-update', group: '帮助', label: '检查更新', run: () => void checkUpdates(true) },
   { id: 'mode', group: '视图', label: '显示 / 隐藏侧边栏', hint: shortcutLabel('CmdOrCtrl+Shift+M'), run: toggleSidebar },
-  { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.el.querySelector<HTMLElement>('#lib-nav')?.focus() } },
+  { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.navEl.focus() } },
   { id: 'new', group: '文件', label: '新建文档', hint: shortcutLabel('CmdOrCtrl+N'), run: () => void newDoc() },
   { id: 'open', group: '文件', label: '打开文档', hint: shortcutLabel('CmdOrCtrl+O'), run: () => void doOpen() },
   { id: 'save', group: '文件', label: '保存', hint: shortcutLabel('CmdOrCtrl+S'), run: () => void doSave() },

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { groupHeights, blockTooTall, PNG_PAGE_PX } from '../src/png-pages.ts'
-import { isTable, tableAddRow, tableAlign, tableCellOffset, tableInsertCol, indentList, withImageWidth, imageWidths, tableSetColWidth, tableColWidths, tableMerge, reorderLines, tagsToFrontMatter, scopeUserCss } from '../src/markup-edit.ts'
+import { isTable, tableAddRow, tableAlign, tableCellOffset, tableInsertCol, indentList, withImageWidth, imageWidths, tableSetColWidth, tableColWidths, tableMerge, reorderLines, tagsToFrontMatter } from '../src/markup-edit.ts'
 import { englishMisses, zhMisses } from '../src/spell.ts'
 import { detectSlash } from '../src/slash-menu.ts'
 
@@ -44,11 +44,6 @@ const yaml = tagsToFrontMatter('hello\n', ['日记'])
 assert.ok(yaml.startsWith('---\n'))
 assert.ok(yaml.includes('日记'))
 assert.ok(yaml.includes('hello'))
-const scoped = scopeUserCss('body { color: red } #write { margin: 0 }')
-assert.ok(scoped.includes('@scope (#content)'))
-assert.ok(scoped.includes('#content { color: red }'))
-assert.equal(scoped.includes('body'), false)
-
 assert.equal(englishMisses('the recieve').length, 1)
 assert.equal(englishMisses('the recieve')[0].start, 4)
 assert.equal(englishMisses('Hello').length, 0)

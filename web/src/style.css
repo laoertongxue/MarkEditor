@@ -3,67 +3,46 @@
  * 每个块的高度估偏一点，几万个块累积起来滚动条就完全错了。
  * 改一边的数字，记得改另一边。
  *
- * 颜色全部走 CSS 变量：明暗主题只换变量，块样式一份就够（M6.4）。
+ * 配色只有一套：对齐 ivyNote（白纸 + 浅灰书架 + 常青绿）。颜色全部走变量。
  */
 :root {
   --md-font-size: 16.5px;
   --md-line-h: calc(var(--md-font-size) * 1.8);
   --md-code-size: 13.5px;
   --md-code-line-h: calc(var(--md-code-size) * 1.72);
-  --md-gap: 18px;
+  --md-gap: 20px;
   --md-col-w: 744px;
   --md-font: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   --md-serif: "Songti SC", "Source Han Serif SC", "Noto Serif SC", "Palatino Linotype", serif;
   --md-mono: "Cascadia Code", Consolas, "Courier New", monospace;
 
-  /* 亮色：纯白编辑区 + 浅灰工具区，回到最初的干净灰阶。 */
+  /* ivyNote 同款：白纸 + #f6f8fa 书架/工具区 + 常青绿强调色 + 发丝分隔线。 */
   --bg: #ffffff;
   --bg-bar: #f6f8fa;
   --bg-panel: #ffffff;
   --bg-outline: #f6f8fa;
   --desk: #f6f8fa;
   --paper: #ffffff;
-  --fg: #1f2328;
-  --fg-dim: #57606a;
-  --fg-faint: #6e7781;
-  --border: #d0d7de;
-  --border-soft: #eaeef2;
-  --accent: #0969da;
-  --accent-soft: #ddf4ff;
+  --fg: #1d1f20;
+  --fg-dim: #54595e;
+  --fg-faint: #8b9094;
+  --border: #e6e8ea;
+  --border-soft: #eef0f2;
+  --accent: #2a7a55;
+  --accent-soft: #e9f4ee;
   --code-bg: #f6f8fa;
-  --code-line: #eaeef2;
-  --quote: #d0d7de;
-  --shadow: rgba(31, 35, 40, 0.12);
+  --code-line: #eaeef0;
+  --quote: #dfe3e6;
+  --shadow: rgba(20, 24, 28, 0.1);
   --statusbar-bg: #f6f8fa;
-  --chip-bg: #f1f3f5;
-  --tab-active: #ffffff;
+  --chip-bg: #f2f4f5;
+  --tab-active: #f2f4f5;
   --menu-bg: #ffffff;
-  --scrollbar: #c9d1d9;
-}
-
-[data-theme='dark'] {
-  --bg: #0d1117;
-  --bg-bar: #161b22;
-  --bg-panel: #161b22;
-  --bg-outline: #161b22;
-  --desk: #161b22;
-  --paper: #0d1117;
-  --fg: #e6edf3;
-  --fg-dim: #8b949e;
-  --fg-faint: #8b949e;
-  --border: #30363d;
-  --border-soft: #21262d;
-  --accent: #58a6ff;
-  --accent-soft: #0d2d4a;
-  --code-bg: #161b22;
-  --code-line: #21262d;
-  --quote: #30363d;
-  --shadow: rgba(0, 0, 0, 0.5);
-  --statusbar-bg: #161b22;
-  --chip-bg: #21262d;
-  --tab-active: #161b22;
-  --menu-bg: #161b22;
-  --scrollbar: #484f58;
+  --scrollbar: #d7dbdf;
+  --pill: #e4e6e7;
+  --pill-hover: #eef0f2;
+  --gold: #b8862b;
+  --danger: #b4453a;
 }
 
 * {
@@ -88,6 +67,7 @@ body {
   color: var(--fg);
   background: var(--bg);
   overflow: hidden;
+  -webkit-font-smoothing: antialiased;
 }
 
 button {
@@ -101,18 +81,54 @@ button {
   min-height: 0;
 }
 
-/* --- 顶栏：多标签 + 源码 / 更多 --- */
+/* --- 编辑器顶部：标签行 + 面包屑/动作行（对齐 ivyNote） --- */
 #topbar {
   flex: none;
-  height: 44px;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px 0;
+  background: var(--bg);
+  position: relative;
+  z-index: 20;
+}
+
+#docbar {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 12px 0 10px;
-  background: var(--bg-bar);
-  border-bottom: 1px solid var(--border);
+  min-height: 38px;
+  padding: 2px 14px 8px 20px;
+  background: var(--bg);
   position: relative;
-  z-index: 40;
+  z-index: 19;
+}
+
+#crumb {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--md-font);
+  font-size: 12.5px;
+  color: var(--fg-faint);
+  letter-spacing: 0.01em;
+}
+
+.docbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+html[data-sidebar='1'] #icon-sidebar {
+  display: none !important;
 }
 
 .icon-btn svg {
@@ -2197,25 +2213,24 @@ html[data-theme='dark'] .settings-test-result.err {
   border-left-color: #cf222e;
 }
 
-/* --- M4.3 语法高亮 ---------------------------------------------------
-   syntect 只输出 class；颜色走 CSS 变量，由 code-themes 写入。 */
+/* --- M4.3 语法高亮：syntect 只输出 class；固定一套常青绿配色 --- */
 :root {
-  --hl-keyword: #cf222e;
-  --hl-string: #0a3069;
-  --hl-comment: #6e7781;
-  --hl-number: #0550ae;
-  --hl-constant: #0550ae;
-  --hl-function: #8250df;
-  --hl-type: #953800;
-  --hl-variable: #953800;
-  --hl-macro: #8250df;
-  --hl-tag: #116329;
-  --hl-attr: #0550ae;
-  --hl-namespace: #953800;
-  --hl-operator: #0550ae;
-  --hl-punct: #656d76;
-  --hl-preproc: #cf222e;
-  --hl-invalid: #cf222e;
+  --hl-keyword: #2a7a55;
+  --hl-string: #5f7a45;
+  --hl-comment: #9aa0a6;
+  --hl-number: #3a7c8c;
+  --hl-constant: #3a7c8c;
+  --hl-function: #1f6f5c;
+  --hl-type: #2a7a55;
+  --hl-variable: #3d4144;
+  --hl-macro: #8a6a3a;
+  --hl-tag: #2a7a55;
+  --hl-attr: #3a7c8c;
+  --hl-namespace: #5b6065;
+  --hl-operator: #5b6065;
+  --hl-punct: #8b9094;
+  --hl-preproc: #8a6a3a;
+  --hl-invalid: #b4453a;
 }
 .hl-keyword {
   color: var(--hl-keyword);
@@ -4927,4 +4942,199 @@ img.md-selected { outline: 2px solid var(--accent, #0969da); outline-offset: 2px
 
 #reading-in-appearance .reading-font-seg button.on {
   background: var(--accent-soft, rgba(0,0,0,.08));
+}
+
+/* ==========================================================================
+   ivyNote 风格（单主题）：白纸 + #f6f8fa 书架 + 常青绿；不再有第二套配色。
+   ========================================================================== */
+
+/* --- 书架（左栏）--- */
+#workarea { background: var(--bg); }
+#sidebar {
+  width: var(--sidebar-w, 280px);
+  flex-direction: column;
+  background: var(--bg-outline);
+  border-right: 0;
+}
+html[data-sidebar='0'] #sidebar { display: none !important; }
+#shelf-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 8px 6px 16px; }
+.shelf-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.brand-name { font-family: Georgia, "Times New Roman", "Songti SC", serif; font-size: 21px; font-weight: 700; letter-spacing: -0.01em; color: var(--fg); line-height: 1; }
+.brand-ver { font-family: var(--md-mono); font-size: 9.5px; color: #5c7a5f; background: #e9efe4; border-radius: 5px; padding: 2px 5px; line-height: 1.3; white-space: nowrap; }
+.brand-ver:empty { display: none; }
+.shelf-actions { display: flex; align-items: center; gap: 1px; flex: none; }
+.shelf-actions .icon-btn { width: 28px; height: 28px; border-radius: 8px; color: var(--fg-dim); }
+.shelf-actions .icon-btn:hover { background: var(--pill); color: var(--fg); }
+#sidebar-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+#sidebar-body > * { flex: 1; min-height: 0; overflow-y: auto; }
+#sidebar-body > [hidden] { display: none !important; }
+#lib-tree { padding-bottom: 4px; }
+#lib-tree:focus { outline: none; }
+
+/* --- 书架树 --- */
+.tree-cap { padding: 14px 14px 5px; font-size: 11.5px; color: var(--fg-faint); letter-spacing: 0.03em; }
+.tree-row { display: flex; align-items: center; gap: 6px; width: calc(100% - 16px); margin: 0 8px; padding: 5px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--fg); font: inherit; font-size: 13.5px; line-height: 1.45; text-align: left; cursor: pointer; min-height: 31px; }
+.tree-row:hover { background: var(--pill-hover); color: var(--fg); }
+.tree-row.on { background: var(--pill); color: var(--fg); font-weight: 600; }
+.tree-ico { display: inline-flex; align-items: center; gap: 1px; flex: none; color: var(--fg-faint); }
+.tree-ico svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; display: block; }
+.tree-chev { width: 11px !important; height: 11px !important; color: var(--fg-faint); transition: transform 0.12s ease; }
+.tree-row.open .tree-chev { transform: rotate(90deg); }
+.tree-cat .tree-ico svg:last-child, .tree-folder .tree-ico svg:last-child, .tree-tag .tree-ico svg:last-child { color: var(--accent); }
+.tree-note .tree-ico { color: #a2a7ac; }
+.tree-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-count { font-style: normal; font-size: 11px; color: var(--fg-faint); font-weight: 400; }
+.tree-star { display: inline-flex; color: var(--gold); flex: none; }
+.tree-star svg { width: 12px; height: 12px; fill: currentColor; stroke: none; }
+.tree-change { color: var(--fg-faint); font-size: 12.5px; margin-top: 10px; }
+.tree-change .tree-ico { color: var(--fg-faint); }
+.tree-indent { padding-left: 26px; }
+#lib-tree .lib-empty { margin: 10px 14px; color: var(--fg-dim); font-size: 13px; line-height: 1.6; }
+#lib-tree .lib-pick { margin-top: 10px; border: 1px solid var(--border); background: #fff; color: var(--fg); border-radius: 8px; padding: 6px 10px; font: inherit; cursor: pointer; }
+#lib-tree .lib-card { border: 0; border-radius: 8px; background: transparent; padding: 5px 8px; width: calc(100% - 16px); margin: 0 8px; display: flex; align-items: center; gap: 6px; }
+#lib-tree .lib-card:hover { background: var(--pill-hover); }
+#lib-tree .lib-card.on, #lib-tree .lib-card.on:hover { background: var(--pill); box-shadow: none; }
+
+/* --- 底栏 dock --- */
+#shelf-dock { flex: none; align-self: center; display: flex; align-items: center; gap: 1px; margin: 4px 0 12px; padding: 5px; background: #fff; border: 1px solid var(--border); border-radius: 999px; box-shadow: 0 6px 20px rgba(20, 24, 28, 0.08); }
+.dock-btn { width: 34px; height: 34px; display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: var(--fg-dim); cursor: pointer; }
+.dock-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.dock-btn:hover { background: var(--pill-hover); color: var(--fg); }
+.dock-btn.on { background: var(--pill); color: var(--fg); }
+.dock-sep { width: 1px; height: 16px; background: var(--border); margin: 0 4px; }
+#sidebar-split { width: 3px; margin-left: -2px; }
+#sidebar-split:hover, #sidebar-split.dragging { background: var(--accent); opacity: 0.25; }
+
+/* --- 编辑器顶部 --- */
+#mainpane { background: var(--bg); }
+#topbar { height: 48px; padding: 10px 16px 2px; gap: 8px; background: var(--bg); }
+#tabs { max-width: none; flex: 1; gap: 2px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+#tabs::-webkit-scrollbar { display: none; }
+.tab { height: 30px; padding: 0 9px; border-radius: 8px; font-size: 13px; color: var(--fg-dim); gap: 6px; }
+.tab:hover { color: var(--fg); background: var(--pill-hover); }
+.tab.cur { background: var(--tab-active); color: var(--fg); font-weight: 600; box-shadow: none; }
+.tab.cur .tab-x { opacity: 0.45; }
+.tab-x:hover { color: var(--fg); }
+.tab-add { width: 28px; height: 28px; border: 0; border-radius: 8px; color: var(--fg-faint); font-size: 17px; margin-left: 2px; }
+.tab-add:hover { background: var(--pill-hover); border: 0; color: var(--fg); }
+#docbar { min-height: 36px; padding: 2px 16px 8px 20px; gap: 12px; background: var(--bg); }
+#crumb { font-size: 12.5px; color: var(--fg-faint); }
+.docbar-actions { gap: 2px; }
+.docbar-actions .icon-btn { width: 30px; height: 30px; border-radius: 50%; color: var(--fg-dim); }
+.docbar-actions .icon-btn:hover { background: var(--pill-hover); color: var(--fg); }
+#icon-outline[aria-pressed='true'], #icon-split[aria-pressed='true'], #icon-source[aria-pressed='true'], #icon-sidebar[aria-pressed='true'] { background: var(--pill); color: var(--fg); box-shadow: none; }
+.menu { border-radius: 12px; border-color: var(--border); box-shadow: 0 14px 40px rgba(20, 24, 28, 0.14); }
+.menu button { border-radius: 8px; }
+.menu button:hover { background: var(--pill-hover); }
+
+/* --- 右侧停靠大纲 --- */
+#outline-panel { position: static; flex: none; align-self: stretch; width: 236px; max-height: none; z-index: auto; padding: 20px 12px 16px; background: var(--bg); border: 0; border-left: 1px solid var(--border-soft); border-radius: 0; box-shadow: none; overflow: hidden; display: flex; flex-direction: column; }
+#outline-panel[hidden] { display: none !important; }
+#outline-panel .panel-title { padding: 0 8px 10px; font-size: 12px; font-weight: 600; letter-spacing: 0; color: var(--fg-dim); }
+.outline-head { gap: 6px; }
+.outline-count { font-size: 11px; color: var(--fg-faint); }
+.outline-list { flex: 1; min-height: 0; overflow-y: auto; gap: 1px; }
+.outline-row { height: 30px; padding: 0 8px; border-radius: 7px; font-size: 13px; color: var(--fg-dim); }
+.outline-row:hover { background: var(--pill-hover); color: var(--fg); }
+.outline-row.cur { color: var(--fg); font-weight: 600; }
+.outline-row[data-level='1'] { font-weight: 600; color: var(--fg); margin-top: 4px; }
+.outline-row[data-level='2'] { padding-left: 20px; }
+.outline-row[data-level='3'] { padding-left: 32px; font-size: 12.5px; }
+.outline-row[data-level='4'], .outline-row[data-level='5'], .outline-row[data-level='6'] { padding-left: 42px; font-size: 12.5px; }
+.outline-close { color: var(--fg-faint); font-size: 15px; }
+.outline-close:hover { color: var(--fg); }
+
+/* --- 状态栏（弱化）--- */
+#statusbar { height: 26px; padding: 0 14px; background: var(--bg); border-top: 1px solid var(--border-soft); color: var(--fg-faint); font-size: 11.5px; }
+#statusbar .status-chip { font-size: 11.5px; }
+.status-center { border-left-color: var(--border-soft); border-right-color: var(--border-soft); }
+
+/* --- 欢迎页 --- */
+#welcome { z-index: 15; background: var(--bg); gap: 24px; }
+.welcome-mark { border-color: var(--accent); color: var(--accent); }
+.welcome-brand h1 { color: var(--fg); }
+.welcome-brand p { color: var(--fg-dim); }
+.welcome-actions button { border-radius: 10px; border-color: var(--border); background: var(--bg); }
+.welcome-actions button:hover { border-color: var(--accent); background: var(--accent-soft); }
+.welcome-actions button span { color: var(--fg); }
+
+/* --- 正文排版：向 ivyNote 靠拢 --- */
+#content { font-family: var(--md-font); }
+#content h1 { font-size: 34px; line-height: 1.3; font-weight: 700; margin: 2px 0 22px; letter-spacing: -0.015em; }
+#content .blk[data-index='0'] h1 { font-size: 40px; line-height: 1.28; margin: 4px 0 24px; }
+#content h2 { font-size: 26px; line-height: 1.35; font-weight: 700; margin: 26px 0 14px; letter-spacing: -0.01em; }
+#content h3 { font-size: 19px; line-height: 1.4; font-weight: 650; margin: 20px 0 10px; }
+#content p { color: var(--fg); }
+#content a { color: var(--accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 2px; }
+#content a:hover { text-decoration-color: var(--accent); }
+#content code { border: 0; background: var(--code-bg); border-radius: 4px; }
+#content pre { border: 0; background: var(--code-bg); border-radius: 10px; }
+#content blockquote { border-left: 2px solid var(--accent); color: var(--fg-dim); }
+#content mark { background: #dff2e8; color: inherit; padding: 0 2px; border-radius: 2px; }
+#content input[type='checkbox'] { accent-color: var(--accent); }
+#content th, #content td { border-bottom-color: var(--border-soft); }
+#content hr { border-top-color: var(--border); }
+#content .markdown-alert { border-radius: 0 10px 10px 0; background: var(--code-bg); }
+#content .markdown-alert-note { border-left-color: var(--accent); }
+#content .markdown-alert-tip { border-left-color: var(--accent); }
+#content .markdown-alert-important { border-left-color: var(--accent); }
+#content .markdown-alert-warning { border-left-color: var(--gold); }
+#content .markdown-alert-caution { border-left-color: var(--danger); }
+a.md-wikilink { color: var(--accent); border-bottom-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+
+/* --- 源码 / 分栏模式在新外壳里的定位 --- */
+#srcmode { padding: 96px 24px 24px; background: var(--bg); }
+html[data-view='source'] #srcmode { display: block !important; }
+html[data-view='split'] #mainpane { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); }
+html[data-view='split'] #topbar, html[data-view='split'] #docbar { grid-column: 1 / -1; }
+html[data-view='split'] #srcmode { display: block !important; position: relative; inset: auto; grid-column: 1; grid-row: 3; width: auto; height: auto; min-width: 0; min-height: 0; padding: 24px 20px; border-right: 1px solid var(--border-soft); }
+html[data-view='split'] #scroller { grid-column: 2; grid-row: 3; }
+html[data-view='split'] #welcome { display: none !important; }
+
+/* --- 旧主题残留在界面上的入口全部隐藏 --- */
+.theme-card, .theme-cards, .code-theme-card, .code-theme-cards { display: none !important; }
+
+/* --- 打印 / PDF：隐藏新外壳 --- */
+html[data-printing='1'] #docbar,
+html[data-printing='1'] #shelf-dock,
+html[data-printing='1'] #sidebar { display: none !important; }
+
+@media (max-width: 980px) {
+  #outline-panel { width: 200px; }
+  .brand-name { font-size: 19px; }
+}
+
+/* --- 任务列表：去掉圆点，对齐 ivyNote 的绿色勾选框 --- */
+#content ul:has(input[type='checkbox']) { list-style: none; padding-left: 0; }
+#content li:has(> input[type='checkbox']) { list-style: none; display: flex; align-items: baseline; gap: 8px; margin: 8px 0; }
+#content li:has(> input[type='checkbox']) input[type='checkbox'] { width: 15px; height: 15px; flex: none; margin: 0; accent-color: var(--accent); transform: translateY(2px); }
+#content li:has(> input[type='checkbox']:checked) { color: var(--fg-dim); }
+
+
+/* --- 任务列表：ivyNote 同款绿色勾选框 --- */
+#content li:has(> input[type='checkbox']) input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  border: 1.5px solid #c5cbd0;
+  border-radius: 4px;
+  background: #fff;
+  position: relative;
+  cursor: pointer;
+}
+#content li:has(> input[type='checkbox']) input[type='checkbox']:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+#content li:has(> input[type='checkbox']) input[type='checkbox']:checked::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid #fff;
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(45deg);
 }

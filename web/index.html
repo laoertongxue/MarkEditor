@@ -7,84 +7,84 @@
   </head>
   <body>
     <div id="app">
-      <header id="topbar">
-        <button id="icon-sidebar" class="icon-btn" type="button" title="显示 / 隐藏侧边栏" data-accel="CmdOrCtrl+Shift+M" aria-label="显示 / 隐藏侧边栏" aria-pressed="true">
-          <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M9 5v14"/></svg>
-        </button>
-        <div id="tabs" class="tabs"></div>
-        <div class="topbar-spacer"></div>
-        <div class="topbar-right">
-          <button id="icon-source" class="icon-btn" type="button" title="源码模式" data-accel="CmdOrCtrl+/" aria-label="源码模式" aria-pressed="false">
-            <svg viewBox="0 0 24 24"><path d="M8.5 6.5 3 12l5.5 5.5M15.5 6.5 21 12l-5.5 5.5"/><path d="m13.2 5-2.4 14"/></svg>
-          </button>
-          <button id="icon-split" class="icon-btn" type="button" title="分栏预览" data-accel="CmdOrCtrl+Alt+/" aria-label="分栏预览" aria-pressed="false">
-            <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M12 5v14"/></svg>
-          </button>
-          <button id="icon-outline" class="icon-btn" type="button" title="大纲" data-accel="CmdOrCtrl+Shift+O" aria-label="大纲" aria-pressed="false">
-            <svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h10M5 17h12"/></svg>
-          </button>
-          <div class="more-wrap">
-            <button id="icon-more" class="icon-btn" type="button" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18" cy="12" r="1"/></svg>
-            </button>
-            <div id="more-menu" class="menu" hidden role="menu">
-              <button type="button" data-cmd="export" role="menuitem">导出…</button>
-              <button type="button" data-cmd="copy-plain" role="menuitem">复制为纯文本</button>
-              <button type="button" data-cmd="copy-html" role="menuitem">复制为 HTML</button>
-              <button type="button" data-cmd="copy-markdown" role="menuitem">复制为 Markdown<kbd data-accel="CmdOrCtrl+Shift+C">Ctrl+Shift+C</kbd></button>
-              <div class="menu-sep"></div>
-              <button type="button" data-cmd="reading-settings" role="menuitem">外观与阅读…</button>
-              <button type="button" data-cmd="word-count" role="menuitem">字数统计</button>
-              <div class="menu-sep"></div>
-              <button type="button" id="status-focus" role="menuitem" aria-pressed="false" title="专注模式 (F8)">专注</button>
-              <button type="button" id="status-typewriter" role="menuitem" aria-pressed="false" title="打字机模式 (F9)">打字机</button>
-              <button type="button" id="status-zen" role="menuitem" aria-pressed="false" title="禅模式">禅</button>
-            </div>
-          </div>
-        </div>
-        <!-- 兼容旧快捷键 / 验收脚本的隐藏按钮 -->
-        <div id="toolbar" hidden>
-          <button id="btn-new" type="button">新建</button>
-          <button id="btn-open" type="button">打开</button>
-          <button id="btn-save" type="button">保存</button>
-          <button id="btn-search" type="button">搜索</button>
-          <button id="btn-outline" type="button">大纲</button>
-          <button id="btn-export" type="button">导出</button>
-          <button id="btn-settings" type="button">设置</button>
-          <button id="btn-theme" type="button">主题</button>
-          <button id="btn-mindmap" type="button">导图</button>
-          <button id="btn-present" type="button">演示</button>
-          <button id="srcmode-btn" type="button">源码模式</button>
-          <button id="setdefault-btn" type="button">设为默认</button>
-        </div>
-      </header>
-
       <div id="workarea">
-        <aside id="sidebar" aria-label="侧边栏">
-          <div id="sidebar-nav" aria-label="笔记导航">
-            <div class="nav-head">
-              <span class="nav-brand">墨</span>
-              <button type="button" id="sidebar-collapse" class="nav-collapse" title="收起侧边栏（简洁模式）" aria-label="收起侧边栏">
+        <aside id="sidebar" aria-label="书架">
+          <div id="shelf-head">
+            <div class="shelf-brand">
+              <span class="brand-name">墨</span>
+              <span class="brand-ver" id="brand-ver"></span>
+            </div>
+            <div class="shelf-actions">
+              <button id="shelf-search" class="icon-btn" type="button" title="筛文件" aria-label="筛文件">
+                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+              </button>
+              <button id="shelf-new" class="icon-btn" type="button" title="新建文档" data-accel="CmdOrCtrl+N" aria-label="新建文档">
+                <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+              <button id="sidebar-collapse" class="icon-btn" type="button" title="收起书架（简洁模式）" aria-label="收起书架">
                 <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M9 5v14"/></svg>
               </button>
             </div>
-            <div id="sidebar-nav-tools" hidden>
-              <button type="button" class="nav-tool" data-tab="search" aria-selected="false">
-                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
-                <span>筛文件</span>
-              </button>
-              <button type="button" class="nav-tool" data-tab="backlinks" aria-selected="false">
-                <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L11 5"/><path d="M14 11a5 5 0 0 0-7.1 0L4.8 13.1a5 5 0 0 0 7.1 7.1L13 19"/></svg>
-                <span>双链</span>
-              </button>
-            </div>
-            <div id="sidebar-nav-slot"></div>
           </div>
-          <div id="sidebar-list" aria-label="笔记列表"></div>
+          <div id="sidebar-body"></div>
+          <div id="shelf-dock" role="tablist" aria-label="书架视图">
+            <button type="button" class="dock-btn" data-tab="files" role="tab" aria-selected="true" title="笔记">
+              <svg viewBox="0 0 24 24"><path d="M6 4h8l4 4v12H6z"/><path d="M14 4v4h4M9 12h6M9 16h6"/></svg>
+            </button>
+            <button type="button" class="dock-btn" data-tab="search" role="tab" aria-selected="false" title="筛文件">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+            </button>
+            <button type="button" class="dock-btn" data-tab="backlinks" role="tab" aria-selected="false" title="双链">
+              <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L11 5"/><path d="M14 11a5 5 0 0 0-7.1 0L4.8 13.1a5 5 0 0 0 7.1 7.1L13 19"/></svg>
+            </button>
+            <span class="dock-sep" aria-hidden="true"></span>
+            <button type="button" class="dock-btn" id="shelf-settings" title="设置">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+            </button>
+          </div>
         </aside>
         <div id="sidebar-split" class="sidebar-split" title="拖动调整宽度"></div>
 
         <div id="mainpane">
+          <div id="topbar">
+            <div id="tabs" class="tabs"></div>
+          </div>
+          <div id="docbar">
+            <div id="crumb" class="crumb"></div>
+            <div class="docbar-actions">
+              <button id="icon-sidebar" class="icon-btn" type="button" title="显示书架" data-accel="CmdOrCtrl+Shift+M" aria-label="显示书架" aria-pressed="false">
+                <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M9 5v14"/></svg>
+              </button>
+              <button id="icon-outline" class="icon-btn" type="button" title="大纲" data-accel="CmdOrCtrl+Shift+O" aria-label="大纲" aria-pressed="false">
+                <svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h10M5 17h12"/></svg>
+              </button>
+              <button id="icon-source" class="icon-btn" type="button" title="源码模式" data-accel="CmdOrCtrl+/" aria-label="源码模式" aria-pressed="false">
+                <svg viewBox="0 0 24 24"><path d="M8.5 6.5 3 12l5.5 5.5M15.5 6.5 21 12l-5.5 5.5"/><path d="m13.2 5-2.4 14"/></svg>
+              </button>
+              <button id="icon-split" class="icon-btn" type="button" title="分栏预览" data-accel="CmdOrCtrl+Alt+/" aria-label="分栏预览" aria-pressed="false">
+                <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M12 5v14"/></svg>
+              </button>
+              <div class="more-wrap">
+                <button id="icon-more" class="icon-btn" type="button" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded="false">
+                  <svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18" cy="12" r="1"/></svg>
+                </button>
+                <div id="more-menu" class="menu" hidden role="menu">
+                  <button type="button" data-cmd="export" role="menuitem">导出…</button>
+                  <button type="button" data-cmd="copy-plain" role="menuitem">复制为纯文本</button>
+                  <button type="button" data-cmd="copy-html" role="menuitem">复制为 HTML</button>
+                  <button type="button" data-cmd="copy-markdown" role="menuitem">复制为 Markdown<kbd data-accel="CmdOrCtrl+Shift+C">Ctrl+Shift+C</kbd></button>
+                  <div class="menu-sep"></div>
+                  <button type="button" data-cmd="reading-settings" role="menuitem">外观与阅读…</button>
+                  <button type="button" data-cmd="word-count" role="menuitem">字数统计</button>
+                  <div class="menu-sep"></div>
+                  <button type="button" id="status-focus" role="menuitem" aria-pressed="false" title="专注模式 (F8)">专注</button>
+                  <button type="button" id="status-typewriter" role="menuitem" aria-pressed="false" title="打字机模式 (F9)">打字机</button>
+                  <button type="button" id="status-zen" role="menuitem" aria-pressed="false" title="禅模式">禅</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div id="welcome" hidden>
             <div class="welcome-brand">
               <div class="welcome-mark" aria-hidden="true">墨</div>
@@ -130,6 +130,21 @@
         <div class="status-center" title="选区">
           <span id="status-perf" class="status-chip faint"></span>
         </div>
+      </div>
+
+      <!-- 兼容旧快捷键 / 验收脚本的隐藏按钮 -->
+      <div id="toolbar" hidden>
+        <button id="btn-new" type="button">新建</button>
+        <button id="btn-open" type="button">打开</button>
+        <button id="btn-save" type="button">保存</button>
+        <button id="btn-search" type="button">搜索</button>
+        <button id="btn-outline" type="button">大纲</button>
+        <button id="btn-export" type="button">导出</button>
+        <button id="btn-settings" type="button">设置</button>
+        <button id="btn-mindmap" type="button">导图</button>
+        <button id="btn-present" type="button">演示</button>
+        <button id="srcmode-btn" type="button">源码模式</button>
+        <button id="setdefault-btn" type="button">设为默认</button>
       </div>
       <div id="ime-strip" hidden>正在输入</div>
     </div>

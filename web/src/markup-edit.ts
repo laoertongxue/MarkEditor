@@ -291,9 +291,3 @@ export function tagsToFrontMatter(text: string, tags: string[]): string {
   }
   return `---\n${block}---\n\n${text}`
 }
-
-/** 用户样式只作用正文。body / #write 改写成 #content，再套 @scope。 */
-export function scopeUserCss(css: string): string {
-  const body = css.replace(/(^|[\s,{])body\b/g, '$1#content').replace(/#write\b/g, '#content')
-  return `@scope (#content) {\n${body}\n}`
-}

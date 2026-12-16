@@ -30,9 +30,6 @@ pub struct Settings {
     /// 自动保存间隔（秒），0 = 关闭。新装默认 10；文件里写了 0 就保持关闭。
     #[serde(default)]
     pub autosave_secs: u32,
-    /// 只注入正文的用户 CSS 路径。空 = 不用。
-    #[serde(default)]
-    pub user_css: String,
     /// S3 预签名服务配置（**本地绝不存 AWS 密钥**，只存服务端点与桶名）
     #[serde(default)]
     pub s3: S3Config,
@@ -63,7 +60,6 @@ impl Default for Settings {
             font_size: 0.0,
             image_folder: String::new(),
             autosave_secs: 10,
-            user_css: String::new(),
             s3: S3Config::default(),
             sync: SyncConfig::default(),
             history_limit: 100,

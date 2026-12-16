@@ -53,7 +53,6 @@ import {
   tagsToFrontMatter,
   withImageAlt,
   withImageWidth,
-  scopeUserCss,
 } from './markup-edit'
 import { foldEqIn } from './eq-fold'
 import { englishMisses, zhMisses } from './spell'
@@ -77,8 +76,6 @@ import {
   type WikiItem,
   type WikiMatch,
 } from './wikilink-menu'
-import { applyNamedTheme, themeLabel } from './themes'
-import { applyCodeTheme, codeThemeLabel, CODE_THEMES } from './code-themes'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import { createBacklinksPanel } from './backlinks'
 import type { BacklinkHit } from './backlinks'
@@ -410,8 +407,6 @@ function restore(t: Tab) {
 
 // --- 应用设置（M6.5）---------------------------------------------------
 let settings: Settings = {
-  theme: 'light',
-  code_theme: 'auto',
   font_size: 0,
   image_folder: '',
   autosave_secs: 0,
@@ -434,8 +429,10 @@ let settings: Settings = {
   },
   recent: [],
   notes_root: '',
-  user_css: '',
 }
+
+/** 笔记库路径的规范形式（/tmp 在 macOS 实际是 /private/tmp）；用于判断稿件是否在库里。 */
+let notesRootCanon = ''
 
 // --- 前端本地偏好（侧栏 / 版心 / 拼写 / 粘贴上传）-----------------------
 const PREF = {
@@ -465,8 +462,9 @@ function loadPrefs(): SettingsPrefs {
   const mode = read(PREF.mode)
   const col = Number(read(PREF.col))
   const tab = read(PREF.sidebarTab)
-  // 旧版「大纲」在左侧栏：升级后改为右侧浮层，左侧回到文件。
+  // 旧版「大纲」在左侧栏：升级后改为右侧停靠栏；默认随 ivyNote 展开。
   const legacyOutline = tab === 'outline'
+  const outlineRaw = read(PREF.outlineOpen)
   const width = Number(read(PREF.sidebarWidth))
   // 旧「极简」用户默认收起侧栏；其余默认打开。
   const sidebarRaw = read(PREF.sidebar)
@@ -478,10 +476,10 @@ function loadPrefs(): SettingsPrefs {
     colWidth: col === 680 || col === 744 || col === 820 ? col : 744,
     spellcheck: read(PREF.spell) === '1',
     autoUpload: read(PREF.upload) !== '0',
-    showOutline: legacyOutline || read(PREF.outlineOpen) === '1',
+    showOutline: legacyOutline || outlineRaw !== '0',
     showSidebar,
     sidebarTab: tab === 'search' || tab === 'files' || tab === 'backlinks' ? tab : 'files',
-    sidebarWidth: width >= 168 && width <= 360 ? width : 224,
+    sidebarWidth: width >= 220 && width <= 420 ? width : 280,
     exportFormat: (['html', 'pdf', 'png'] as const).includes(
       read(PREF.export) as 'html' | 'pdf' | 'png',
     )
@@ -658,13 +656,6 @@ const library = createLibrary({
   onCreate: () => void createLibraryNote(),
   onTrash: () => trashPanel.show(),
   onTags: (note, tags) => void updateNote(note, { tags }),
-  onShowList: () => {
-    if (prefs.sidebarTab === 'files' && prefs.showSidebar) return
-    prefs.sidebarTab = 'files'
-    prefs.showSidebar = true
-    savePrefs()
-    applyPrefs()
-  },
 })
 
 const proxy = new Proxy(overlay, {
@@ -732,7 +723,6 @@ async function main() {
   }
   settings = await invoke<Settings>('load_settings')
   applySettings()
-  void applyUserCss()
   void invoke<string>('app_platform')
     .then((os) => applyRevealPhrase(os))
     .catch(() => undefined)
@@ -825,16 +815,21 @@ async function main() {
 
   wireInput()
   paintShortcutChrome()
-  // 左两栏：笔记导航 + 笔记列表（筛文件 / 双链也落在列表栏）；大纲是右侧浮层。
-  document.querySelector('#sidebar-nav-slot')!.appendChild(library.navEl)
-  const sidebarListHost = document.querySelector<HTMLElement>('#sidebar-list')!
-  sidebarListHost.appendChild(library.listEl)
-  sidebarListHost.appendChild(sidebarSearchEl)
-  sidebarListHost.appendChild(backlinksPanel.el)
+  // 左侧书架：一棵树（筛文件 / 双链也在书架里切换）；大纲是右侧停靠栏。
+  const shelfBody = document.querySelector<HTMLElement>('#sidebar-body')!
+  shelfBody.appendChild(library.el)
+  shelfBody.appendChild(sidebarSearchEl)
+  shelfBody.appendChild(backlinksPanel.el)
   void refreshLibrary()
   document.body.appendChild(settingsPanel.el)
   document.body.appendChild(readingPanel.el)
-  document.body.appendChild(outlinePanel.el)
+  document.querySelector('#workarea')!.appendChild(outlinePanel.el)
+  void invoke<string>('app_version')
+    .then((v) => {
+      const badge = document.getElementById('brand-ver')
+      if (badge && v) badge.textContent = `v${v}`
+    })
+    .catch(() => undefined)
   if (readingDocked) applyReadingDock(true, false)
   document.body.appendChild(searchPanel.el)
   document.body.appendChild(exportPanel.el)
@@ -963,13 +958,15 @@ async function main() {
       renderStats(`自检抛异常：${String(e)}`)
     }
   }
-  // ?ui=themes|mindmap|present|backlinks|outline → 验收入口（不依赖前台快捷键）
+  // ?ui=themes|mindmap|present|backlinks|outline|source|split → 验收入口（不依赖前台快捷键）
   const uiShot = params.get('ui')
   if (uiShot === 'themes') void openSettings('appearance')
   else if (uiShot === 'mindmap') void openMindmap()
   else if (uiShot === 'present') void openPresent()
   else if (uiShot === 'backlinks') setSidebarTab('backlinks')
   else if (uiShot === 'outline') setOutline(true)
+  else if (uiShot === 'source') void toggleSourceMode()
+  else if (uiShot === 'split') void toggleSplitPreview()
 
   // ?verify=1 → 总验收：滚动 + 编辑 + 定位（含"滚动中输入"）
   if (params.has('verify')) {
@@ -1445,7 +1442,28 @@ function fmtTime(ts: number): string {
 }
 
 function updateCrumb(): void {
-  /* 外壳对齐 Inkora：标签已显示文件名，不再单独展示标题。 */
+  const el = document.getElementById('crumb')
+  if (!el) return
+  if (!docPath) {
+    el.textContent = '未命名'
+    el.title = ''
+    return
+  }
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+  const p = norm(docPath)
+  const notesRoot = norm(notesRootCanon || settings.notes_root || '')
+  const inVault = !!notesRoot && p.toLowerCase().startsWith(notesRoot.toLowerCase() + '/')
+  const dir = inVault ? notesRoot : p.slice(0, p.lastIndexOf('/'))
+  const dirName = dir.split('/').pop() || ''
+  const rel = (inVault ? p.slice(notesRoot.length + 1) : p.slice(dir.length + 1)).replace(
+    /\.(md|markdown|mdown)$/i,
+    '',
+  )
+  const parts = rel.split('/').filter(Boolean)
+  // 选了笔记库：面包屑就是「文件夹 / 笔记」，不再带根目录名。
+  if (dirName && !inVault) parts.unshift(dirName)
+  el.textContent = parts.join(' / ')
+  el.title = docPath
 }
 
 function lineOfCaret(): number {
@@ -1543,7 +1561,7 @@ function applyPrefs(): void {
   // 兼容设置停靠等仍读 data-mode 的样式。
   document.documentElement.dataset.mode = prefs.showSidebar ? 'detailed' : 'minimal'
   document.documentElement.style.setProperty('--sidebar-w', `${prefs.sidebarWidth}px`)
-  document.documentElement.style.setProperty('--content-inset', '80px')
+  document.documentElement.style.setProperty('--content-inset', '28px')
   proxy.ta.spellcheck = false
   srcMode.spellcheck = prefs.spellcheck
   applySidebarPanels()
@@ -1554,10 +1572,12 @@ function applyPrefs(): void {
   document
     .querySelector<HTMLButtonElement>('#icon-outline')
     ?.setAttribute('aria-pressed', prefs.showOutline ? 'true' : 'false')
-  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-nav [data-tab]')) {
-    const on = prefs.showSidebar && b.dataset.tab === prefs.sidebarTab
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#shelf-dock .dock-btn[data-tab]')) {
+    const on = prefs.sidebarTab === b.dataset.tab
     b.setAttribute('aria-selected', on ? 'true' : 'false')
+    b.classList.toggle('on', on)
   }
+  updateCrumb()
   updateDocInfo()
   requestAnimationFrame(() => v?.update())
   void refreshOutline()
@@ -1565,9 +1585,7 @@ function applyPrefs(): void {
 
 function applySidebarPanels(): void {
   const open = prefs.showSidebar
-  library.setOpen(open)
-  library.setListOpen(open && prefs.sidebarTab === 'files')
-  library.navEl.classList.toggle('in-tool', prefs.sidebarTab !== 'files')
+  library.setOpen(open && prefs.sidebarTab === 'files')
   sidebarSearchEl.hidden = !(open && prefs.sidebarTab === 'search')
   backlinksPanel.setOpen(open && prefs.sidebarTab === 'backlinks')
   if (open && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
@@ -1600,15 +1618,20 @@ function toggleMode(): void {
 
 
 function wireSidebarChrome(): void {
-  for (const b of document.querySelectorAll<HTMLButtonElement>('#sidebar-nav [data-tab]')) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#shelf-dock .dock-btn[data-tab]')) {
     b.addEventListener('click', () => {
       const tab = b.dataset.tab as SidebarTab
       if (!tab) return
-      if (prefs.showSidebar && prefs.sidebarTab === tab) setSidebarTab('files')
-      else setSidebarTab(tab)
+      if (prefs.showSidebar && prefs.sidebarTab === tab) return
+      setSidebarTab(tab)
     })
   }
   document.querySelector('#sidebar-collapse')?.addEventListener('click', () => toggleSidebar())
+  document
+    .querySelector('#shelf-search')
+    ?.addEventListener('click', () => setSidebarTab(prefs.sidebarTab === 'search' ? 'files' : 'search'))
+  document.querySelector('#shelf-new')?.addEventListener('click', () => void newDoc())
+  document.querySelector('#shelf-settings')?.addEventListener('click', () => void openSettings())
   const split = document.querySelector<HTMLElement>('#sidebar-split')
   if (!split) return
   let dragging = false
@@ -1622,8 +1645,8 @@ function wireSidebarChrome(): void {
   split.addEventListener('pointermove', (e) => {
     if (!dragging) return
     const x = e.clientX
-    const offset = document.getElementById('sidebar-nav')?.getBoundingClientRect().right ?? 176
-    const next = Math.max(168, Math.min(360, x - offset))
+    const left = document.getElementById('sidebar')?.getBoundingClientRect().left ?? 0
+    const next = Math.max(220, Math.min(420, x - left))
     prefs.sidebarWidth = next
     document.documentElement.style.setProperty('--sidebar-w', `${next}px`)
     v?.update()
@@ -1730,7 +1753,7 @@ function renderTabBar() {
   const host = document.querySelector<HTMLElement>('#tabs')!
   const infos: TabInfo[] = tabs.map((t) => ({
     id: t.id,
-    title: t.path ? t.path.split(/[\\/]/).pop()! : '未命名',
+    title: t.path ? t.path.split(/[\\/]/).pop()!.replace(/\.(md|markdown|mdown)$/i, '') : '未命名',
     dirty: t.dirty,
   }))
   renderTabs(
@@ -1744,15 +1767,9 @@ function renderTabBar() {
   updateDirtyUI()
 }
 
-/** 应用设置到界面（主题、自动保存）。阅读字号/版心由当前文档的 reading 控制。 */
+/** 应用设置到界面（自动保存等）。阅读字号/版心由当前文档的 reading 控制。 */
 function applySettings() {
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-  applyNamedTheme(document.documentElement, settings.theme || 'auto', prefersDark)
-  const uiDark = document.documentElement.dataset.theme === 'dark'
-  applyCodeTheme(document.documentElement, settings.code_theme || 'auto', uiDark)
   applyAutosave()
-  paintCodeThemeMenu()
-  paintVaultRails()
   maybeStartupNotices()
 }
 
@@ -2214,7 +2231,6 @@ function wireInput() {
   document.querySelector('#btn-outline')!.addEventListener('click', () => void toggleOutline())
   document.querySelector('#btn-export')!.addEventListener('click', () => void openExport())
   document.querySelector('#btn-settings')!.addEventListener('click', () => void openSettings('appearance'))
-  document.querySelector('#btn-theme')!.addEventListener('click', () => void toggleTheme())
   document.querySelector('#btn-mindmap')!.addEventListener('click', () => void openMindmap())
   document.querySelector('#btn-present')!.addEventListener('click', () => void openPresent())
   document.querySelector('#srcmode-btn')!.addEventListener('click', () => void toggleSourceMode())
@@ -2409,19 +2425,13 @@ function wireInput() {
         break
       case 'library':
         setSidebarTab('files')
-        library.navEl.focus()
+        library.el.focus()
         break
       case 'sidebar':
         toggleSidebar()
         break
       case 'reading-settings':
         toggleReadingPanel()
-        break
-      case 'theme':
-        void openSettings('appearance')
-        break
-      case 'code-theme':
-        void openSettings('appearance')
         break
       case 'mindmap':
         void openMindmap()
@@ -2454,21 +2464,10 @@ function wireInput() {
         void setDefaultApp()
         break
       default:
-        if (cmd?.startsWith('set-code-theme:')) {
-          void applyCodeThemeId(cmd.slice('set-code-theme:'.length))
-        }
         break
     }
   }
-  paintCodeThemeMenu()
   moreMenu.addEventListener('click', (e) => {
-    const themeBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-code-theme]')
-    if (themeBtn?.dataset.codeTheme) {
-      e.stopPropagation()
-      setMenu(false)
-      void applyCodeThemeId(themeBtn.dataset.codeTheme)
-      return
-    }
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-cmd]')
     if (!btn) return
     setMenu(false)
@@ -4076,29 +4075,6 @@ async function renameCurrentDoc(): Promise<void> {
   }
 }
 
-async function applyCodeThemeId(id: string): Promise<void> {
-  settings.code_theme = id
-  applySettings()
-  await invoke('save_settings', { settings })
-  paintCodeThemeMenu()
-  renderStats(`代码主题：${codeThemeLabel(id)}`)
-}
-
-function paintCodeThemeMenu(): void {
-  const host = document.querySelector('#code-theme-menu-items')
-  if (!host) return
-  host.replaceChildren()
-  for (const theme of CODE_THEMES) {
-    const btn = document.createElement('button')
-    btn.type = 'button'
-    btn.role = 'menuitem'
-    btn.dataset.codeTheme = theme.id
-    btn.textContent = `${theme.zh} · ${theme.en}`
-    if ((settings.code_theme || 'auto') === theme.id) btn.classList.add('is-active')
-    host.appendChild(btn)
-  }
-}
-
 function toggleStatusbar(): void {
   prefs.showStatusbar = !prefs.showStatusbar
   savePrefs()
@@ -4423,10 +4399,23 @@ function closeModeViews(): void {
 }
 
 async function refreshLibrary() {
-  const folder = docPath ? docPath.replace(/[\\/][^\\/]+$/, '') : settings.notes_root || ''
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (settings.notes_root) {
+    try {
+      notesRootCanon = norm(await invoke<string>('canonical_path', { path: settings.notes_root }))
+    } catch {
+      notesRootCanon = norm(settings.notes_root)
+    }
+  } else {
+    notesRootCanon = ''
+  }
+  const vault = notesRootCanon
+  const p = norm(docPath)
+  const inVault = !!vault && !!p && p.toLowerCase().startsWith(vault.toLowerCase() + '/')
+  // 选了笔记库、且当前稿在其中（或还没打开稿）：书架显示整棵笔记库树。
+  const folder = vault && (!p || inVault) ? vault : p ? p.slice(0, p.lastIndexOf('/')) : ''
   library.setRoot(folder)
   library.setActive(docPath)
-  paintVaultRails()
   wikiNotesAt = 0
   if (!folder) {
     library.setNotes([])
@@ -4435,25 +4424,15 @@ async function refreshLibrary() {
     return
   }
   try {
-    const notes = docPath
-      ? await invoke<NoteCard[]>('list_folder_notes', { folder })
-      : await invoke<NoteCard[]>('list_notes')
+    const notes =
+      folder === vault && vault
+        ? await invoke<NoteCard[]>('list_notes')
+        : await invoke<NoteCard[]>('list_folder_notes', { folder })
     library.setNotes(notes)
   } catch (e) {
     renderStats(`笔记库：${String(e).replace(/^Error:\s*/, '')}`)
   }
   updateCrumb()
-}
-
-function paintVaultRails(): void {
-  const on = !!settings.notes_root
-  const tools = document.getElementById('sidebar-nav-tools')
-  if (tools) tools.hidden = !on
-  if (!on && (prefs.sidebarTab === 'search' || prefs.sidebarTab === 'backlinks')) {
-    prefs.sidebarTab = 'files'
-    savePrefs()
-    applyPrefs()
-  }
 }
 
 async function pickNotesRoot() {
@@ -4752,28 +4731,6 @@ async function exportDocumentPng(): Promise<Uint8Array> {
   return pages[0] ?? new Uint8Array()
 }
 
-// --- M6.4 主题 ----------------------------------------------------------
-
-async function toggleTheme() {
-  // 快速在「当前浅/深」命名主题间切换；完整列表在设置里。
-  const cur = settings.theme
-  const lightIds = ['xuan', 'snow', 'mist', 'lilac', 'rouge', 'celadon', 'letter']
-  const darkIds = ['mo', 'sea', 'rime', 'dusk', 'pine', 'lacquer', 'lamplight']
-  const isDark = document.documentElement.dataset.theme === 'dark'
-  if (cur === 'auto') {
-    settings.theme = isDark ? 'xuan' : 'mo'
-  } else if (isDark) {
-    const i = darkIds.indexOf(cur)
-    settings.theme = i >= 0 ? darkIds[(i + 1) % darkIds.length]! : 'mo'
-  } else {
-    const i = lightIds.indexOf(cur)
-    settings.theme = i >= 0 ? lightIds[(i + 1) % lightIds.length]! : 'xuan'
-  }
-  applySettings()
-  await invoke('save_settings', { settings })
-  renderStats(`主题：${themeLabel(settings.theme)}`)
-}
-
 // --- M6.5 设置 ----------------------------------------------------------
 
 const uploadPanel = createUploadPanel()
@@ -4785,15 +4742,6 @@ const settingsPanel = createSettingsPage({
     prefs = { ...p }
     savePrefs()
     applyPrefs()
-  },
-  onThemePreview: (theme) => {
-    settings.theme = theme
-    applySettings()
-  },
-  onCodeThemePreview: (codeTheme) => {
-    settings.code_theme = codeTheme
-    applySettings()
-    renderStats(`代码主题：${codeThemeLabel(codeTheme)}`)
   },
   onAbandon: (s, p, reading) => {
     const recent = settings.recent
@@ -4809,7 +4757,6 @@ const settingsPanel = createSettingsPage({
     }
     applySettings()
     applyPrefs()
-    void applyUserCss()
   },
   onEditorAction: (id) => {
     if (id === 'focus') toggleFocusMode()
@@ -4835,13 +4782,6 @@ const settingsPanel = createSettingsPage({
     const text = await invoke<string>('get_document_text', { tab: t.id })
     await applyDocumentText(t, tagsToFrontMatter(text, tags))
     renderStats('已写入文件开头，可以撤销')
-  },
-  onPickUserCss: async () => {
-    const path = await invoke<string | null>('pick_user_css')
-    if (!path) return null
-    settings.user_css = path
-    await applyUserCss()
-    return path
   },
   onSetDocTags: async (tags) => {
     if (!docPath) {
@@ -4936,8 +4876,8 @@ const baseCommands: CommandItem[] = [
   { id: 'footnote', group: '段落', label: '插入脚注', run: () => void insertFootnote() },
   { id: 'toc', group: '段落', label: '插入目录', run: () => void insertToc() },
   { id: 'check-update', group: '帮助', label: '检查更新', run: () => void checkUpdates(true) },
-  { id: 'mode', group: '视图', label: '显示 / 隐藏侧边栏', hint: shortcutLabel('CmdOrCtrl+Shift+M'), run: toggleSidebar },
-  { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.navEl.focus() } },
+  { id: 'mode', group: '视图', label: '显示 / 隐藏书架', hint: shortcutLabel('CmdOrCtrl+Shift+M'), run: toggleSidebar },
+  { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.el.focus() } },
   { id: 'new', group: '文件', label: '新建文档', hint: shortcutLabel('CmdOrCtrl+N'), run: () => void newDoc() },
   { id: 'open', group: '文件', label: '打开文档', hint: shortcutLabel('CmdOrCtrl+O'), run: () => void doOpen() },
   { id: 'save', group: '文件', label: '保存', hint: shortcutLabel('CmdOrCtrl+S'), run: () => void doSave() },
@@ -4977,14 +4917,6 @@ const baseCommands: CommandItem[] = [
   { id: 'present', group: '视图', label: '演示模式', hint: 'F5', run: () => void openPresent() },
   { id: 'toggle-statusbar', group: '视图', label: '显示 / 隐藏状态栏', run: toggleStatusbar },
   { id: 'word-count', group: '视图', label: '字数统计', run: showWordCount },
-  { id: 'theme', group: '主题', label: '主题设置…', run: () => void openSettings('appearance') },
-  { id: 'code-theme', group: '主题', label: '代码主题设置…', run: () => void openSettings('appearance') },
-  ...CODE_THEMES.map((theme) => ({
-    id: `set-code-theme:${theme.id}`,
-    group: '主题',
-    label: `代码主题：${theme.zh}`,
-    run: () => void applyCodeThemeId(theme.id),
-  })),
   { id: 'read-only', group: '视图', label: '只读模式', run: () => void setReadOnly(!readOnly) },
   { id: 'fullscreen', group: '视图', label: '全屏', hint: 'F11', run: () => void toggleFullscreen() },
   { id: 'zoom-in', group: '视图', label: '放大', hint: shortcutLabel('CmdOrCtrl+='), run: () => void applyZoom(viewZoom + 0.1) },
@@ -5336,7 +5268,6 @@ async function saveSettings(s: Settings) {
   settings = s
   applySettings()
   await invoke('save_settings', { settings })
-  await applyUserCss()
   settingsPanel.close()
   requestAnimationFrame(() => v?.update())
   renderStats('设置已保存')
@@ -6383,27 +6314,6 @@ async function lookUpSelection(): Promise<void> {
     await invoke('lookup_text', { text: phrase })
   } catch (e) {
     renderStats(String(e).replace(/^Error:\s*/, ''))
-  }
-}
-
-async function applyUserCss(): Promise<void> {
-  const path = settings.user_css || ''
-  let style = document.getElementById('user-css') as HTMLStyleElement | null
-  if (!path) {
-    style?.remove()
-    return
-  }
-  try {
-    const css = await invoke<string>('read_user_css', { path })
-    if (!style) {
-      style = document.createElement('style')
-      style.id = 'user-css'
-      document.head.appendChild(style)
-    }
-    style.textContent = scopeUserCss(css)
-    v?.remeasure()
-  } catch (e) {
-    reportFailure(String(e).replace(/^Error:\s*/, ''))
   }
 }
 

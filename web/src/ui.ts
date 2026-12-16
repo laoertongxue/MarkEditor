@@ -5,9 +5,6 @@
  * 这样它可以脱离应用单独测（纯 DOM 操作）。
  */
 
-import { NAMED_THEMES } from './themes'
-import { CODE_THEMES } from './code-themes'
-
 /** 标签页的展示信息。 */
 export type TabInfo = {
   id: string
@@ -338,9 +335,6 @@ export function createOutlinePanel(onPick: (block: number) => void, onClose: () 
 
 /** 应用设置的形状（与 Rust 侧 `app/settings.rs` 的 `Settings` 对应）。 */
 export type Settings = {
-  theme: string
-  /** 代码高亮主题 id；auto = 跟随界面浅/深 */
-  code_theme: string
   font_size: number
   image_folder: string
   autosave_secs: number
@@ -369,8 +363,6 @@ export type Settings = {
   recent: string[]
   /** 笔记库目录。空 = 还没选。 */
   notes_root: string
-  /** 只作用于正文的用户 CSS 路径。 */
-  user_css: string
 }
 
 /** @deprecated 旧极简/详细模式；外壳已改为独立侧栏开关，仅作兼容读取。 */
@@ -414,10 +406,6 @@ export type SettingsPanelHandlers = {
   onSave: (s: Settings) => void
   getPrefs: () => SettingsPrefs
   onPrefsChange: (p: SettingsPrefs) => void
-  /** 点主题卡时即时预览。取消或 Esc 会回到打开设置前的值。 */
-  onThemePreview: (theme: string) => void
-  /** 代码高亮主题即时预览。 */
-  onCodeThemePreview: (codeTheme: string) => void
   /** 取消 / Esc / 关闭：丢掉这次修改，回到打开前。 */
   onAbandon: (s: Settings, prefs: SettingsPrefs, reading: ReadingView) => void
   /** 编辑器页上的写作视图。 */
@@ -437,7 +425,6 @@ export type SettingsPanelHandlers = {
   onGetDocTags: () => { path: string; title: string; tags: string[] } | null
   onSetDocTags: (tags: string[]) => void | Promise<void>
   onWriteFrontMatter: (tags: string[]) => void | Promise<void>
-  onPickUserCss: () => Promise<string | null>
   onGetReading: () => ReadingView
   onSetReading: (r: ReadingView) => void
 }
@@ -467,7 +454,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   const title = document.createElement('h1')
   title.textContent = '应用设置'
   const sub = document.createElement('p')
-  sub.textContent = '主题、字号和版心都在「外观」'
+  sub.textContent = '字号、版心、字体和栏宽都在「外观」'
   headText.appendChild(title)
   headText.appendChild(sub)
   const closeBtn = document.createElement('button')
@@ -494,44 +481,13 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   // 下面沿用现有表单控件，先挂到 staging，最后再按分区移动。
   const appPane = document.createElement('div')
 
-  // ---- 应用设置 / 外观 ----
-  const gAppearance = group('主题')
-  const cards = document.createElement('div')
-  cards.className = 'theme-cards theme-cards-named'
-  let theme = 'xuan'
-  const themeCards: { value: string; el: HTMLButtonElement }[] = []
-  const named: [string, string, string][] = [
-    ['auto', '跟随系统', ''],
-    ...NAMED_THEMES.map((t) => [t.id, t.zh, t.colors.paper] as [string, string, string]),
-  ]
-  for (const [value, label, swatch] of named) {
-    const card = document.createElement('button')
-    card.type = 'button'
-    card.className = 'theme-card'
-    card.dataset.theme = value
-    const prev = document.createElement('span')
-    prev.className = 'prev'
-    if (swatch) prev.style.background = swatch
-    for (let i = 0; i < 3; i++) prev.appendChild(document.createElement('i'))
-    const cap = document.createElement('span')
-    cap.className = 'cap'
-    cap.textContent = label
-    card.appendChild(prev)
-    card.appendChild(cap)
-    card.onclick = () => {
-      theme = value
-      paintTheme()
-      h.onThemePreview(value)
-    }
-    cards.appendChild(card)
-    themeCards.push({ value, el: card })
-  }
-  gAppearance.appendChild(cards)
+  // ---- 应用设置 / 外观：只保留阅读排版（配色固定，跟 ivyNote 一致）----
+  const gAppearance = group('阅读排版')
   const readBox = document.createElement('div')
   readBox.id = 'reading-in-appearance'
   const readNote = document.createElement('p')
   readNote.className = 'settings-note'
-  readNote.textContent = '上面的主题留在这台电脑。下面只改当前这篇，马上生效，不跟主题一起保存。'
+  readNote.textContent = '只改当前这篇，马上生效，不跟应用设置一起保存。配色固定使用浅色。'
   const fontSeg = document.createElement('div')
   fontSeg.className = 'reading-font-seg'
   const fontButtons: { value: number; el: HTMLButtonElement }[] = []
@@ -617,47 +573,6 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   readBox.append(readNote, faceSel, fontSeg, lhSel, gapSel, widthSel)
   gAppearance.appendChild(readBox)
   appPane.appendChild(gAppearance)
-
-  // ---- 应用设置 / 代码主题 ----
-  const gCode = group('代码高亮')
-  const codeCards = document.createElement('div')
-  codeCards.className = 'code-theme-cards'
-  let codeTheme = 'auto'
-  const codeThemeCards: { value: string; el: HTMLButtonElement }[] = []
-  for (const theme of CODE_THEMES) {
-    const value = theme.id
-    const label = theme.zh
-    const swatches = theme.colors
-      ? [theme.colors.keyword, theme.colors.string, theme.colors.function]
-      : ['#6e7781', '#cf222e', '#0550ae']
-    const card = document.createElement('button')
-    card.type = 'button'
-    card.className = 'code-theme-card'
-    card.dataset.codeTheme = value
-    const prev = document.createElement('span')
-    prev.className = 'prev'
-    for (const c of swatches) {
-      const i = document.createElement('i')
-      i.style.background = c
-      prev.appendChild(i)
-    }
-    const cap = document.createElement('span')
-    cap.className = 'cap'
-    cap.textContent = label
-    card.appendChild(prev)
-    card.appendChild(cap)
-    card.onclick = () => {
-      codeTheme = value
-      paintCodeTheme()
-      h.onCodeThemePreview(value)
-    }
-    codeCards.appendChild(card)
-    codeThemeCards.push({ value, el: card })
-  }
-  gCode.appendChild(codeCards)
-  const codeHint = hintEl('只影响围栏代码块的着色；语法分类由内置高亮引擎负责。')
-  gCode.appendChild(codeHint)
-  appPane.appendChild(gCode)
 
   // ---- 通用 ----
   const gGeneral = group('启动与保存')
@@ -767,7 +682,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     prefs.showSidebar = v
     h.onPrefsChange(prefs)
   })
-  gWorkspace.appendChild(rowEl('显示侧边栏', hintEl('左侧两栏：笔记导航 + 列表；关闭即简洁模式，只留正文。大纲在右侧浮层，用顶栏的列表按钮打开。'), sidebarSwitch))
+  gWorkspace.appendChild(rowEl('显示书架', hintEl('左侧笔记树；关闭即简洁模式，只留正文。大纲在右侧停靠栏，用编辑器右上角的大纲图标打开。'), sidebarSwitch))
   const statusbarSwitch = switchEl(() => prefs.showStatusbar, (v) => {
     prefs.showStatusbar = v
     h.onPrefsChange(prefs)
@@ -1098,7 +1013,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   // ---- 分区导航（对齐 Inkora：通用 / 外观 / 编辑器 / 图像 / 文件 / 导出）----
   const categories: { id: string; label: string; hint: string; items: HTMLElement[] }[] = [
     { id: 'general', label: '通用', hint: '启动、自动保存、标签', items: [gGeneral, gDocTags] },
-    { id: 'appearance', label: '外观', hint: '主题、字号、版心、侧栏', items: [gAppearance, gCode, gWorkspace] },
+    { id: 'appearance', label: '外观', hint: '字号、版心、栏宽', items: [gAppearance, gWorkspace] },
     { id: 'editor', label: '编辑器', hint: '拼写检查', items: [gEditor] },
     { id: 'images', label: '图像', hint: '本地图片、云端图床', items: [gImages, gS3] },
     { id: 'files', label: '文件', hint: '笔记库、对象存储、本机版本', items: [gVault, syncDetails, gHistory] },
@@ -1229,7 +1144,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   el.addEventListener('change', markDirty)
   el.addEventListener('click', (e) => {
     const target = e.target as HTMLElement
-    if (target.closest('.switch, .theme-card')) markDirty()
+    if (target.closest('.switch')) markDirty()
   })
 
   function group(labelText: string): HTMLElement {
@@ -1317,14 +1232,6 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     paintSwitch(b, get())
   }
     return b
-  }
-
-  function paintTheme(): void {
-    for (const c of themeCards) c.el.classList.toggle('on', c.value === theme)
-  }
-
-  function paintCodeTheme(): void {
-    for (const c of codeThemeCards) c.el.classList.toggle('on', c.value === codeTheme)
   }
 
   function paintSwitch(b: HTMLButtonElement, on: boolean): void {
@@ -1420,17 +1327,15 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   }
 
   function resetApp(): void {
-    theme = 'light'
-    codeTheme = 'auto'
     prefs = {
       mode: 'detailed',
       colWidth: 744,
       spellcheck: false,
       autoUpload: true,
-      showOutline: false,
+      showOutline: true,
       showSidebar: true,
       sidebarTab: 'files',
-      sidebarWidth: 224,
+      sidebarWidth: 280,
       exportFormat: 'html',
       startup: 'last',
       recordRecent: true,
@@ -1458,57 +1363,19 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     syncAccess.input.value = ''
     syncSecret.input.value = ''
     syncResult.textContent = ''
-    paintTheme()
-    paintCodeTheme()
     paintPrefs()
     paintS3State()
     paintSyncState()
-    h.onThemePreview(theme)
-    h.onCodeThemePreview(codeTheme)
     h.onPrefsChange(prefs)
   }
 
   let notesRoot = ''
-  let userCssPath = ''
-  const cssLabel = document.createElement('span')
-  cssLabel.className = 'settings-path'
-  cssLabel.textContent = '未使用'
-  const cssPick = document.createElement('button')
-  cssPick.type = 'button'
-  cssPick.className = 'settings-inline-action'
-  cssPick.textContent = '选择样式文件…'
-  cssPick.onclick = () => {
-    void h.onPickUserCss().then((p) => {
-      if (!p) return
-      userCssPath = p
-      cssLabel.textContent = p
-      markDirty()
-    })
-  }
-  const cssOff = document.createElement('button')
-  cssOff.type = 'button'
-  cssOff.className = 'settings-inline-action'
-  cssOff.textContent = '停用'
-  cssOff.onclick = () => {
-    userCssPath = ''
-    cssLabel.textContent = '未使用'
-    markDirty()
-  }
-  const cssCtl = document.createElement('span')
-  cssCtl.className = 'settings-path-ctl'
-  cssCtl.appendChild(cssLabel)
-  cssCtl.appendChild(cssPick)
-  cssCtl.appendChild(cssOff)
-  gAppearance.appendChild(rowEl('正文样式', hintEl('只作用正文。本地 @import 会展开，网络地址会被拒绝。body 和 #write 会改写成正文。'), cssCtl))
 
   function collect(): Settings {
     return {
-      theme,
-      code_theme: codeTheme,
       font_size: defaultFontSize,
       image_folder: imgFolder.value.trim(),
       autosave_secs: Number(autosave.value) || 0,
-      user_css: userCssPath,
       history_limit: Number(historyLimit.value) || 100,
       history_days: Number(historyDays.value) || 0,
       s3: readS3(),
@@ -1564,8 +1431,6 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
         reading: JSON.parse(JSON.stringify(h.onGetReading())) as ReadingView,
       }
       if (category) activeCategory = category
-      theme = s.theme || 'light'
-      codeTheme = s.code_theme || 'auto'
       defaultFontSize = s.font_size > 0 ? s.font_size : 16.5
       prefs = { ...h.getPrefs() }
       imgFolder.value = s.image_folder ?? ''
@@ -1587,8 +1452,6 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       secretInFile = !!s.sync?.secret_in_file
       secretFileNote.hidden = !secretInFile
       syncSecret.input.placeholder = secretInFile ? '已写在本机设置文件' : '已保存在系统钥匙串时留空'
-      userCssPath = s.user_css ?? ''
-      cssLabel.textContent = userCssPath || '未使用'
       syncRoot.input.value = s.sync?.root ?? ''
       syncEndpoint.input.value = s.sync?.endpoint ?? ''
       syncBucket.input.value = s.sync?.bucket ?? ''
@@ -1600,8 +1463,6 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       syncResult.className = 'settings-test-result'
       notesRoot = s.notes_root ?? ''
       notesRootLabel.textContent = notesRoot || '还没选择。选一个文件夹后，侧栏会显示里面的笔记。'
-      paintTheme()
-      paintCodeTheme()
       paintPrefs()
       paintS3State()
       paintSyncState()
@@ -1889,7 +1750,7 @@ export function createExportPanel(onPick: (kind: 'html' | 'pdf' | 'png' | 'docx'
   box.appendChild(title)
   const desc = document.createElement('div')
   desc.className = 'settings-sub'
-  desc.textContent = '导出 PDF 会写成文件，并带上当前主题、标题和目录。打印仍走系统对话框。'
+  desc.textContent = '导出 PDF 会写成文件，并带上当前配色、标题和目录。打印仍走系统对话框。'
   box.appendChild(desc)
   const actions = document.createElement('div')
   actions.className = 'settings-actions'

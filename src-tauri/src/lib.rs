@@ -1026,45 +1026,6 @@ fn search_notes(query: String, limit: Option<usize>) -> Vec<app::search::VaultHi
     )
 }
 
-fn read_css_file(path: &std::path::Path, depth: usize) -> Result<String, String> {
-    if depth > 4 {
-        return Err("样式引用太深".into());
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("读样式失败：{e}"))?;
-    if text.len() > 200_000 {
-        return Err("样式文件太大".into());
-    }
-    let mut out = String::new();
-    for line in text.lines() {
-        let t = line.trim();
-        let lower = t.to_ascii_lowercase();
-        if lower.starts_with("@import") {
-            if lower.contains("http://") || lower.contains("https://") {
-                return Err("不能引用网络样式".into());
-            }
-            let rel = t
-                .split(['"', '\''])
-                .nth(1)
-                .ok_or_else(|| "认不出 @import 的文件".to_string())?;
-            let next = path.parent().unwrap_or(std::path::Path::new(".")).join(rel);
-            out.push_str(&read_css_file(&next, depth + 1)?);
-            out.push('\n');
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    Ok(out)
-}
-
-#[tauri::command]
-fn read_user_css(path: String) -> Result<String, String> {
-    if path.is_empty() {
-        return Ok(String::new());
-    }
-    read_css_file(std::path::Path::new(&path), 0)
-}
-
 /// 当前稿子所在文件夹里的 Markdown。没打开文件时用笔记库目录。
 #[tauri::command]
 fn list_folder_notes(state: tauri::State<AppState>, folder: String) -> Result<Vec<app::notes::NoteCard>, String> {
@@ -1122,20 +1083,6 @@ fn download_update(url: String) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(&dest).spawn();
     Ok(dest.to_string_lossy().into_owned())
-}
-
-#[tauri::command]
-async fn pick_user_css(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let Some(file) = app
-        .dialog()
-        .file()
-        .add_filter("CSS", &["css"])
-        .blocking_pick_file()
-    else {
-        return Ok(None);
-    };
-    let path = file.into_path().map_err(|e| e.to_string())?;
-    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -1380,7 +1327,7 @@ const MENU: &[MenuGroup] = &[
     (
         "视图",
         &[
-            ("sidebar", "显示 / 隐藏侧边栏", None),
+            ("sidebar", "显示 / 隐藏书架", None),
             ("library", "笔记库", None),
             ("outline", "大纲", Some("CmdOrCtrl+Shift+O")),
             ("", "", None),
@@ -1406,13 +1353,6 @@ const MENU: &[MenuGroup] = &[
         ],
     ),
     (
-        "主题",
-        &[
-            ("theme", "主题设置…", None),
-            ("code-theme", "代码主题…", None),
-        ],
-    ),
-    (
         "帮助",
         &[
             ("command-palette", "命令面板…", Some("CmdOrCtrl+Shift+P")),
@@ -1434,20 +1374,6 @@ fn reveal_label() -> &'static str {
     } else {
         "在访达中显示"
     }
-}
-
-fn code_theme_labels() -> Vec<(String, String)> {
-    #[derive(serde::Deserialize)]
-    struct Item {
-        id: String,
-        zh: String,
-    }
-    let raw = include_str!("../../web/src/code-themes-data.json");
-    serde_json::from_str::<Vec<Item>>(raw)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| (i.id, i.zh))
-        .collect()
 }
 
 fn recent_menu<R: tauri::Runtime>(
@@ -1506,8 +1432,6 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
         bar = bar.item(&app_menu);
     }
 
-    let code_themes = code_theme_labels();
-
     for (title, items) in MENU {
         let mut group = SubmenuBuilder::new(app, *title);
         for (id, label, accel) in *items {
@@ -1541,14 +1465,6 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
                     group
                 }
             };
-        }
-        if *title == "主题" {
-            let mut code_sub = SubmenuBuilder::new(app, "切换代码主题");
-            for (id, label) in &code_themes {
-                let item = MenuItemBuilder::with_id(format!("set-code-theme:{id}"), label).build(app)?;
-                code_sub = code_sub.item(&item);
-            }
-            group = group.item(&code_sub.build()?);
         }
         bar = bar.item(&group.build()?);
     }
@@ -1664,8 +1580,6 @@ pub fn run() {
             list_untitled_drafts,
             delete_draft,
             search_notes,
-            read_user_css,
-            pick_user_css,
             list_folder_notes,
             app_arch,
             download_update,

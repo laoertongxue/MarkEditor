@@ -165,15 +165,15 @@ function estimateBase(b: BlockMeta, charsPerLine: number): number {
   const visual = Math.max(b.lines, Math.ceil(b.chars / charsPerLine), 1)
   switch (b.kind) {
     case KIND.H1:
-      return 43 + 24 // 32 × 1.32 + margin-bottom
+      return 34 * 1.3 + 22 + 2 // 34 × 1.3 + margin-top + margin-bottom（首块 40px 略低估，挂载后重量）
     case KIND.H2:
-      return 30 + 22 + 12 // 21 × 1.4 + margin-top + margin-bottom
+      return 26 * 1.35 + 26 + 14 // 26 × 1.35 + margin-top + margin-bottom
     case KIND.H3:
-      return 27 + 18 + 10 // 18 × 1.45 + margin-top + margin-bottom
+      return 19 * 1.4 + 20 + 10 // 19 × 1.4 + margin-top + margin-bottom
     case KIND.H4:
       return Math.round(LINE_H) + GAP
     case KIND.CODE:
-      return b.lines * CODE_LINE_H + 32 + 22 // 30 = padding 15×2，2 = border；22 = margin-bottom
+      return b.lines * CODE_LINE_H + 30 + 22 // 30 = padding 15×2；22 = margin-bottom
     case KIND.HTML:
       return visual * LINE_H + GAP
     case KIND.LIST:

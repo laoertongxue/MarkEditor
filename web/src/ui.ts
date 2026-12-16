@@ -20,43 +20,73 @@ export function renderTabs(
   curId: string,
   onSelect: (id: string) => void,
   onClose: (id: string) => void,
-  onNew: () => void,
 ): void {
+  const hadFocus = host.contains(document.activeElement)
   host.textContent = ''
-  for (const t of tabs) {
+  tabs.forEach((t, idx) => {
     const el = document.createElement('div')
     el.className = 'tab' + (t.id === curId ? ' cur' : '')
     el.dataset.tab = t.id
     el.title = t.title + (t.dirty ? ' · 有未保存的修改' : '')
+
+    const main = document.createElement('button')
+    main.type = 'button'
+    main.className = 'tab-main'
+    main.setAttribute('role', 'tab')
+    main.setAttribute('aria-selected', t.id === curId ? 'true' : 'false')
+    main.tabIndex = t.id === curId ? 0 : -1
     const name = document.createElement('span')
     name.className = 'tab-name'
     name.textContent = t.title
-    const x = document.createElement('span')
-    x.className = 'tab-x'
-    x.textContent = '×'
-    x.title = '关闭'
-    x.onclick = (e) => {
-      e.stopPropagation()
-      onClose(t.id)
-    }
-    el.onclick = () => onSelect(t.id)
-    el.appendChild(name)
+    main.appendChild(name)
     if (t.dirty) {
       const dot = document.createElement('span')
       dot.className = 'tab-dot'
       dot.title = '有未保存的修改'
-      el.appendChild(dot)
+      dot.setAttribute('aria-hidden', 'true')
+      main.appendChild(dot)
     }
+    main.onclick = () => onSelect(t.id)
+    main.onkeydown = (e) => {
+      const n = tabs.length
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+        e.preventDefault()
+        if (!n) return
+        let next = idx
+        if (e.key === 'ArrowRight') next = (idx + 1) % n
+        else if (e.key === 'ArrowLeft') next = (idx - 1 + n) % n
+        else if (e.key === 'Home') next = 0
+        else next = n - 1
+        onSelect(tabs[next]!.id)
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        onSelect(t.id)
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault()
+        onClose(t.id)
+      }
+    }
+
+    const x = document.createElement('button')
+    x.type = 'button'
+    x.className = 'tab-x'
+    x.textContent = '×'
+    x.title = '关闭'
+    x.tabIndex = -1
+    x.setAttribute('aria-label', `关闭 ${t.title}`)
+    x.onclick = (e) => {
+      e.stopPropagation()
+      onClose(t.id)
+    }
+    el.appendChild(main)
     el.appendChild(x)
     host.appendChild(el)
+  })
+  // 键盘/点击切换后标签 DOM 会重绘：把焦点交还当前标签，避免掉回 body。
+  if (hadFocus) {
+    const cur = host.querySelector<HTMLElement>('.tab.cur .tab-main') ?? host.querySelector<HTMLElement>('.tab-main')
+    cur?.focus({ preventScroll: true })
   }
-  // 「+」按钮：新建文档
-  const add = document.createElement('div')
-  add.className = 'tab-add'
-  add.textContent = '+'
-  add.title = '新建文档'
-  add.onclick = () => onNew()
-  host.appendChild(add)
 }
 
 /** 查找替换面板的回调。 */
@@ -460,8 +490,9 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   const closeBtn = document.createElement('button')
   closeBtn.className = 'settings-page-close'
   closeBtn.type = 'button'
-  closeBtn.textContent = '完成'
-  closeBtn.title = '保存并关闭 (Esc)'
+  closeBtn.textContent = '关闭'
+  closeBtn.title = '放弃本次修改并关闭 (Esc)'
+  closeBtn.setAttribute('aria-label', '关闭设置（不保存）')
   closeBtn.onclick = () => abandon()
   head.appendChild(headText)
   head.appendChild(closeBtn)
@@ -598,7 +629,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     o.textContent = secs === 0 ? '关闭' : `${secs} 秒`
     autosave.appendChild(o)
   }
-  gGeneral.appendChild(rowEl('自动保存', hintEl('从最后一次编辑算起。没有路径的新文档不会弹出另存为。'), autosave))
+  gGeneral.appendChild(rowEl('自动保存', hintEl('每 N 秒按周期自动保存；连续打字也会写入，不会一直等停笔。没有路径的新文档不会弹出另存为。'), autosave))
   const recordRecent = switchEl(() => prefs.recordRecent, (v) => {
     prefs.recordRecent = v
     h.onPrefsChange(prefs)

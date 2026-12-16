@@ -10,7 +10,7 @@
   --md-line-h: calc(var(--md-font-size) * 1.8);
   --md-code-size: 13.5px;
   --md-code-line-h: calc(var(--md-code-size) * 1.72);
-  --md-gap: 20px;
+  --md-gap: 18px;
   --md-col-w: 744px;
   --md-font: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   --md-serif: "Songti SC", "Source Han Serif SC", "Noto Serif SC", "Palatino Linotype", serif;
@@ -25,7 +25,7 @@
   --paper: #ffffff;
   --fg: #1d1f20;
   --fg-dim: #54595e;
-  --fg-faint: #8b9094;
+  --fg-faint: #6b7176;
   --border: #e6e8ea;
   --border-soft: #eef0f2;
   --accent: #2a7a55;
@@ -4960,7 +4960,7 @@ html[data-sidebar='0'] #sidebar { display: none !important; }
 #shelf-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 8px 6px 16px; }
 .shelf-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .brand-name { font-family: Georgia, "Times New Roman", "Songti SC", serif; font-size: 21px; font-weight: 700; letter-spacing: -0.01em; color: var(--fg); line-height: 1; }
-.brand-ver { font-family: var(--md-mono); font-size: 9.5px; color: #5c7a5f; background: #e9efe4; border-radius: 5px; padding: 2px 5px; line-height: 1.3; white-space: nowrap; }
+.brand-ver { font-family: var(--md-mono); font-size: 11px; color: var(--accent); background: var(--accent-soft); border-radius: 5px; padding: 2px 6px; line-height: 1.3; white-space: nowrap; }
 .brand-ver:empty { display: none; }
 .shelf-actions { display: flex; align-items: center; gap: 1px; flex: none; }
 .shelf-actions .icon-btn { width: 28px; height: 28px; border-radius: 8px; color: var(--fg-dim); }
@@ -4981,7 +4981,7 @@ html[data-sidebar='0'] #sidebar { display: none !important; }
 .tree-chev { width: 11px !important; height: 11px !important; color: var(--fg-faint); transition: transform 0.12s ease; }
 .tree-row.open .tree-chev { transform: rotate(90deg); }
 .tree-cat .tree-ico svg:last-child, .tree-folder .tree-ico svg:last-child, .tree-tag .tree-ico svg:last-child { color: var(--accent); }
-.tree-note .tree-ico { color: #a2a7ac; }
+.tree-note .tree-ico { color: #7a8187; }
 .tree-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-count { font-style: normal; font-size: 11px; color: var(--fg-faint); font-weight: 400; }
 .tree-star { display: inline-flex; color: var(--gold); flex: none; }
@@ -5008,14 +5008,18 @@ html[data-sidebar='0'] #sidebar { display: none !important; }
 /* --- 编辑器顶部 --- */
 #mainpane { background: var(--bg); }
 #topbar { height: 48px; padding: 10px 16px 2px; gap: 8px; background: var(--bg); }
-#tabs { max-width: none; flex: 1; gap: 2px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+#tabs { max-width: none; flex: 1; min-width: 0; gap: 2px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 #tabs::-webkit-scrollbar { display: none; }
-.tab { height: 30px; padding: 0 9px; border-radius: 8px; font-size: 13px; color: var(--fg-dim); gap: 6px; }
+.tab { display: flex; align-items: center; flex: none; max-width: 180px; min-width: 0; height: 30px; padding: 0; gap: 0; border-radius: 8px; font-size: 13px; color: var(--fg-dim); background: transparent; box-shadow: none; }
 .tab:hover { color: var(--fg); background: var(--pill-hover); }
 .tab.cur { background: var(--tab-active); color: var(--fg); font-weight: 600; box-shadow: none; }
-.tab.cur .tab-x { opacity: 0.45; }
-.tab-x:hover { color: var(--fg); }
-.tab-add { width: 28px; height: 28px; border: 0; border-radius: 8px; color: var(--fg-faint); font-size: 17px; margin-left: 2px; }
+.tab-main { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; height: 28px; padding: 0 5px 0 9px; border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit; font-weight: inherit; cursor: pointer; text-align: left; }
+.tab-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tab-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-x { flex: none; width: 22px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 14px; line-height: 1; cursor: pointer; opacity: 0; }
+.tab:hover .tab-x, .tab.cur .tab-x { opacity: 0.55; }
+.tab-x:hover, .tab-x:focus-visible { opacity: 1; color: var(--fg); background: var(--pill); }
+.tab-add { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 8px; background: transparent; color: var(--fg-faint); font-size: 17px; line-height: 1; margin-left: 0; cursor: pointer; }
 .tab-add:hover { background: var(--pill-hover); border: 0; color: var(--fg); }
 #docbar { min-height: 36px; padding: 2px 16px 8px 20px; gap: 12px; background: var(--bg); }
 #crumb { font-size: 12.5px; color: var(--fg-faint); }
@@ -5104,30 +5108,28 @@ html[data-printing='1'] #sidebar { display: none !important; }
   .brand-name { font-size: 19px; }
 }
 
-/* --- 任务列表：去掉圆点，对齐 ivyNote 的绿色勾选框 --- */
-#content ul:has(input[type='checkbox']) { list-style: none; padding-left: 0; }
-#content li:has(> input[type='checkbox']) { list-style: none; display: flex; align-items: baseline; gap: 8px; margin: 8px 0; }
-#content li:has(> input[type='checkbox']) input[type='checkbox'] { width: 15px; height: 15px; flex: none; margin: 0; accent-color: var(--accent); transform: translateY(2px); }
-#content li:has(> input[type='checkbox']:checked) { color: var(--fg-dim); }
-
-
-/* --- 任务列表：ivyNote 同款绿色勾选框 --- */
-#content li:has(> input[type='checkbox']) input[type='checkbox'] {
+/* --- 任务列表：勾选框绝对定位，li 保持正常块流（嵌套子列表/多段不横排） --- */
+#content ul:has(> li > input[type='checkbox']) { list-style: none; padding-left: 0; }
+#content li:has(> input[type='checkbox']) { list-style: none; position: relative; margin: 2px 0; padding-left: 23px; }
+#content li:has(> input[type='checkbox']) > input[type='checkbox'] {
   appearance: none;
   -webkit-appearance: none;
+  position: absolute;
+  left: 0;
+  top: calc((var(--md-line-h) - 15px) / 2);
   width: 15px;
   height: 15px;
+  margin: 0;
   border: 1.5px solid #c5cbd0;
   border-radius: 4px;
   background: #fff;
-  position: relative;
   cursor: pointer;
 }
-#content li:has(> input[type='checkbox']) input[type='checkbox']:checked {
+#content li:has(> input[type='checkbox']) > input[type='checkbox']:checked {
   background: var(--accent);
   border-color: var(--accent);
 }
-#content li:has(> input[type='checkbox']) input[type='checkbox']:checked::after {
+#content li:has(> input[type='checkbox']) > input[type='checkbox']:checked::after {
   content: '';
   position: absolute;
   left: 4px;
@@ -5138,6 +5140,8 @@ html[data-printing='1'] #sidebar { display: none !important; }
   border-width: 0 1.8px 1.8px 0;
   transform: rotate(45deg);
 }
+#content li:has(> input[type='checkbox']:checked) { color: var(--fg-dim); }
+#content li > input[type='checkbox']:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* --- 禅模式：新外壳里连面包屑/动作行一起收起 --- */
 html[data-zen='1'] #docbar { display: none !important; }
@@ -5155,4 +5159,24 @@ button.status-chip[aria-pressed='true'] {
 button.status-chip[aria-pressed='true']::before {
   background: var(--accent);
   box-shadow: none;
+}
+
+
+/* --- 欢迎页未保存草稿行：保留打开，另给丢弃入口 --- */
+.welcome-recent-row { display: flex; align-items: center; gap: 6px; }
+.welcome-recent-row > button:first-child { flex: 1; min-width: 0; text-align: left; }
+.welcome-recent .welcome-recent-del { flex: none; width: 26px; height: 26px; padding: 0; border-radius: 7px; text-align: center; color: var(--fg-faint); font-size: 15px; line-height: 1; }
+.welcome-recent .welcome-recent-del:hover { color: var(--danger); background: var(--pill-hover); }
+
+/* --- 窄窗断点（P1-22）：先保正文可写；<=900 收起停靠大纲并收窄书架，<=1100 大纲收窄 --- */
+@media (max-width: 1100px) {
+  #outline-panel { width: 200px; }
+}
+@media (max-width: 900px) {
+  #outline-panel { display: none !important; }
+  #sidebar { width: min(var(--sidebar-w, 280px), 236px); }
+  #sidebar-split { display: none; }
+  #docbar { padding-left: 14px; }
+  #statusbar .status-center { display: none; }
+  #welcome { overflow-y: auto; justify-content: flex-start; padding: 28px 18px; }
 }

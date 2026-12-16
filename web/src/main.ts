@@ -85,6 +85,9 @@ import { renderMath, runMathSelfTest } from './render-math'
 import { renderDiagrams, runDiagramSelfTest } from './render-diagram'
 import { elementToPng, elementToPngPages, makeExportStage, printHtml, runExportSelfTest } from './exporter'
 import { createLibrary, type NoteCard } from './library'
+import { draftKeyFor, draftKeyForPath } from './draft-key'
+import { planCadence } from './save-cadence'
+import { prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
 import {
   createCommandPalette,
@@ -216,6 +219,8 @@ type Tab = {
   reading: ReadingView
   /** 恢复了历史版本或草稿，还没写入文件。 */
   restoredPending?: boolean
+  /** 从旧未命名草稿恢复：沿用原草稿键，避免新 tab id 覆盖另一份草稿。 */
+  draftKeyOverride?: string
   /** 切走时的滚动位置。新标签是 0。 */
   scrollY?: number
 }
@@ -729,10 +734,34 @@ async function main() {
 
   const pending = await invoke<string[]>('take_pending_paths')
   // 外部打开请求优先；HMR/刷新用 sessionStorage；冷启动按「通用 → 启动」。
-  const path =
-    pending[0] ??
-    sessionStorage.getItem('md-path') ??
-    (prefs.startup === 'last' ? settings.recent[0] ?? null : null)
+  // 「恢复上次打开」必须走 claim_recent：Rust open_document 只接受本次授权过的路径。
+  const startupSource = resolveStartupSource(
+    pending,
+    sessionStorage.getItem('md-path'),
+    prefs.startup,
+    settings.recent,
+  )
+  let path: string | null = null
+  if (startupSource.kind === 'path') path = startupSource.path
+  else if (startupSource.kind === 'recent') {
+    try {
+      path = await invoke<string | null>('claim_recent', { index: startupSource.index })
+    } catch {
+      path = null
+    }
+  }
+  // sessionStorage 的路径重启后也补一次授权：若它仍在 recent 里，claim_recent 会重新 grant。
+  if (path && startupSource.kind === 'path' && !pending[0]) {
+    const recentIndex = settings.recent.indexOf(path)
+    if (recentIndex >= 0) {
+      try {
+        const granted = await invoke<string | null>('claim_recent', { index: recentIndex })
+        if (granted) path = granted
+      } catch {
+        /* 保留原路径再试 openDoc */
+      }
+    }
+  }
 
   const t0 = performance.now()
   v = new Virtualizer(
@@ -742,7 +771,11 @@ async function main() {
     (from, count) => fetchBlocks(from, count),
     (el, i) => {
       // 专注模式：重挂当下就标 .focus，避免先以 0.3 透明度上屏再闪亮。
-      if (focusMode && !wholeDoc && i === activeBlock) el.classList.add('focus')
+      // 启动/刚打开文档时 activeBlock 可能还是 -1：以视口块作为当前块。
+      if (focusMode && !wholeDoc) {
+        const want = activeBlock >= 0 ? activeBlock : (v?.viewportBlock() ?? -1)
+        if (i === want) el.classList.add('focus')
+      }
       // 前端渲染的重元素（KaTeX / mermaid / 本地图片）：块挂上之后才处理。
       void (async () => {
         const h0 = el.offsetHeight
@@ -773,6 +806,15 @@ async function main() {
       })()
     },
   )
+  // 分栏/书架/大纲切换会改 #scroller 宽度：宽度变了必须重标 charsPerLine 并重估整篇。
+  let lastScrollerWidth = scroller.clientWidth
+  new ResizeObserver(() => {
+    const w = scroller.clientWidth
+    if (w !== lastScrollerWidth) {
+      lastScrollerWidth = w
+      relayoutSoon(40)
+    }
+  }).observe(scroller)
   // 调试钩子：调估算器时用 CDP 直接对账"估算 vs 真实"。
   ;(window as unknown as { __md: Virtualizer }).__md = v
   // 调试钩子：Rust 的每个命令都要带 tab id，验收脚本要拿它。
@@ -1143,7 +1185,9 @@ async function gotoTab(id: string): Promise<void> {
   updateDocStats()
   library.setActive(docPath)
   updateCrumb()
+  void refreshLibrary()
   void refreshOutline()
+  applyFocusMark()
   if (prefs.showSidebar && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
   if (srcModeOn) {
     srcRaw = await invoke<string>('get_document_text', { tab: id })
@@ -1177,6 +1221,8 @@ async function closeTab(id: string): Promise<boolean> {
     if (choice === 'save') {
       const ok = await saveTab(t)
       if (!ok) return false
+    } else if (choice === 'discard') {
+      void invoke('delete_draft', { key: draftKeyFor(t) }).catch(() => undefined)
     }
   }
   await invoke('close_document', { tab: id })
@@ -1211,7 +1257,8 @@ async function saveTab(t: Tab): Promise<boolean> {
       t.restoredPending = false
       updateTitle()
     }
-    void invoke('delete_draft', { key: draftKey(t) }).catch(() => undefined)
+    void invoke('delete_draft', { key: draftKeyFor(t) }).catch(() => undefined)
+    armSaveCadence()
     if (out.scrubbed) await resyncAfterScrub(t)
     renderTabBar()
     void refreshLibrary()
@@ -1288,6 +1335,8 @@ async function onCloseRequested() {
       if (choice === 'save') {
         const ok = await saveTab(t)
         if (!ok) return
+      } else if (choice === 'discard') {
+        void invoke('delete_draft', { key: draftKeyFor(t) }).catch(() => undefined)
       }
     }
     await invoke('close_main_window')
@@ -1768,7 +1817,6 @@ function renderTabBar() {
     curId,
     (id) => void gotoTab(id),
     (id) => void closeTab(id),
-    () => void newDoc(),
   )
   updateDirtyUI()
 }
@@ -1792,33 +1840,52 @@ let autosaveSecs = 0
  * 上限 3600 秒：Rust 侧 `Settings::sanitize` 也钳到 3600，两边口径一致。
  */
 function applyAutosave() {
-  const secs = Math.min(3600, Math.max(0, Math.floor(settings.autosave_secs || 0)))
-  autosaveSecs = secs
-  clearTimeout(autosaveTimer)
-  autosaveTimer = 0
-  if (secs > 0) scheduleIdle()
+  autosaveSecs = Math.min(3600, Math.max(0, Math.floor(settings.autosave_secs || 0)))
+  armSaveCadence()
 }
 
-/** 从最后一次编辑起算。自动保存关闭时仍在 10 秒后写崩溃草稿，不写用户文件。 */
+let cadenceFirstDirtyAt = 0
+let cadenceLastDraftAt = 0
+let cadenceLastAutosaveAt = 0
+
+/** 任意编辑后调用：记首次变脏；后续按键只确保定时器在走，不重置周期间隔。 */
 function scheduleIdle() {
+  if (!tabs.some((t) => t.dirty)) return
+  if (cadenceFirstDirtyAt === 0) cadenceFirstDirtyAt = performance.now()
+  armSaveCadence()
+}
+
+function cadenceInput(dirty: boolean) {
+  return {
+    dirty,
+    composing: proxy.ime.isComposing,
+    firstDirtyAt: cadenceFirstDirtyAt,
+    lastDraftAt: cadenceLastDraftAt,
+    lastAutosaveAt: cadenceLastAutosaveAt,
+    autosaveSecs,
+  }
+}
+
+/** 按 planCadence 排下一次检查：草稿 10s 一写，自动保存每 N 秒一写；干净时清空起点。 */
+function armSaveCadence() {
   clearTimeout(autosaveTimer)
-  const secs = autosaveSecs > 0 ? autosaveSecs : 10
+  autosaveTimer = 0
+  const now = performance.now()
+  const dirty = tabs.some((t) => t.dirty)
+  if (!dirty) {
+    cadenceFirstDirtyAt = 0
+    cadenceLastDraftAt = 0
+    cadenceLastAutosaveAt = 0
+    return
+  }
+  if (cadenceFirstDirtyAt === 0) cadenceFirstDirtyAt = now
+  const plan = planCadence(now, cadenceInput(true))
+  if (plan.waitMs === null) return
+  const delay = plan.draft || plan.autosave ? 0 : Math.max(50, plan.waitMs)
   autosaveTimer = window.setTimeout(() => {
     autosaveTimer = 0
     void runIdle()
-  }, secs * 1000)
-}
-
-function draftKey(t: Tab): string {
-  if (t.path) {
-    let h = 2166136261
-    for (let i = 0; i < t.path.length; i++) {
-      h ^= t.path.charCodeAt(i)
-      h = Math.imul(h, 16777619)
-    }
-    return `p${(h >>> 0).toString(16)}`
-  }
-  return `untitled-${t.id.replace(/[^A-Za-z0-9]/g, '')}`
+  }, delay)
 }
 
 async function writeDrafts() {
@@ -1827,7 +1894,7 @@ async function writeDrafts() {
     try {
       const text = await invoke<string>('get_document_text', { tab: t.id })
       await invoke('write_draft', {
-        key: draftKey(t),
+        key: draftKeyFor(t),
         path: t.path,
         title: tabTitle(t),
         text,
@@ -1841,14 +1908,14 @@ async function writeDrafts() {
 async function maybeOfferDraft(t: Tab) {
   if (!t.path) return
   try {
-    const draft = await invoke<{ text: string; newer: boolean } | null>('read_draft', { key: draftKey(t) })
+    const draft = await invoke<{ text: string; newer: boolean } | null>('read_draft', { key: draftKeyFor(t) })
     if (!draft?.newer || draft.text === undefined) {
       offerAutosaveOnce()
       return
     }
     const current = await invoke<string>('get_document_text', { tab: t.id })
     if (current === draft.text) {
-      await invoke('delete_draft', { key: draftKey(t) })
+      await invoke('delete_draft', { key: draftKeyFor(t) })
       offerAutosaveOnce()
       return
     }
@@ -1861,14 +1928,24 @@ async function maybeOfferDraft(t: Tab) {
 }
 
 /** 关掉确认不删草稿。恢复或丢弃才删。 */
+/** 提示条挂编辑器顶栏下方（不能进横向 #workarea，否则会变成左侧一列）。 */
+function bannerHost(): HTMLElement {
+  return document.getElementById('mainpane') || document.body
+}
+function insertBanner(bar: HTMLElement): void {
+  const docbar = document.getElementById('docbar')
+  const host = bannerHost()
+  if (docbar && docbar.parentElement === host) host.insertBefore(bar, docbar.nextSibling)
+  else host.prepend(bar)
+}
+
 function showDraftBanner(t: Tab, text: string): void {
   document.getElementById('autosave-ask')?.remove()
   let bar = document.getElementById('draft-banner')
   if (!bar) {
     bar = document.createElement('div')
     bar.id = 'draft-banner'
-    const host = document.getElementById('workarea') || document.body
-    host.prepend(bar)
+    insertBanner(bar)
   }
   bar.replaceChildren()
   const msg = document.createElement('span')
@@ -1885,7 +1962,7 @@ function showDraftBanner(t: Tab, text: string): void {
       if (t.id !== curId) await gotoTab(t.id)
       await applyDocumentText(t, text)
       t.restoredPending = true
-      await invoke('delete_draft', { key: draftKey(t) })
+      await invoke('delete_draft', { key: draftKeyFor(t) })
     })()
   }
   const later = document.createElement('button')
@@ -1901,7 +1978,7 @@ function showDraftBanner(t: Tab, text: string): void {
   drop.onclick = () => {
     bar!.remove()
     offerAutosaveOnce()
-    void invoke('delete_draft', { key: draftKey(t) })
+    void invoke('delete_draft', { key: draftKeyFor(t) })
   }
   bar.append(title, msg, restore, later, drop)
 }
@@ -2005,7 +2082,15 @@ function scheduleMathBar() {
 }
 
 function showMathBar() {
-  document.querySelectorAll('.math-edit').forEach((n) => n.remove())
+  // 先收掉上一块的编辑框并把它被撑高的块重测，避免残留高度 / 压住下一块。
+  const oldBlocks = new Set<number>()
+  document.querySelectorAll<HTMLElement>('.math-edit').forEach((n) => {
+    const host = n.closest<HTMLElement>('.blk')
+    const i = Number(host?.dataset.index)
+    if (Number.isFinite(i) && host) oldBlocks.add(i)
+    n.remove()
+  })
+  for (const i of oldBlocks) v?.remeasure(i)
   if (srcModeOn || activeBlock < 0) return
   const src = activeRaw
   const trimmed = src.trim()
@@ -2019,22 +2104,33 @@ function showMathBar() {
   area.spellcheck = false
   area.setAttribute('aria-label', '编辑公式')
   const index = activeBlock
+  const tabAtShow = tid()
   const before = src
   area.addEventListener('blur', () => {
     const next = area.value
-    if (next !== before) void mutateBlock(index, () => next)
+    // 切了标签就丢弃旧块编辑，不能把旧 index 写进当前文档。
+    if (next !== before && tid() === tabAtShow) void mutateBlock(index, () => next)
   })
   blk.appendChild(area)
+  v?.remeasure(activeBlock)
 }
 
 async function runIdle() {
-  if (proxy.ime.isComposing) {
-    scheduleIdle()
+  const plan = planCadence(performance.now(), cadenceInput(tabs.some((t) => t.dirty)))
+  if (!plan.draft && !plan.autosave) {
+    armSaveCadence()
     return
   }
-  await writeDrafts()
-  if (autosaveSecs > 0) await runAutosave()
+  if (plan.draft) {
+    await writeDrafts()
+    cadenceLastDraftAt = performance.now()
+  }
+  if (plan.autosave) {
+    await runAutosave()
+    cadenceLastAutosaveAt = performance.now()
+  }
   scheduleSpell()
+  armSaveCadence()
 }
 
 /** 定时到了：把所有**脏**标签存盘（没路径的新文档跳过——存不了）。 */
@@ -2244,6 +2340,18 @@ function wireInput() {
 
   // 顶栏：源码切换。
   ui.sourceBtn?.addEventListener('click', () => void toggleSourceMode())
+  document.querySelector('#tab-add')?.addEventListener('click', () => void newDoc())
+  document.querySelector('#tabs')?.addEventListener(
+    'wheel',
+    (e) => {
+      const w = e as WheelEvent
+      if (Math.abs(w.deltaY) <= Math.abs(w.deltaX)) return
+      const el = w.currentTarget as HTMLElement
+      el.scrollLeft += w.deltaY
+      w.preventDefault()
+    },
+    { passive: false },
+  )
   document.querySelector('#icon-sidebar')?.addEventListener('click', () => toggleSidebar())
   document.querySelector('#icon-outline')?.addEventListener('click', () => setOutline(!prefs.showOutline))
   ui.statusFocus?.addEventListener('click', () => toggleFocusMode())
@@ -2272,6 +2380,26 @@ function wireInput() {
   })
   // 更多菜单与原生菜单栏共用一套分发：Rust 侧菜单条目的 id 就是这里的 case 值。
   const runCmd = (cmd: string | undefined): void => {
+    // 原生菜单加速键会绕过 DOM keydown：在这里给文本控件/弹层做第二道保护。
+    if (cmd && textEntryFocused()) {
+      const ae = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null
+      if (cmd === 'select-all') {
+        ae?.select?.()
+        return
+      }
+      if (cmd === 'undo' || cmd === 'redo') {
+        try {
+          document.execCommand(cmd)
+        } catch {
+          /* 浏览器不支持时忽略 */
+        }
+        return
+      }
+      if (['close-tab', 'new', 'open', 'find', 'zen'].includes(cmd)) return
+    }
+    if (cmd && modalLayerOpen() && ['close-tab', 'new', 'open', 'find', 'undo', 'redo', 'select-all', 'zen'].includes(cmd)) {
+      return
+    }
     switch (cmd) {
       case 'new':
         void newDoc()
@@ -2573,6 +2701,8 @@ function wireInput() {
   // 而这两个键又不需要光标位置。Ctrl+Z/Y 仍然只在 textarea 上（要作用于编辑历史）。
   document.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey)) return
+    // 输入框/对话框/设置页里的按键先交给控件本身：否则 ⌘A/⌘W/⌘N/⌘Z 等会误作用正文或关闭标签。
+    if (textEntryFocused() || modalLayerOpen()) return
     const k = e.key.toLowerCase()
     if (k === 'k' && !e.shiftKey && !e.altKey) {
       e.preventDefault()
@@ -2753,6 +2883,8 @@ async function activateBlock(
   applyFocusMark()
   drawCaret()
   updateDirtyUI()
+  // 激活新块后重排公式编辑条：公式块弹出，非公式块收起旧编辑条并恢复高度。
+  scheduleMathBar()
   if (blk.querySelector('.md-fm')) {
     fmOpen = true
     blk.classList.remove('fm-collapsed')
@@ -3445,6 +3577,8 @@ function handleEnter(shift: boolean): boolean {
 
 /** 列表项内 Enter → 同级续写或空项退出；成功则已提交编辑。 */
 function applyListEnter(): boolean {
+  // 只在当前块确实是列表时续写；代码块/表格/HTML 里的 "- item" 行不能被改写。
+  if (activeBlock < 0 || blockMeta(tid(), activeBlock)?.kind !== KIND.LIST) return false
   const caret = proxy.ta.selectionStart ?? 0
   if (proxy.ta.selectionEnd !== caret) return false
   const fix = tryListEnter(proxy.ta.value, caret)
@@ -3942,11 +4076,13 @@ async function doSaveAs(): Promise<boolean> {
   if (!t) return false
   try {
     await editTail.get(t.id)
+    const oldDraftKey = draftKeyFor(t)
     const out = await invoke<SaveOut | null>('save_document_as', { tab: t.id })
     if (!out) return false
     const p = out.path
     const oldPath = t.path
     t.path = p
+    t.draftKeyOverride = undefined
     if (oldPath && oldPath !== p) delete readingViews[oldPath]
     rememberReading(p, t.reading)
     if (t.id === curId) docPath = p
@@ -3957,7 +4093,15 @@ async function doSaveAs(): Promise<boolean> {
     lastSavedAt = t.savedAt
     updateTitle()
     if (out.scrubbed) await resyncAfterScrub(t)
+    // 未命名/旧路径的草稿键随另存为一起 retire，避免欢迎页再冒出旧草稿。
+    for (const key of new Set([oldDraftKey, draftKeyForPath(p)])) {
+      void invoke('delete_draft', { key }).catch(() => undefined)
+    }
+    armSaveCadence()
     renderTabBar()
+    await refreshLibrary()
+    updateCrumb()
+    if (prefs.showSidebar && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
     renderStats(`已另存为 · ${p}`)
     rememberRecent(p)
     return true
@@ -4404,7 +4548,10 @@ function closeModeViews(): void {
   if (presentView.visible) presentView.close()
 }
 
+let refreshLibraryGen = 0
+
 async function refreshLibrary() {
+  const gen = ++refreshLibraryGen
   const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
   if (settings.notes_root) {
     try {
@@ -4434,10 +4581,14 @@ async function refreshLibrary() {
       folder === vault && vault
         ? await invoke<NoteCard[]>('list_notes')
         : await invoke<NoteCard[]>('list_folder_notes', { folder })
+    if (gen !== refreshLibraryGen) return
     library.setNotes(notes)
   } catch (e) {
+    if (gen !== refreshLibraryGen) return
+    library.setNotes([])
     renderStats(`笔记库：${String(e).replace(/^Error:\s*/, '')}`)
   }
+  if (gen !== refreshLibraryGen) return
   updateCrumb()
 }
 
@@ -4445,7 +4596,10 @@ async function pickNotesRoot() {
   const path = await invoke<string | null>('pick_notes_root')
   if (!path) return
   settings.notes_root = path
+  await invoke('save_settings', { settings })
   await refreshLibrary()
+  updateCrumb()
+  if (prefs.showSidebar && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
   renderStats('笔记目录已设置')
 }
 
@@ -4939,17 +5093,13 @@ function openSettingsCategory(category: string): void {
 
 function openRecentDocument(index: number): void {
   void (async () => {
-    const remembered = settings.recent[index] || ''
     try {
       const path = await invoke<string | null>('claim_recent', { index })
       if (!path) return
       await openDoc(path, true)
       updateWelcome(true)
     } catch (e) {
-      if (remembered) {
-        settings.recent = settings.recent.filter((p) => p !== remembered)
-        void invoke('save_settings', { settings }).then(() => invoke('refresh_app_menu').catch(() => undefined))
-      }
+      // 打不开不等于文件不在：保留 recent 条目，用户可重试/自行处理，不静默删历史。
       reportFailure(`打不开：${String(e).replace(/^Error:\s*/, '')}`)
     }
   })()
@@ -5163,6 +5313,7 @@ async function trashCurrentFile(): Promise<void> {
   try {
     await invoke('trash_file', { path: t.path })
     await closeTab(t.id)
+    await refreshLibrary()
     renderStats('已移入回收站')
   } catch (e) {
     renderStats(`移入回收站失败：${String(e).replace(/^Error:\s*/, '')}`)
@@ -5269,12 +5420,13 @@ async function syncRoot(allowDelete = false): Promise<void> {
 }
 
 async function saveSettings(s: Settings) {
-  s.recent = settings.recent
-  s.notes_root = settings.notes_root
-  settings = s
+  settings = prepareSettingsForSave(s, settings)
   applySettings()
   await invoke('save_settings', { settings })
   settingsPanel.close()
+  await refreshLibrary()
+  updateCrumb()
+  if (prefs.showSidebar && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
   requestAnimationFrame(() => v?.update())
   renderStats('设置已保存')
   updateDocInfo()
@@ -5284,6 +5436,7 @@ async function saveSettings(s: Settings) {
 
 /** Ctrl+A：选中**全部源码**（不是 DOM）——直接输入就替换整个文档。 */
 async function selectAll() {
+  clearSpan()
   const text = await invoke<string>('get_document_text', { tab: tid() })
   wholeDoc = true
   activeBlock = -1
@@ -5301,6 +5454,7 @@ async function selectAll() {
   }
   proxy.setValue(activeNorm, activeNorm.length)
   proxy.ta.setSelectionRange(0, activeNorm.length)
+  applyFocusMark()
   renderStats('已选中全文（直接输入将替换整个文档）')
 }
 
@@ -5379,7 +5533,12 @@ function applyFocusMark(): void {
     ui.statusFocus.setAttribute('aria-pressed', focusMode ? 'true' : 'false')
     focusChipOn = focusMode
   }
-  const want = focusMode && !wholeDoc ? activeBlock : -1
+  // activeBlock 为 -1（刚开始打开/刚全选）时不能一个 .focus 都没有，否则整篇 0.3 透明；
+  // 专注模式下回退到视口中的块，用户点正文后由 activeBlock 接管。
+  let want = focusMode && !wholeDoc ? activeBlock : -1
+  if (focusMode && !wholeDoc && want < 0 && (v?.metaCount() ?? 0) > 0) {
+    want = v?.viewportBlock() ?? 0
+  }
   const next = want >= 0 ? (v?.nodeAt(want) ?? null) : null
   if (focusPaintOn === focusMode && focusPaintBlock === want && (!next || next.classList.contains('focus'))) {
     return
@@ -5849,6 +6008,19 @@ function paintShortcutChrome(): void {
 }
 
 /** 查找框、设置框：编辑快捷键不要抢走。代理框和源码框不算。 */
+/** 当前焦点是否在应用内文本控件（不是正文代理框/源码框）。 */
+function textEntryFocused(): boolean {
+  const ae = document.activeElement as HTMLElement | null
+  if (!ae || ae === proxy.ta || ae === srcMode) return false
+  const tag = ae.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable
+}
+
+/** 是否有模态层（三选一对话框、应用内 ask、全屏设置页）挡在正文前。 */
+function modalLayerOpen(): boolean {
+  return !!document.querySelector('.modal-back') || settingsPanel.visible
+}
+
 function focusInForeignField(): boolean {
   const ae = document.activeElement as HTMLElement | null
   if (!ae || ae === proxy.ta || ae === srcMode) return false
@@ -6312,14 +6484,14 @@ async function fillWelcomeRecent(): Promise<void> {
   const host = document.getElementById('welcome-recent')
   if (!host) return
   const gen = ++welcomeFill
-  const paths = settings.recent.slice(0, 5)
+  const paths = settings.recent.slice(0, 5).map((path, index) => ({ path, index }))
   let drafts: { key: string; title: string; path: string }[] = []
   try {
     drafts = await invoke('list_untitled_drafts')
   } catch {
     drafts = []
   }
-  const untitled = drafts.filter((d) => !d.path).slice(0, 5)
+  const untitled = drafts.filter((d) => !d.path)
   if (gen !== welcomeFill) return
   host.replaceChildren()
   if (!paths.length && !untitled.length) return
@@ -6327,41 +6499,54 @@ async function fillWelcomeRecent(): Promise<void> {
   kicker.className = 'kicker'
   kicker.textContent = '最近'
   host.appendChild(kicker)
-  for (const path of paths) {
+  for (const { path, index } of paths) {
     const b = document.createElement('button')
     b.type = 'button'
     b.textContent = path.split(/[\\/]/).pop() || path
-    b.onclick = () => void openRecentPath(path)
+    b.title = path
+    b.onclick = () => openRecentDocument(index)
     host.appendChild(b)
   }
   for (const d of untitled) {
+    const row = document.createElement('div')
+    row.className = 'welcome-recent-row'
     const b = document.createElement('button')
     b.type = 'button'
     b.textContent = `${d.title || '未命名'} · 未保存`
+    b.title = '恢复这份未保存草稿'
     b.onclick = () => void openUntitledDraft(d.key)
-    host.appendChild(b)
-  }
-}
-
-async function openRecentPath(path: string): Promise<void> {
-  try {
-    await openDoc(path, true)
-    updateWelcome(true)
-  } catch (e) {
-    settings.recent = settings.recent.filter((p) => p !== path)
-    void invoke('save_settings', { settings }).then(() => invoke('refresh_app_menu').catch(() => undefined))
-    reportFailure(`打不开：${String(e).replace(/^Error:\s*/, '')}`)
+    const del = document.createElement('button')
+    del.type = 'button'
+    del.className = 'welcome-recent-del'
+    del.textContent = '×'
+    del.title = '丢弃这份草稿'
+    del.setAttribute('aria-label', `丢弃草稿：${d.title || '未命名'}`)
+    del.onclick = () => {
+      void invoke('delete_draft', { key: d.key })
+        .then(() => fillWelcomeRecent())
+        .catch(() => undefined)
+    }
+    row.append(b, del)
+    host.appendChild(row)
   }
 }
 
 async function openUntitledDraft(key: string): Promise<void> {
   const draft = await invoke<{ text: string } | null>('read_draft', { key })
   if (!draft?.text) return
-  await newDoc()
-  const t = cur()
+  // 复用启动时那个空的「未命名」标签，避免多开一个空标签；恢复后继续写回原 key。
+  let t: Tab | null = tabs.find((x) => !x.path && !x.dirty && x.blocks.length === 0) ?? null
+  if (t) {
+    if (t.id !== curId) await gotoTab(t.id)
+  } else {
+    await newDoc()
+    t = cur()
+  }
   if (!t) return
+  t.draftKeyOverride = key
   await applyDocumentText(t, draft.text)
   t.restoredPending = true
+  scheduleIdle()
   updateWelcome(true)
 }
 
@@ -6744,7 +6929,7 @@ function showAutosaveAsk(): void {
     }
   }
   bar.append(title, msg, on, keep)
-  ;(document.getElementById('workarea') || document.body).prepend(bar)
+  insertBanner(bar)
 }
 
 async function checkUpdates(manual: boolean): Promise<void> {

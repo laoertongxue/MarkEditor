@@ -135,59 +135,62 @@ export type FetchBlocks = (from: number, count: number) => Promise<string[]>
 export type OnMount = (el: HTMLElement, index: number) => void
 
 /**
- * 估算常量——**必须与 `web/src/style.css` 里的同名 CSS 变量一致**。
- * 两边不一致 = 每个块的高度都偏一点 = 累积后滚动条长度完全错。
- *
- * `OVERSCAN_PX` 要够大：**块必须在进视口之前就量好高度**，
- * 否则它进视口时高度一改，视口里的内容被推走（实测跳动 168 px）。
- * 单块的估算误差实测可达 50 px、累积起来几百像素 → 600 px 不够，1500 px 才够。
+ * 高度估算的运行时排版指标：由 `calibrate()` 从真实 CSS 计算值读入。
+ * 阅读设置改字号/行距/段距后必须重新标定，不能再用写死的 16×1.8。
  */
-const LINE_H = 28.8 // 16px × 1.8（--md-line-h = 16.5 × 1.8，由 scale 换算）
-const CODE_LINE_H = 23.2 // 13.5px × 1.72（--md-code-line-h）
-const GAP = 18 // --md-gap
-const OVERSCAN_PX = 1500 // 视口上下各多挂载多少 px
-
-/** 估算一个块的高度（px）。数值必须与 `web/src/style.css` 的块样式对得上。 */
-export function estimateHeight(b: BlockMeta, charsPerLine: number, scale = 1): number {
-  const h = estimateBase(b, charsPerLine)
-  return scale === 1 ? h : Math.round(h * scale)
+export type EstimateMetrics = {
+  /** 正文行高（--md-line-h 的真实 px） */
+  lineH: number
+  /** 段间距（--md-gap 的真实 px） */
+  gap: number
+  /** 代码块行高（--md-code-line-h 的真实 px） */
+  codeLineH: number
 }
 
+export const DEFAULT_METRICS: EstimateMetrics = {
+  lineH: 29.7,
+  gap: 18,
+  codeLineH: 13.5 * 1.72,
+}
+const OVERSCAN_PX = 1500 // 视口上下各多挂载多少 px
+
 /**
- * 估算一个块的高度（16px 基准）。
- *
- * `scale` 是字号缩放（用户改了正文字号 → 行高、标题高度都跟着变，
- * 不缩放估算值，滚动条长度和锚点补偿就全偏了）。
+ * 估算一个块的高度（px）。
+ * 固定 px 的标题/代码/引用/表格不随正文字号缩放；正文类块使用 metrics.lineH。
+ * `first`：文档首块 H1 样式是 40px（其余 H1 34px）。
  */
-function estimateBase(b: BlockMeta, charsPerLine: number): number {
-  // "视觉行数"：源码里的软换行数与按字符折行数取大者。
-  // 只按源码行数估会低估长段落，只按字符数估会高估带软换行的段落。
-  const visual = Math.max(b.lines, Math.ceil(b.chars / charsPerLine), 1)
+export function estimateHeight(
+  b: BlockMeta,
+  charsPerLine: number,
+  m: EstimateMetrics = DEFAULT_METRICS,
+  first = false,
+): number {
+  const visual = Math.max(b.lines, Math.ceil(b.chars / Math.max(1, charsPerLine)), 1)
   switch (b.kind) {
     case KIND.H1:
-      return 34 * 1.3 + 22 + 2 // 34 × 1.3 + margin-top + margin-bottom（首块 40px 略低估，挂载后重量）
+      return first ? 40 * 1.28 + 4 + 24 : 34 * 1.3 + 22 + 2
     case KIND.H2:
-      return 26 * 1.35 + 26 + 14 // 26 × 1.35 + margin-top + margin-bottom
+      return 26 * 1.35 + 26 + 14
     case KIND.H3:
-      return 19 * 1.4 + 20 + 10 // 19 × 1.4 + margin-top + margin-bottom
+      return 19 * 1.4 + 20 + 10
     case KIND.H4:
-      return Math.round(LINE_H) + GAP
+      return m.lineH + 14 + 10
     case KIND.CODE:
-      return b.lines * CODE_LINE_H + 30 + 22 // 30 = padding 15×2；22 = margin-bottom
+      return b.lines * m.codeLineH + 30 + 22
     case KIND.HTML:
-      return visual * LINE_H + GAP
+      return visual * m.lineH + m.gap
     case KIND.LIST:
-      return visual * LINE_H + GAP
+      return visual * m.lineH + m.gap
     case KIND.QUOTE:
-      return visual * LINE_H + 4 + 22
+      return visual * 28.8 + 4 + 22 // 引用固定 16px × 1.8
     case KIND.RULE:
       return 1 + 34
     case KIND.TABLE:
       return Math.max(1, b.lines - 1) * 40 + 22
     case KIND.ALERT:
-      return visual * LINE_H + 26 + 22
+      return visual * (14.5 * 1.7) + 26 + 22 // 警告框固定 14.5px × 1.7 + padding/margin
     default:
-      return visual * LINE_H + GAP
+      return visual * m.lineH + m.gap
   }
 }
 
@@ -226,8 +229,8 @@ export class Virtualizer {
   private raf = 0
   private waiters: (() => void)[] = []
   private charsPerLine = 48
-  /** 字号缩放（用户改了正文字号 → 估算值要跟着缩放，否则滚动条长度全偏）。 */
-  private scale = 1
+  /** 当前排版指标（真实 CSS 计算值，见 calibrate）。 */
+  private metrics: EstimateMetrics = { ...DEFAULT_METRICS }
   /** 高度标定是否已经做过（只做一次，见 recalibrate）。 */
   private calibrated = false
   /** 估算误差按块类型累计（诊断用）。 */
@@ -259,21 +262,26 @@ export class Virtualizer {
     })
   }
 
-  /** 用真实 DOM 量出正文列里一行能放多少个字符（canvas 对 -apple-system 家族会算偏）。 */
+  /**
+   * 用真实 DOM 量出正文列里一行能放多少个字符，并读取当前排版指标。
+   * 阅读设置改字号/行距/段距后，`relayout()` 再调这里重标定。
+   */
   private calibrate() {
     const root = getComputedStyle(document.documentElement)
     const fs = parseFloat(root.getPropertyValue('--md-font-size')) || 16
-    // 字号缩放：估算值是按 16px 基准写死的，用户改了字号就得跟着缩放。
-    this.scale = fs / 16
+    const gap = parseFloat(root.getPropertyValue('--md-gap')) || 18
     const probe = document.createElement('span')
     probe.textContent = '中文abc，测试'
     probe.style.cssText =
       'position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;' +
-      `font-family:var(--md-font);font-size:${fs}px`
+      'font-family:var(--md-font);font-size:var(--md-font-size);line-height:var(--md-line-h)'
     document.body.appendChild(probe)
     const sample = probe.textContent ?? ''
+    const cs = getComputedStyle(probe)
+    const lineH = parseFloat(cs.lineHeight) || fs * 1.8
     const w = probe.getBoundingClientRect().width / Math.max(1, sample.length)
     probe.remove()
+    this.metrics = { lineH, gap, codeLineH: 13.5 * 1.72 }
     const colW = this.content.clientWidth - 32
     if (w > 0 && colW > 0) this.charsPerLine = Math.max(8, colW / w)
   }
@@ -299,7 +307,7 @@ export class Virtualizer {
     this.u16 = { from: 0, bias: 0 }
     this.off = { from: 0, bias: 0 }
     this.calibrate()
-    this.heights = meta.map((b) => estimateHeight(b, this.charsPerLine, this.scale))
+    this.heights = meta.map((b, i) => estimateHeight(b, this.charsPerLine, this.metrics, i === 0))
     this.measured = meta.map(() => false)
     this.calibrated = false
     this.recompute()
@@ -508,7 +516,7 @@ export class Virtualizer {
     for (const m of measured) {
       const meta = this.meta[m.i]
       if (!meta || meta.kind !== KIND.PARAGRAPH) continue
-      const l = (m.h - GAP) / LINE_H
+      const l = (m.h - this.metrics.gap) / this.metrics.lineH
       if (l < 1) continue
       chars += meta.chars
       lines += l
@@ -521,7 +529,7 @@ export class Virtualizer {
     // 没测过的块按新系数重估（测过的用真实高度，不动）。从低到高，尾部平移能叠成一次。
     for (let i = 0; i < this.meta.length; i++) {
       if (this.measured[i]) continue
-      const h = estimateHeight(this.meta[i], cpl, this.scale)
+      const h = estimateHeight(this.meta[i], cpl, this.metrics, i === 0)
       const dh = h - this.heights[i]
       this.heights[i] = h
       // 批量：偏移逐块改，样式最后统一写一次。
@@ -563,7 +571,7 @@ export class Virtualizer {
       const meta = this.meta[j]
       if (!meta) continue
       out.push(
-        `#${j} k${meta.kind} l${meta.lines} c${meta.chars} 估${estimateHeight(meta, this.charsPerLine, this.scale)} 实${el.offsetHeight}`,
+        `#${j} k${meta.kind} l${meta.lines} c${meta.chars} 估${estimateHeight(meta, this.charsPerLine, this.metrics, j === 0)} 实${el.offsetHeight}`,
       )
     }
     return out
@@ -663,7 +671,7 @@ export class Virtualizer {
     const st = this.scroller.scrollTop
     const anchor = Math.min(n - 1, Math.max(0, this.indexAt(st)))
     const delta = st - this.yAt(anchor)
-    this.heights = this.meta.map((b) => estimateHeight(b, this.charsPerLine, this.scale))
+    this.heights = this.meta.map((b, i) => estimateHeight(b, this.charsPerLine, this.metrics, i === 0))
     this.measured = this.meta.map(() => false)
     this.calibrated = false
     // 已挂载的块保留真实高度：字体/版心变化后它们的新高度必须重新量，
@@ -824,7 +832,7 @@ export class Virtualizer {
       // 高度先沿用实测；patch 后 offsetHeight 再校正。避免每键用估算抖动滚动条。
       for (let i = 0; i < inserted.length; i++) {
         if (!this.measured[at + i]) {
-          const h = estimateHeight(inserted[i], this.charsPerLine, this.scale)
+          const h = estimateHeight(inserted[i], this.charsPerLine, this.metrics, at + i === 0)
           const dh = h - this.heights[at + i]
           this.heights[at + i] = h
           this.addHeightDelta(at + i, dh)
@@ -834,7 +842,7 @@ export class Virtualizer {
       this.heights.splice(
         at,
         removed,
-        ...inserted.map((b) => estimateHeight(b, this.charsPerLine, this.scale)),
+        ...inserted.map((b, k) => estimateHeight(b, this.charsPerLine, this.metrics, at + k === 0)),
       )
       this.measured.splice(at, removed, ...inserted.map(() => false))
       this.recomputeFrom(at)

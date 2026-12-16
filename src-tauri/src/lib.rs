@@ -3,8 +3,9 @@ pub mod doc;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
@@ -556,7 +557,99 @@ async fn save_document_as(
             scrubbed,
         })
     })??;
+    // 另存为：新路径复制旧文件的标签/星标（未保存的新稿没有标签，会清掉目标路径的残留）；
+    // 旧历史与旧同步状态仍归旧文件，不迁移。
+    let _ = app::notes::copy_path_key(&current, &out.path);
     Ok(Some(out))
+}
+
+/// 补 Markdown 扩展名：只有整段文件名没有 md/markdown/mdown 后缀时才补 `.md`。
+///
+/// 不能只看 `extension().is_none()`：`周记.2026` 的 extension 是 `2026`，
+/// 漏补后笔记库扫描不认，文件会从书架上消失。
+fn markdown_file_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdown") {
+        name.to_string()
+    } else {
+        format!("{name}.md")
+    }
+}
+
+/// 两个路径是否指向同一个文件（大小写不敏感卷上仅大小写改名时 dest 已存在但就是自己）。
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca.to_string_lossy().eq_ignore_ascii_case(&cb.to_string_lossy()),
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// 仅大小写改名：大小写不敏感卷上直接 rename 会被当成同一项，经同目录临时名两步走。
+/// Windows 先试直接 rename，失败再走两步。
+fn rename_case_only(old: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if std::fs::rename(old, dest).is_ok() {
+            return Ok(());
+        }
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = old.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = loop {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".markeditor-rename-{}-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            nanos
+        ));
+        if !tmp.exists() {
+            break tmp;
+        }
+    };
+    std::fs::rename(old, &tmp)?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::rename(&tmp, old);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 执行文件改名：同路径空操作；目标已存在且不是自己 → 同名冲突；仅大小写变化走两步 rename。
+fn rename_file(old_key: &str, dest: &Path) -> Result<(), String> {
+    let old = Path::new(old_key);
+    if dest == old {
+        return Ok(());
+    }
+    let same = dest.exists() && same_file(old, dest);
+    if dest.exists() && !same {
+        return Err("同名文件已存在".to_string());
+    }
+    let result = if same {
+        rename_case_only(old, dest)
+    } else {
+        std::fs::rename(old, dest)
+    };
+    result.map_err(|e| format!("重命名失败：{e}"))
 }
 
 /// 重命名当前文档（同目录改文件名；内容与授权一并迁移）。
@@ -581,16 +674,15 @@ fn rename_document(
     let parent = Path::new(&old_key)
         .parent()
         .ok_or_else(|| "路径无效".to_string())?;
-    let mut dest = parent.join(name);
-    if dest.extension().is_none() {
-        dest.set_extension("md");
+    let dest = parent.join(markdown_file_name(name));
+    if dest == Path::new(&old_key) {
+        return Ok(old_key);
     }
     let dest_display = dest.to_string_lossy().to_string();
     let new_key_preview = canonical_key(&dest_display)?;
-    if new_key_preview == old_key {
-        return Ok(old_key);
-    }
-    if dest.exists() {
+    // 仅大小写改名时 dest 在大小写不敏感卷上 exists() 为真，但它就是自己。
+    let switching_case = dest.exists() && same_file(Path::new(&old_key), &dest);
+    if dest.exists() && !switching_case {
         return Err("同名文件已存在".to_string());
     }
     {
@@ -602,13 +694,20 @@ fn rename_document(
             return Err("目标文件已在其他标签打开".to_string());
         }
     }
-    std::fs::rename(&old_key, &dest).map_err(|e| format!("重命名失败：{e}"))?;
+    rename_file(&old_key, &dest)?;
     let new_key = grant(&state, &dest.to_string_lossy())?;
     state.granted.lock().unwrap().remove(&old_key);
     with_doc(&state, &tab, |s| {
         s.path = new_key.clone();
         Ok::<(), String>(())
     })??;
+    // 改名已落盘：迁移历史版本、标签星标、S3 同步状态。迁移失败不影响改名结果，
+    // 旧数据仍留在旧键下，不会丢也不会挂到错误的新文件上。
+    if old_key != new_key {
+        let _ = history::rename_path_key(&old_key, &new_key);
+        let _ = app::notes::rename_path_key(&old_key, &new_key);
+        let _ = app::s3_sync::rename_path_key(&old_key, &new_key);
+    }
     Ok(new_key)
 }
 
@@ -1105,7 +1204,8 @@ fn list_folder_notes(state: tauri::State<AppState>, folder: String) -> Result<Ve
     if folder.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let cards = app::notes::list(&folder)?;
+    // 库外文档所在目录只是临时书架，不能按它清理笔记库的 notes-meta。
+    let cards = app::notes::list_folder(&folder)?;
     for card in &cards {
         let _ = grant(&state, &card.path);
     }
@@ -1867,6 +1967,82 @@ mod tests {
         assert_eq!(std::fs::read(&first).unwrap(), b"NEW-1", "第 1 页是确认过的目标，不能删");
         assert!(!d.join("report-2.png").exists(), "中途失败要清理本次新写出的后续页");
         assert!(!d.join("report-3.png").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn rename_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("md_rename_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn 重命名补md扩展名按整个文件名判断() {
+        assert_eq!(markdown_file_name("周记.2026"), "周记.2026.md");
+        assert_eq!(markdown_file_name("周记"), "周记.md");
+        assert_eq!(markdown_file_name("a.md"), "a.md");
+        assert_eq!(markdown_file_name("a.markdown"), "a.markdown");
+        assert_eq!(markdown_file_name("a.mdown"), "a.mdown");
+        assert_eq!(markdown_file_name("A.MD"), "A.MD");
+        assert_eq!(markdown_file_name("a.txt"), "a.txt.md");
+    }
+
+    #[test]
+    fn 仅大小写改名得到新大小写路径() {
+        let d = rename_tmp_dir("case");
+        let old = d.join("readme.md");
+        std::fs::write(&old, b"hi").unwrap();
+        let dest = d.join(markdown_file_name("README.md"));
+        rename_file(old.to_str().unwrap(), &dest).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["README.md".to_string()], "仅大小写改名没有落到新大小写");
+        assert_eq!(std::fs::read_to_string(d.join("README.md")).unwrap(), "hi");
+        let new_key = canonical_key(dest.to_str().unwrap()).unwrap();
+        assert!(new_key.ends_with("README.md"), "新键应使用新大小写：{new_key}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 带点文件名补md且同路径安全_冲突仍拒绝() {
+        let d = rename_tmp_dir("dot");
+        let old = d.join("旧名.md");
+        std::fs::write(&old, b"x").unwrap();
+
+        // 同路径：安全空操作，不改名也不动内容。
+        rename_file(old.to_str().unwrap(), &old).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "x");
+
+        // `周记.2026` 必须补成 `周记.2026.md`，否则笔记库不认。
+        let dest = d.join(markdown_file_name("周记.2026"));
+        assert_eq!(dest.file_name().unwrap(), "周记.2026.md");
+        rename_file(old.to_str().unwrap(), &dest).unwrap();
+        assert!(dest.is_file());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "x");
+
+        // 目标有别的文件：拒绝，双方内容都不动。
+        let other = d.join("另一篇.md");
+        std::fs::write(&other, b"other").unwrap();
+        let err = rename_file(dest.to_str().unwrap(), &other).unwrap_err();
+        assert_eq!(err, "同名文件已存在");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "x");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 同路径不同大小写被识别为同一文件() {
+        let d = rename_tmp_dir("samefile");
+        let a = d.join("same.md");
+        let b = d.join("other.md");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert!(same_file(&a, &a), "同一路径必须判定为同一文件");
+        assert!(!same_file(&a, &b), "不同文件不能判定为同一文件");
+        assert!(!same_file(&a, &d.join("missing.md")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

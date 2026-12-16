@@ -48,19 +48,72 @@ fn state_path() -> PathBuf {
         .join("sync-state.json")
 }
 
-fn load_state() -> SyncState {
-    std::fs::read_to_string(state_path())
+fn load_state_at(path: &Path) -> SyncState {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn save_state(state: &SyncState) -> Result<(), String> {
+fn load_state() -> SyncState {
+    load_state_at(&state_path())
+}
+
+fn save_state_at(path: &Path, state: &SyncState) -> Result<(), String> {
     let text = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    if let Some(dir) = state_path().parent() {
+    if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    super::atomic::atomic_write(&state_path(), text.as_bytes())
+    super::atomic::atomic_write(path, text.as_bytes())
+}
+
+fn save_state(state: &SyncState) -> Result<(), String> {
+    save_state_at(&state_path(), state)
+}
+
+/// 同步状态里的键来自 `canonicalize`：Windows 上带 `\\?\` 前缀，迁移时按去前缀后的路径匹配。
+fn same_state_key(stored: &str, path: &str) -> bool {
+    let norm = |p: &str| super::files::strip_verbatim(Path::new(p));
+    norm(stored) == norm(path)
+}
+
+/// 沿用旧键的写法（Windows 的 `\\?\` / `\\?\UNC\` 前缀）生成新键。
+fn with_verbatim_style(template: &str, key: &str) -> String {
+    let key = super::files::strip_verbatim(Path::new(key));
+    if template.starts_with(r"\\?\UNC\") {
+        format!(r"\\?\UNC\{key}")
+    } else if template.starts_with(r"\\?\") {
+        format!(r"\\?\{key}")
+    } else {
+        key
+    }
+}
+
+/// 重命名后把 S3 同步状态里的文件键从旧路径迁到新路径（只改本地状态，不搬远端对象）。
+pub fn rename_path_key(old: &str, new: &str) -> Result<(), String> {
+    rename_path_key_at(&state_path(), old, new)
+}
+
+fn rename_path_key_at(path: &Path, old: &str, new: &str) -> Result<(), String> {
+    if old == new || !path.exists() {
+        return Ok(());
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let Ok(mut state) = serde_json::from_str::<SyncState>(&text) else {
+        return Ok(());
+    };
+    let Some(stored_old) = state.files.keys().find(|k| same_state_key(k, old)).cloned() else {
+        return Ok(());
+    };
+    let Some(hash) = state.files.remove(&stored_old) else {
+        return Ok(());
+    };
+    // 目标键已有记录时保留目标：那是目标位置上次同步的基线，用旧源覆盖会误判远端更新。
+    let stored_new = with_verbatim_style(&stored_old, new);
+    state.files.entry(stored_new).or_insert(hash);
+    save_state_at(path, &state)
 }
 
 fn uri_encode(s: &str) -> String {
@@ -901,5 +954,56 @@ mod tests {
             assert_eq!(target, root.join(want));
             assert!(target.starts_with(root), "落盘目标必须在同步根内：{}", target.display());
         }
+    }
+
+    fn state_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("md_s3_state_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn rename_path_key_迁移同步状态文件键() {
+        let d = state_tmp_dir("migrate");
+        let file = d.join("sync-state.json");
+        // 状态文件不存在：忽略，不凭空创建。
+        rename_path_key_at(&file, "/root/a.md", "/root/b.md").unwrap();
+        assert!(!file.exists());
+
+        let mut state = SyncState::default();
+        state.files.insert("/root/a.md".into(), "h-a".into());
+        state.files.insert("/root/keep.md".into(), "h-keep".into());
+        state.root = "/root".into();
+        state.prefix = "notes".into();
+        save_state_at(&file, &state).unwrap();
+
+        rename_path_key_at(&file, "/root/a.md", "/root/b.md").unwrap();
+        let after = load_state_at(&file);
+        assert!(!after.files.contains_key("/root/a.md"));
+        assert_eq!(after.files.get("/root/b.md").map(String::as_str), Some("h-a"));
+        assert_eq!(after.files.get("/root/keep.md").map(String::as_str), Some("h-keep"));
+        assert_eq!(after.root, "/root");
+        assert_eq!(after.prefix, "notes");
+
+        // 目标键已有记录：保留目标已有基线，迁走的源键不覆盖它。
+        let mut state = SyncState::default();
+        state.files.insert("/root/a.md".into(), "h-a".into());
+        state.files.insert("/root/b.md".into(), "h-b".into());
+        save_state_at(&file, &state).unwrap();
+        rename_path_key_at(&file, "/root/a.md", "/root/b.md").unwrap();
+        let after = load_state_at(&file);
+        assert_eq!(after.files.get("/root/b.md").map(String::as_str), Some("h-b"));
+        assert!(!after.files.contains_key("/root/a.md"));
+
+        // Windows 的 canonicalize 键带 \\?\ 前缀：按去前缀比较，并沿用原写法。
+        let mut state = SyncState::default();
+        state.files.insert(r"\\?\C:\root\a.md".into(), "h-a".into());
+        save_state_at(&file, &state).unwrap();
+        rename_path_key_at(&file, r"C:\root\a.md", r"C:\root\b.md").unwrap();
+        let after = load_state_at(&file);
+        assert_eq!(after.files.get(r"\\?\C:\root\b.md").map(String::as_str), Some("h-a"));
+        assert!(!after.files.contains_key(r"\\?\C:\root\a.md"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

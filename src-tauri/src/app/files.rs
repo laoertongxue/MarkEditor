@@ -8,7 +8,6 @@
 //! （源码 + 块索引 + 撤销栈），不是只读的 `Document`。
 
 use std::path::Path;
-use std::time::SystemTime;
 
 use serde::Serialize;
 
@@ -37,7 +36,6 @@ pub struct SaveOut {
 
 /// 上次和磁盘对齐时的版本。保存前用它判断文件有没有被别人改过。
 struct DiskStamp {
-    mtime: Option<SystemTime>,
     len: u64,
     fp: u64,
 }
@@ -55,11 +53,10 @@ impl DocSession {
         let path = canonical_key(path)?;
         let bytes = std::fs::read(&path).map_err(|e| format!("读取 {path} 失败：{e}"))?;
         let text = String::from_utf8(bytes.clone()).map_err(|_| format!("{path} 不是合法的 UTF-8"))?;
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         Ok(Self {
             path,
             editor: Editor::new(&text),
-            stamp: Some(DiskStamp::from_bytes(&bytes, mtime)),
+            stamp: Some(DiskStamp::from_bytes(&bytes)),
         })
     }
 
@@ -113,8 +110,7 @@ impl DocSession {
         let scrubbed = self.editor.scrub_zwsp_placeholders();
         let bytes = self.editor.doc.text().as_bytes();
         atomic_write(Path::new(&self.path), bytes)?;
-        let mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        self.stamp = Some(DiskStamp::from_bytes(bytes, mtime));
+        self.stamp = Some(DiskStamp::from_bytes(bytes));
         Ok(scrubbed)
     }
 
@@ -124,13 +120,16 @@ impl DocSession {
         let scrubbed = self.editor.scrub_zwsp_placeholders();
         let bytes = self.editor.doc.text().as_bytes();
         atomic_write(Path::new(&path), bytes)?;
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.path = path;
-        self.stamp = Some(DiskStamp::from_bytes(bytes, mtime));
+        self.stamp = Some(DiskStamp::from_bytes(bytes));
         Ok(scrubbed)
     }
 
     /// 文件还在，并且内容和上次对齐时一致（只改了修改时间也算一致）。
+    ///
+    /// 不能因为 mtime/长度相同就放行：rsync -t、云盘回写、粗粒度时间戳
+    /// （FAT/exFAT 2 秒窗口）都可能让同长度改写保留原 mtime。同长度时一律读盘比指纹，
+    /// 只有长度变化才提前拒绝。
     fn ensure_disk_current(&self) -> Result<(), String> {
         let path = Path::new(&self.path);
         let Some(stamp) = &self.stamp else {
@@ -140,9 +139,8 @@ impl DocSession {
             return Err("磁盘上的文件已经不在了，没有覆盖。请另存为。".to_string());
         }
         let meta = std::fs::metadata(path).map_err(|e| format!("读取 {} 失败：{e}", self.path))?;
-        let mtime = meta.modified().ok();
-        if stamp.mtime == mtime && stamp.len == meta.len() {
-            return Ok(());
+        if stamp.len != meta.len() {
+            return Err("磁盘上的文件已被其他程序修改，没有覆盖。请另存为。".to_string());
         }
         let disk = std::fs::read(path).map_err(|e| format!("读取 {} 失败：{e}", self.path))?;
         if disk.len() as u64 == stamp.len && fingerprint(&disk) == stamp.fp {
@@ -153,9 +151,8 @@ impl DocSession {
 }
 
 impl DiskStamp {
-    fn from_bytes(bytes: &[u8], mtime: Option<SystemTime>) -> Self {
+    fn from_bytes(bytes: &[u8]) -> Self {
         Self {
-            mtime,
             len: bytes.len() as u64,
             fp: fingerprint(bytes),
         }
@@ -181,7 +178,7 @@ pub fn canonical_key(path: &str) -> Result<String, String> {
     Ok(strip_verbatim(&resolved))
 }
 
-fn strip_verbatim(path: &Path) -> String {
+pub(crate) fn strip_verbatim(path: &Path) -> String {
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
@@ -247,6 +244,32 @@ mod tests {
     #[test]
     fn 读不存在的文件报错而不是崩() {
         assert!(DocSession::open("definitely-not-here-12345.md").is_err());
+    }
+
+    #[test]
+    fn 同长度同修改时间的外部改写也会被检测() {
+        let p = std::env::temp_dir().join(format!("md_editor_stamp_test_{}.md", std::process::id()));
+        let orig = "# 标题\n\nabcd\n";
+        let changed = "# 标题\n\nwxyz\n";
+        assert_eq!(orig.len(), changed.len());
+        std::fs::write(&p, orig).unwrap();
+        let mut s = DocSession::open(p.to_str().unwrap()).unwrap();
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+
+        std::fs::write(&p, changed).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), mtime);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), orig.len() as u64);
+
+        let err = s.save().unwrap_err();
+        assert!(err.contains("其他程序"), "同长度同 mtime 改写被漏过了：{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), changed, "外部修改被覆盖了");
+        let _ = std::fs::remove_file(&p);
     }
 
     /// M0.6：保存是**原样写回**——没改过的文件写回去后字节一模一样。

@@ -18,7 +18,7 @@ use super::settings::settings_path;
 const MAX_NOTES: usize = 2000;
 const PREVIEW_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 struct NoteMeta {
     #[serde(default)]
     tags: Vec<String>,
@@ -36,25 +36,50 @@ pub struct NoteCard {
     pub starred: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 测试时把 notes-meta 指到临时文件，避免列目录/清理时碰到用户真实的索引。
+    static TEST_META_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn meta_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_META_PATH.with(|slot| slot.borrow().clone()) {
+        return path;
+    }
     settings_path()
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("notes-meta.json")
 }
 
-fn load_meta() -> BTreeMap<String, NoteMeta> {
-    let raw = std::fs::read_to_string(meta_path()).unwrap_or_default();
+#[cfg(test)]
+fn use_test_meta(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("md_notes_meta_{tag}_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    TEST_META_PATH.with(|slot| *slot.borrow_mut() = Some(path.clone()));
+    path
+}
+
+fn load_meta_at(path: &Path) -> BTreeMap<String, NoteMeta> {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-fn save_meta(meta: &BTreeMap<String, NoteMeta>) -> Result<(), String> {
-    let path = meta_path();
+fn load_meta() -> BTreeMap<String, NoteMeta> {
+    load_meta_at(&meta_path())
+}
+
+fn save_meta_at(path: &Path, meta: &BTreeMap<String, NoteMeta>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("不能写笔记索引：{e}"))?;
     }
     let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    atomic_write(&path, json.as_bytes())
+    atomic_write(path, json.as_bytes())
+}
+
+fn save_meta(meta: &BTreeMap<String, NoteMeta>) -> Result<(), String> {
+    save_meta_at(&meta_path(), meta)
 }
 
 fn under_root(root: &str, path: &str) -> bool {
@@ -63,14 +88,125 @@ fn under_root(root: &str, path: &str) -> bool {
     path == root || path.starts_with(&(root.clone() + "/"))
 }
 
+/// 清掉不在 `root` 下或文件已经不存在的索引条目（纯函数，方便测试）。
+fn prune_meta(
+    meta: BTreeMap<String, NoteMeta>,
+    root: &str,
+    mut exists: impl FnMut(&str) -> bool,
+) -> BTreeMap<String, NoteMeta> {
+    meta.into_iter()
+        .filter(|(key, _)| under_root(root, key) && exists(key))
+        .collect()
+}
+
+/// 把 `old` 的标签/星标迁到 `new`；`new` 已有条目时保留目标条目并合并来源。
+fn rename_key_in(meta: &mut BTreeMap<String, NoteMeta>, old: &str, new: &str) -> bool {
+    if old == new {
+        return false;
+    }
+    let Some(src) = meta.remove(old) else {
+        return false;
+    };
+    match meta.get_mut(new) {
+        Some(dst) => {
+            let mut tags = dst.tags.clone();
+            tags.extend(src.tags);
+            dst.tags = normalize_tags(&tags);
+            dst.starred |= src.starred;
+        }
+        None => {
+            meta.insert(new.to_string(), src);
+        }
+    }
+    true
+}
+
+/// 另存为：新路径复制旧文件的标签/星标；新路径原有的旧条目被这份副本覆盖。
+fn copy_key_in(meta: &mut BTreeMap<String, NoteMeta>, old: &str, new: &str) -> bool {
+    if old == new {
+        return false;
+    }
+    // 未保存过的新文档没有旧路径也没有标签；另存为到有残留条目的路径时清掉残留。
+    let src = if old.is_empty() { None } else { meta.get(old).cloned() };
+    if src.is_none() && !meta.contains_key(new) {
+        return false;
+    }
+    match src {
+        Some(m) => {
+            meta.insert(new.to_string(), m);
+        }
+        None => {
+            meta.remove(new);
+        }
+    }
+    true
+}
+
+/// 重命名后同步迁移 notes-meta 的键（保留标签与星标）。
+pub fn rename_path_key(old: &str, new: &str) -> Result<(), String> {
+    rename_path_key_at(&meta_path(), old, new)
+}
+
+fn rename_path_key_at(path: &Path, old: &str, new: &str) -> Result<(), String> {
+    if old == new {
+        return Ok(());
+    }
+    let mut meta = load_meta_at(path);
+    if rename_key_in(&mut meta, old, new) {
+        save_meta_at(path, &meta)?;
+    }
+    Ok(())
+}
+
+/// 另存为后把旧路径的标签/星标复制到新路径（旧文件与旧条目保留原样）。
+pub fn copy_path_key(old: &str, new: &str) -> Result<(), String> {
+    copy_path_key_at(&meta_path(), old, new)
+}
+
+fn copy_path_key_at(path: &Path, old: &str, new: &str) -> Result<(), String> {
+    if old == new {
+        return Ok(());
+    }
+    let mut meta = load_meta_at(path);
+    if copy_key_in(&mut meta, old, new) {
+        save_meta_at(path, &meta)?;
+    }
+    Ok(())
+}
+
 /// 扫描笔记目录。只读每个文件开头，用来取标题和摘要。
+///
+/// 同时清理 notes-meta 里不在当前库或文件已不存在的无主条目（删除/移出库/换库/改名后
+/// 旧条目会残留，同名新文件会继承旧星标标签）。清理落盘失败不影响列表。
 pub fn list(root: &str) -> Result<Vec<NoteCard>, String> {
+    list_inner(root, true)
+}
+
+/// 扫描任意文件夹（打开笔记库外文档时的书架）：只读，不清理 notes-meta。
+///
+/// 这个目录可能只是临时查看的普通文件夹，按它清理会把真正笔记库的标签/星标删光。
+pub fn list_folder(root: &str) -> Result<Vec<NoteCard>, String> {
+    list_inner(root, false)
+}
+
+fn list_inner(root: &str, prune: bool) -> Result<Vec<NoteCard>, String> {
     let root_key = canonical_key(root)?;
     let root_path = PathBuf::from(&root_key);
     if !root_path.is_dir() {
         return Err("笔记目录不存在".to_string());
     }
-    let meta = load_meta();
+    let raw_meta = load_meta();
+    let meta = if prune {
+        let raw_count = raw_meta.len();
+        let pruned = prune_meta(raw_meta, &root_key, |key| Path::new(key).is_file());
+        if pruned.len() != raw_count {
+            // 清理无主条目只是顺手维护，写不进去不能拖垮书架列表。
+            let _ = save_meta(&pruned);
+        }
+        pruned
+    } else {
+        raw_meta
+    };
     let mut out = Vec::new();
     walk(&root_path, &root_key, &meta, 0, &mut out)?;
     out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(a.title.cmp(&b.title)));
@@ -440,6 +576,7 @@ mod tests {
 
     #[test]
     fn 扫描只看见笔记目录里面的文件() {
+        let meta_file = use_test_meta("scan");
         let d = std::env::temp_dir().join(format!("md_notes_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub")).unwrap();
@@ -456,10 +593,12 @@ mod tests {
         assert!(err.is_err());
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_file(&meta_file);
     }
 
     #[test]
     fn 反向链接能扫到wikilink与markdown链接() {
+        let meta_file = use_test_meta("backlinks");
         let d = std::env::temp_dir().join(format!("md_backlinks_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -474,10 +613,12 @@ mod tests {
         assert!(hits.iter().any(|h| h.path.contains("枢纽")));
         assert!(hits.iter().any(|h| h.excerpt.contains("染色加工") || h.excerpt.contains("染整")));
         let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&meta_file);
     }
 
     #[test]
     fn 反链扫描超长中文笔记在字符边界截断() {
+        let meta_file = use_test_meta("backlinks_long");
         let d = std::env::temp_dir().join(format!("md_backlinks_long_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -500,6 +641,7 @@ mod tests {
         assert_eq!(from_long[0].line, 3, "截断不应改变截断前的行号");
         assert!(from_long[0].excerpt.contains("[[目标]]"));
         let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&meta_file);
     }
 
     #[test]
@@ -521,5 +663,135 @@ mod tests {
         assert_eq!(utf8_prefix("a中", 2), "a");
         assert_eq!(utf8_prefix("😀x", 3), "");
         assert_eq!(utf8_prefix("😀x", 4), "😀");
+    }
+
+    fn note_meta(tags: &[&str], starred: bool) -> NoteMeta {
+        NoteMeta {
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            starred,
+        }
+    }
+
+    #[test]
+    fn prune_meta_只保留root内仍存在的条目() {
+        let mut meta = BTreeMap::new();
+        meta.insert("/lib/a.md".into(), note_meta(&["工作"], true));
+        meta.insert("/lib/gone.md".into(), note_meta(&["旧"], true));
+        meta.insert("/other/b.md".into(), note_meta(&["别库"], true));
+        meta.insert("/library/c.md".into(), note_meta(&["前缀相似"], true));
+
+        let kept = prune_meta(meta, "/lib", |key| key != "/lib/gone.md");
+        assert_eq!(kept.keys().collect::<Vec<_>>(), vec!["/lib/a.md"]);
+        assert_eq!(kept["/lib/a.md"], note_meta(&["工作"], true), "存活条目的标签星标不能改");
+
+        // 文件还在但已不在当前库（换库/移出库）→ 删除；大小写不同的 root 仍算库内。
+        let mut meta = BTreeMap::new();
+        meta.insert("/lib/a.md".into(), note_meta(&["工作"], true));
+        let kept = prune_meta(meta, "/LIB", |_| true);
+        assert_eq!(kept.len(), 1);
+        assert!(kept.contains_key("/lib/a.md"));
+    }
+
+    #[test]
+    fn 重命名迁移_meta_合并目标并保留旧标签星标() {
+        let mut meta = BTreeMap::new();
+        meta.insert("/lib/old.md".into(), note_meta(&["旧稿", "共同"], true));
+        meta.insert("/lib/target.md".into(), note_meta(&["目标", "共同"], false));
+
+        assert!(rename_key_in(&mut meta, "/lib/old.md", "/lib/other.md"));
+        assert!(!meta.contains_key("/lib/old.md"));
+        assert_eq!(meta["/lib/other.md"], note_meta(&["旧稿", "共同"], true));
+
+        assert!(rename_key_in(&mut meta, "/lib/other.md", "/lib/target.md"));
+        assert!(!meta.contains_key("/lib/other.md"));
+        assert_eq!(meta["/lib/target.md"], note_meta(&["目标", "共同", "旧稿"], true));
+
+        assert!(!rename_key_in(&mut meta, "/lib/missing.md", "/lib/new.md"));
+        assert!(!meta.contains_key("/lib/new.md"));
+        assert!(!rename_key_in(&mut meta, "/lib/target.md", "/lib/target.md"));
+    }
+
+    #[test]
+    fn 另存为复制_meta_覆盖新路径旧条目且旧文件不变() {
+        let mut meta = BTreeMap::new();
+        meta.insert("/lib/old.md".into(), note_meta(&["来源"], true));
+        meta.insert("/lib/existing.md".into(), note_meta(&["旧目标"], false));
+
+        assert!(copy_key_in(&mut meta, "/lib/old.md", "/lib/new.md"));
+        assert_eq!(meta["/lib/new.md"], note_meta(&["来源"], true));
+        assert_eq!(meta["/lib/old.md"], note_meta(&["来源"], true), "旧路径条目应保留");
+
+        assert!(copy_key_in(&mut meta, "/lib/old.md", "/lib/existing.md"));
+        assert_eq!(meta["/lib/existing.md"], note_meta(&["来源"], true), "新路径应被副本覆盖");
+
+        // 来源没有标签星标时，新路径不能继承之前残留的旧条目。
+        assert!(copy_key_in(&mut meta, "/lib/plain.md", "/lib/existing.md"));
+        assert!(!meta.contains_key("/lib/existing.md"));
+        assert!(!copy_key_in(&mut meta, "/lib/old.md", "/lib/old.md"));
+    }
+
+    #[test]
+    fn notes_meta_状态文件迁移与复制() {
+        let d = std::env::temp_dir().join(format!("md_notes_meta_at_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = use_test_meta("migrate");
+        let mut meta = BTreeMap::new();
+        meta.insert("/lib/old.md".into(), note_meta(&["标签"], true));
+        meta.insert("/lib/keep.md".into(), note_meta(&["保留"], false));
+        save_meta_at(&file, &meta).unwrap();
+
+        rename_path_key("/lib/old.md", "/lib/new.md").unwrap();
+        let after = load_meta_at(&file);
+        assert!(!after.contains_key("/lib/old.md"));
+        assert_eq!(after["/lib/new.md"], note_meta(&["标签"], true));
+        assert_eq!(after["/lib/keep.md"], note_meta(&["保留"], false));
+
+        copy_path_key("/lib/new.md", "/lib/copy.md").unwrap();
+        let after = load_meta_at(&file);
+        assert_eq!(after["/lib/copy.md"], note_meta(&["标签"], true));
+        assert_eq!(after["/lib/new.md"], note_meta(&["标签"], true));
+
+        let missing = use_test_meta("missing");
+        rename_path_key_at(&missing, "/lib/a.md", "/lib/b.md").unwrap();
+        assert!(!missing.exists(), "没有索引文件时不应凭空创建");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn list_清理无主meta并落盘_列库外文件夹不动meta() {
+        let meta_file = use_test_meta("list_prune");
+        let d = std::env::temp_dir().join(format!("md_notes_list_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.md"), "# 甲\n").unwrap();
+        let root_key = canonical_key(d.to_str().unwrap()).unwrap();
+        let live = format!("{root_key}/a.md");
+        let gone = format!("{root_key}/gone.md");
+        let mut meta = BTreeMap::new();
+        meta.insert(live.clone(), note_meta(&["保留"], true));
+        meta.insert(gone.clone(), note_meta(&["无主"], true));
+        meta.insert("/other/b.md".into(), note_meta(&["别库"], true));
+        save_meta_at(&meta_file, &meta).unwrap();
+
+        let cards = list(d.to_str().unwrap()).unwrap();
+        assert_eq!(cards.len(), 1);
+        let after = load_meta_at(&meta_file);
+        assert_eq!(after.len(), 1, "应清掉文件不存在和不在 root 下的条目：{after:?}");
+        assert_eq!(after[&live], note_meta(&["保留"], true));
+        assert!(!after.contains_key(&gone));
+
+        // 打开库外普通文件夹时调用 list_folder：不能按该文件夹清理真正笔记库的索引。
+        let other_dir = std::env::temp_dir().join(format!("md_notes_outside_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&other_dir);
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("x.md"), "# 外\n").unwrap();
+        let cards = list_folder(other_dir.to_str().unwrap()).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(load_meta_at(&meta_file), after, "列库外文件夹把笔记库 meta 清了");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&other_dir);
+        let _ = std::fs::remove_file(&meta_file);
     }
 }

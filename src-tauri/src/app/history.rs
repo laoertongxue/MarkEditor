@@ -4,6 +4,7 @@
 //! `%APPDATA%/MarkEditor/history/<path-hash>/`。
 //! 每次保存/自动保存前把旧内容留一版；保留最近 100 版。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -108,8 +109,17 @@ fn prune(dir: &Path, idx: &mut Index, keep: usize, days: u32) -> Result<(), Stri
     idx.versions.sort_by(|a, b| b.ts.cmp(&a.ts));
     if days > 0 {
         let cutoff = now_ms().saturating_sub(days as u64 * 86_400_000);
-        while idx.versions.len() > 1 && idx.versions.last().map(|v| v.ts < cutoff).unwrap_or(false) {
-            if let Some(old) = idx.versions.pop() {
+        // 按天只清「还留着」的版本：回收站里的版本不占名额、也不该被保留天数删掉，
+        // 否则用户想放回时文件已经没了。至少保留最新的一份未删除版本。
+        let newest_live = idx.versions.iter().position(|v| !v.trashed);
+        let mut i = idx.versions.len();
+        while i > 0 {
+            i -= 1;
+            if Some(i) == newest_live {
+                continue;
+            }
+            if !idx.versions[i].trashed && idx.versions[i].ts < cutoff {
+                let old = idx.versions.remove(i);
                 let _ = fs::remove_file(version_file(dir, &old.id));
             }
         }
@@ -124,6 +134,53 @@ fn prune(dir: &Path, idx: &mut Index, keep: usize, days: u32) -> Result<(), Stri
         let _ = fs::remove_file(version_file(dir, &old.id));
         live -= 1;
     }
+    Ok(())
+}
+
+/// 重命名/改名成功后，把历史版本目录的键从旧路径迁到新路径。
+pub fn rename_path_key(old: &str, new: &str) -> Result<(), String> {
+    rename_path_key_in(&history_root(), old, new)
+}
+
+/// 把 `old` 的历史目录搬到 `new` 的键下。
+///
+/// 目标不存在时直接整体改名；目标已存在时合并索引（同 id 保留目标已有条目），
+/// 把缺失的版本文件搬过去，再删掉旧目录。
+fn rename_path_key_in(root: &Path, old: &str, new: &str) -> Result<(), String> {
+    if old == new {
+        return Ok(());
+    }
+    let src = doc_dir(root, old);
+    let dst = doc_dir(root, new);
+    if !src.exists() {
+        return Ok(());
+    }
+    if !dst.exists() {
+        fs::rename(&src, &dst).map_err(|e| format!("迁移版本目录失败：{e}"))?;
+        let mut idx = load_index(&dst, new);
+        idx.path = new.to_string();
+        return save_index(&dst, &idx);
+    }
+    let src_idx = load_index(&src, old);
+    let dst_idx = load_index(&dst, new);
+    let mut merged = dst_idx;
+    merged.path = new.to_string();
+    let mut seen: HashSet<String> = merged.versions.iter().map(|v| v.id.clone()).collect();
+    for v in src_idx.versions {
+        if seen.insert(v.id.clone()) {
+            merged.versions.push(v);
+        }
+    }
+    merged.versions.sort_by(|a, b| b.ts.cmp(&a.ts));
+    for v in &merged.versions {
+        let from = version_file(&src, &v.id);
+        let to = version_file(&dst, &v.id);
+        if from.exists() && !to.exists() {
+            fs::rename(&from, &to).map_err(|e| format!("迁移版本文件失败：{e}"))?;
+        }
+    }
+    save_index(&dst, &merged)?;
+    let _ = fs::remove_dir_all(&src);
     Ok(())
 }
 
@@ -268,9 +325,17 @@ pub fn capture_manual(path: &str) -> Result<HistoryVersion, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn temp_root() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("md-history-test-{}", now_ms()));
+        let p = std::env::temp_dir().join(format!(
+            "md-history-test-{}-{}",
+            std::process::id(),
+            TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
     }
@@ -331,5 +396,113 @@ mod tests {
         assert!(trashed.iter().any(|v| v.id == a.id));
         assert!(version_file(&doc_dir(&root, file), &a.id).exists());
         assert!(list_in(&root, file, false).unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn prune_days_skips_trashed_and_keeps_newest_live() {
+        let root = temp_root();
+        let file = "/tmp/days.md";
+        let dir = doc_dir(&root, file);
+        fs::create_dir_all(&dir).unwrap();
+        let old_ts = now_ms().saturating_sub(40 * 86_400_000);
+        let entries = vec![
+            VersionEntry {
+                id: "trashed-old".into(),
+                ts: old_ts,
+                size: 1,
+                source: "save".into(),
+                hash: "a".into(),
+                trashed: true,
+            },
+            VersionEntry {
+                id: "live-old".into(),
+                ts: old_ts + 1,
+                size: 1,
+                source: "save".into(),
+                hash: "b".into(),
+                trashed: false,
+            },
+            VersionEntry {
+                id: "live-recent".into(),
+                ts: now_ms(),
+                size: 1,
+                source: "save".into(),
+                hash: "c".into(),
+                trashed: false,
+            },
+        ];
+        for v in &entries {
+            fs::write(version_file(&dir, &v.id), b"x").unwrap();
+        }
+        save_index(
+            &dir,
+            &Index {
+                path: file.to_string(),
+                versions: entries,
+            },
+        )
+        .unwrap();
+
+        snapshot_in_with(&root, file, b"# newest", "save", MAX_VERSIONS, 30).unwrap();
+
+        let idx = load_index(&dir, file);
+        let ids: Vec<&str> = idx.versions.iter().map(|v| v.id.as_str()).collect();
+        assert!(ids.contains(&"trashed-old"), "按天清理误删了回收站版本：{ids:?}");
+        assert!(version_file(&dir, "trashed-old").exists(), "回收站版本文件被删了");
+        assert!(ids.contains(&"live-recent"), "较新的版本不该被清：{ids:?}");
+        assert!(!ids.contains(&"live-old"), "超过保留天数的未删除版本应被清：{ids:?}");
+        assert!(!version_file(&dir, "live-old").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_path_key_moves_history_to_new_key() {
+        let root = temp_root();
+        let old = "/tmp/old-name.md";
+        let new = "/tmp/new-name.md";
+        let v1 = snapshot_in(&root, old, b"# one", "save").unwrap();
+        let v2 = snapshot_in(&root, old, b"# two", "save").unwrap();
+        rename_path_key_in(&root, old, new).unwrap();
+        assert!(!doc_dir(&root, old).exists(), "旧键目录应已迁走");
+        let idx = load_index(&doc_dir(&root, new), new);
+        assert_eq!(idx.path, new);
+        let ids: Vec<&str> = idx.versions.iter().map(|v| v.id.as_str()).collect();
+        assert!(ids.contains(&v1.id.as_str()) && ids.contains(&v2.id.as_str()), "{ids:?}");
+        assert_eq!(list_in(&root, new, false).unwrap().len(), 2);
+        assert!(list_in(&root, old, false).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_path_key_merges_into_existing_target() {
+        let root = temp_root();
+        let old = "/tmp/src.md";
+        let new = "/tmp/dst.md";
+        let a = snapshot_in(&root, old, b"# from-src", "save").unwrap();
+        let b = snapshot_in(&root, new, b"# from-dst", "save").unwrap();
+        rename_path_key_in(&root, old, new).unwrap();
+        let idx = load_index(&doc_dir(&root, new), new);
+        let ids: Vec<&str> = idx.versions.iter().map(|v| v.id.as_str()).collect();
+        assert!(ids.contains(&a.id.as_str()), "来源版本丢了：{ids:?}");
+        assert!(ids.contains(&b.id.as_str()), "目标已有版本丢了：{ids:?}");
+        assert_eq!(idx.versions.len(), 2);
+        assert_eq!(fs::read_to_string(version_file(&doc_dir(&root, new), &a.id)).unwrap(), "# from-src");
+        assert_eq!(fs::read_to_string(version_file(&doc_dir(&root, new), &b.id)).unwrap(), "# from-dst");
+        assert!(!doc_dir(&root, old).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_path_key_noop_when_source_missing_or_same() {
+        let root = temp_root();
+        let old = "/tmp/none.md";
+        let new = "/tmp/other.md";
+        rename_path_key_in(&root, old, new).unwrap();
+        assert!(!doc_dir(&root, new).exists(), "没有旧历史时不应凭空建目标目录");
+        let v = snapshot_in(&root, old, b"# one", "save").unwrap();
+        rename_path_key_in(&root, old, old).unwrap();
+        assert!(doc_dir(&root, old).exists());
+        assert!(list_in(&root, old, false).unwrap().iter().any(|x| x.id == v.id));
+        let _ = fs::remove_dir_all(&root);
     }
 }

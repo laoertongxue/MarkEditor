@@ -87,6 +87,7 @@ import { elementToPng, elementToPngPages, makeExportStage, printHtml, runExportS
 import { createLibrary, type NoteCard } from './library'
 import { draftKeyFor, draftKeyForPath } from './draft-key'
 import { planCadence } from './save-cadence'
+import { insideInlineCode } from './editor-context'
 import { prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
 import {
@@ -618,17 +619,31 @@ const sidebarSearchEl = (() => {
     <div class="panel-empty">按文件名筛选；也可以按正文在整个笔记库中查找。</div>
     <div id="file-filter-hits"></div>
     <button type="button" id="vault-search" class="panel-btn">在笔记库中查找正文</button>
+    <div id="vault-status" class="panel-empty"></div>
     <div id="vault-hits"></div>
   `
   const input = el.querySelector('input')!
   const fileHits = el.querySelector<HTMLElement>('#file-filter-hits')!
   const paintFileFilter = () => {
     fileHits.replaceChildren()
-    for (const note of library.match(input.value)) {
+    const q = input.value.trim()
+    if (!q) return
+    const hits = library.match(q)
+    if (!hits.length) {
+      const empty = document.createElement('div')
+      empty.className = 'panel-empty'
+      empty.textContent = '没有匹配的文件。'
+      fileHits.appendChild(empty)
+      return
+    }
+    for (const note of hits) {
+      const rel = library.relPathOf(note.path)
       const b = document.createElement('button')
       b.type = 'button'
       b.className = 'panel-btn'
-      b.textContent = note.title || note.path.split(/[\\/]/).pop() || note.path
+      b.title = rel
+      const base = note.title || rel.split(/[\\/]/).pop() || note.path
+      b.textContent = rel && rel !== base ? `${base} · ${rel}` : base
       b.onclick = () => void openDoc(note.path, true)
       fileHits.appendChild(b)
     }
@@ -656,11 +671,8 @@ const mindmapView = createMindmapView()
 const presentView = createPresentView()
 const library = createLibrary({
   onOpen: (path) => void openDoc(path, true),
-  onToggleStar: (note) => void updateNote(note, { starred: !note.starred }),
   onPickRoot: () => void pickNotesRoot(),
-  onCreate: () => void createLibraryNote(),
   onTrash: () => trashPanel.show(),
-  onTags: (note, tags) => void updateNote(note, { tags }),
 })
 
 const proxy = new Proxy(overlay, {
@@ -863,6 +875,8 @@ async function main() {
   shelfBody.appendChild(sidebarSearchEl)
   shelfBody.appendChild(backlinksPanel.el)
   void refreshLibrary()
+  // 冷启动多文件（Finder 多选/命令行多个）：首篇已打开，其余逐个开新标签。
+  if (pending.length > 1) void openManyPaths(pending.slice(1))
   document.body.appendChild(settingsPanel.el)
   document.body.appendChild(readingPanel.el)
   document.querySelector('#workarea')!.appendChild(outlinePanel.el)
@@ -908,20 +922,17 @@ async function main() {
       updateDocStats()
     }, 120)
   })
-  // 字体/样式真正就绪后再校准一次：生产构建里 CSS 可能比 JS 晚到，
-  // 早校准会把 charsPerLine 算成默认字体（实测 25 字/行 vs 真实的 48）。
-  void document.fonts.ready.then(() => {
+  // 字体/样式就绪后只校准一次：多个触发源（fonts.ready / 400ms / load）合并，避免反复全量重排。
+  let layoutSettled = false
+  const settleLayout = (): void => {
+    if (layoutSettled) return
+    layoutSettled = true
     v.relayout()
     updateDocStats()
-  })
-  window.setTimeout(() => {
-    v.relayout()
-    updateDocStats()
-  }, 400)
-  window.addEventListener('load', () => {
-    v.relayout()
-    updateDocStats()
-  })
+  }
+  void document.fonts.ready.then(settleLayout)
+  window.setTimeout(settleLayout, 400)
+  window.addEventListener('load', settleLayout)
   // 大纲高亮与“第 N 行”跟着视口走（没点过正文时以视口顶部块为准）。
   let scrollTick = 0
   scroller.addEventListener(
@@ -1116,7 +1127,7 @@ async function openDoc(path: string, newTab: boolean): Promise<DocMeta> {
 }
 
 /** 新建一个空文档（新标签页）。 */
-async function newDoc(): Promise<DocMeta> {
+async function newDoc(forceHideWelcome = true): Promise<DocMeta> {
   const id = `t${++tabSeq}`
   const meta = await invoke<DocMeta>('new_document', { tab: id })
   const t: Tab = {
@@ -1140,7 +1151,7 @@ async function newDoc(): Promise<DocMeta> {
   tabs.push(t)
   await gotoTab(id)
   beginEmptyEdit()
-  if (shellReady) updateWelcome(true)
+  if (shellReady && forceHideWelcome) updateWelcome(true)
   offerAutosaveOnce()
   return meta
 }
@@ -1159,6 +1170,7 @@ function syncTopbarHeight() {
 
 /** 切到某个标签页（重建视图 + 恢复光标状态）。 */
 async function gotoTab(id: string): Promise<void> {
+  clearImageSelection()
   const target = tabs.find((t) => t.id === id)
   if (!target) return
   const switched = id !== curId
@@ -1214,6 +1226,7 @@ async function gotoTab(id: string): Promise<void> {
 async function closeTab(id: string): Promise<boolean> {
   const t = tabs.find((x) => x.id === id)
   if (!t) return true
+  if (t.id === curId) await editTail.get(t.id)
   if (t.dirty) {
     if (t.id !== curId) await gotoTab(t.id)
     const choice = await askSave(tabTitle(t), !!t.restoredPending, !t.path)
@@ -1233,7 +1246,12 @@ async function closeTab(id: string): Promise<boolean> {
     curId = ''
     const next = tabs[Math.min(i, tabs.length - 1)]
     if (next) await gotoTab(next.id)
-    else await newDoc()
+    else {
+      // 关掉最后一个标签：回到欢迎页（不是永久压在空白未命名页后面）。
+      await newDoc(false)
+      welcomeDismissed = false
+      updateWelcome()
+    }
   }
   renderTabBar()
   return true
@@ -1248,7 +1266,13 @@ async function saveTab(t: Tab): Promise<boolean> {
   try {
     // 与 loadSourcePane 一样：先等编辑队列，避免 Enter 未落盘就保存。
     await editTail.get(t.id)
+    const revAtSave = t.rev
     const out = await invoke<SaveOut>('save_document', { tab: t.id })
+    // 保存期间又输入过（rev 变了）：磁盘上只是旧版本，不能清脏标记/草稿。
+    if (t.rev !== revAtSave) {
+      renderTabBar()
+      return true
+    }
     t.dirty = false
     t.savedAt = Date.now()
     if (t.id === curId) {
@@ -1328,8 +1352,11 @@ async function onCloseRequested() {
   closePrompt = true
   try {
     for (const t of [...tabs]) {
-      if (!tabs.includes(t) || !t.dirty) continue
+      if (!tabs.includes(t)) continue
       await gotoTab(t.id)
+      // 先等该标签的编辑队列落地，再看 dirty（极快「打字后立刻关窗」不丢最后一笔）。
+      await editTail.get(t.id)
+      if (!t.dirty) continue
       const choice = await askSave(tabTitle(t), !!t.restoredPending, !t.path)
       if (choice === 'cancel') return
       if (choice === 'save') {
@@ -1673,19 +1700,40 @@ function toggleMode(): void {
 
 
 function wireSidebarChrome(): void {
-  for (const b of document.querySelectorAll<HTMLButtonElement>('#shelf-dock .dock-btn[data-tab]')) {
+  const dockTabs = [...document.querySelectorAll<HTMLButtonElement>('#shelf-dock .dock-btn[data-tab]')]
+  // 三块内容区与 tab 关联（aria-controls 在 index.html；这里补 tabpanel 语义）。
+  library.el.setAttribute('role', 'tabpanel')
+  library.el.setAttribute('aria-labelledby', 'dock-files')
+  sidebarSearchEl.setAttribute('role', 'tabpanel')
+  sidebarSearchEl.setAttribute('aria-labelledby', 'dock-search')
+  backlinksPanel.el.setAttribute('role', 'tabpanel')
+  backlinksPanel.el.setAttribute('aria-labelledby', 'dock-backlinks')
+  for (const b of dockTabs) {
     b.addEventListener('click', () => {
       const tab = b.dataset.tab as SidebarTab
       if (!tab) return
       if (prefs.showSidebar && prefs.sidebarTab === tab) return
       setSidebarTab(tab)
     })
+    b.addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return
+      e.preventDefault()
+      const i = dockTabs.indexOf(b)
+      let next = i
+      if (e.key === 'ArrowRight') next = (i + 1) % dockTabs.length
+      else if (e.key === 'ArrowLeft') next = (i - 1 + dockTabs.length) % dockTabs.length
+      else if (e.key === 'Home') next = 0
+      else next = dockTabs.length - 1
+      const target = dockTabs[next]!
+      setSidebarTab(target.dataset.tab as SidebarTab)
+      target.focus({ preventScroll: true })
+    })
   }
   document.querySelector('#sidebar-collapse')?.addEventListener('click', () => toggleSidebar())
-  document
-    .querySelector('#shelf-search')
-    ?.addEventListener('click', () => setSidebarTab(prefs.sidebarTab === 'search' ? 'files' : 'search'))
-  document.querySelector('#shelf-new')?.addEventListener('click', () => void newDoc())
+  document.querySelector('#shelf-new')?.addEventListener('click', () => {
+    if (settings.notes_root) void createLibraryNote()
+    else void newDoc()
+  })
   document.querySelector('#shelf-settings')?.addEventListener('click', () => void openSettings())
   const split = document.querySelector<HTMLElement>('#sidebar-split')
   if (!split) return
@@ -2154,6 +2202,17 @@ function rememberRecent(path: string) {
 
 function wireInput() {
   // 点击渲染层 → 把点击位置换算成源码偏移 → 激活该块。
+  // 键盘 Space 勾选只触发 change、不经过 mousedown：按新的 checked 状态真正写回源码。
+  content.addEventListener('change', (e) => {
+    const t = e.target
+    if (!(t instanceof HTMLInputElement) || t.type !== 'checkbox') return
+    if (readOnly) {
+      t.checked = !t.checked
+      renderStats('只读模式不能修改任务')
+      return
+    }
+    void setTaskChecked(t, t.checked)
+  })
   content.addEventListener('dragover', (e) => {
     const types = e.dataTransfer?.types
     if (types && [...types].includes('application/x-mo-block')) e.preventDefault()
@@ -2176,6 +2235,10 @@ function wireInput() {
     // 任务列表的勾选框：点击 = 勾选/取消勾选（改源码里的 "[ ]" ↔ "[x]"）。
     if (t instanceof HTMLInputElement && t.type === 'checkbox') {
       e.preventDefault()
+      if (readOnly) {
+        renderStats('只读模式不能修改任务')
+        return
+      }
       void toggleTask(t)
       return
     }
@@ -2370,10 +2433,37 @@ function wireInput() {
   // 「更多」菜单。
   const moreBtn = document.querySelector<HTMLButtonElement>('#icon-more')!
   const moreMenu = document.querySelector<HTMLElement>('#more-menu')!
-  const setMenu = (open: boolean): void => {
+  const menuItems = (): HTMLButtonElement[] => [...moreMenu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')]
+  const setMenu = (open: boolean, restoreFocus = false): void => {
+    const was = !moreMenu.hidden
     moreMenu.hidden = !open
     moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false')
+    if (open) {
+      requestAnimationFrame(() => menuItems()[0]?.focus({ preventScroll: true }))
+    } else if (restoreFocus && was) {
+      moreBtn.focus({ preventScroll: true })
+    }
   }
+  moreMenu.addEventListener('keydown', (e) => {
+    const items = menuItems()
+    if (!items.length) return
+    const i = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      setMenu(false, true)
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault()
+      let next = i
+      if (e.key === 'ArrowDown') next = (i + 1 + items.length) % items.length
+      else if (e.key === 'ArrowUp') next = (i - 1 + items.length) % items.length
+      else if (e.key === 'Home') next = 0
+      else next = items.length - 1
+      items[next]?.focus()
+    }
+  })
+  moreMenu.addEventListener('click', (e) => {
+    if ((e.target as HTMLElement).closest('button[role="menuitem"]')) setMenu(false, true)
+  })
   moreBtn.addEventListener('click', (e) => {
     e.stopPropagation()
     setMenu(moreMenu.hasAttribute('hidden'))
@@ -2559,7 +2649,7 @@ function wireInput() {
         break
       case 'library':
         setSidebarTab('files')
-        library.el.focus()
+        library.focusActive()
         break
       case 'sidebar':
         toggleSidebar()
@@ -2631,6 +2721,7 @@ function wireInput() {
   })
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return
+    document.querySelector('.lib-ctx-menu')?.remove()
     setMenu(false)
     if (slashMenu.open) slashMenu.hide()
     else if (wikilinkMenu.open) wikilinkMenu.hide()
@@ -2942,11 +3033,15 @@ async function jumpToFootnote(sup: HTMLElement) {
  * 窗口重索引全都自动生效，不需要额外的历史机制。
  */
 async function toggleTask(input: HTMLInputElement) {
+  return setTaskChecked(input, !input.checked)
+}
+
+/** 按目标勾选态改源码（鼠标 mousedown 在默认切换前调用 toggleTask；键盘 Space 走 change）。 */
+async function setTaskChecked(input: HTMLInputElement, checked: boolean) {
   const li = input.closest('li') as HTMLElement | null
   const blk = li?.closest('.blk') as HTMLElement | null
   if (!li || !blk) return
   const index = Number(blk.dataset.index)
-  const checked = input.checked
   const tab = tid()
   lastEdit = enqueueTabEdit(tab, async () => {
     const src =
@@ -3153,6 +3248,10 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   renderTabBar()
   docCharsCache = -1
   scheduleDocInfo()
+  // 编辑/重挂后图片可能已不是同一个节点：悬空选中/手柄必须清掉，防止拖到错误块。
+  queueMicrotask(() => {
+    if (selectedImg && !selectedImg.isConnected) clearImageSelection()
+  })
   if (keepCaret) {
     scheduleIdle()
     return
@@ -4215,10 +4314,13 @@ async function renameCurrentDoc(): Promise<void> {
     if (t.id === curId) docPath = p
     sessionStorage.setItem('md-path', p)
     rememberReading(p, t.reading)
+    // 草稿键按路径 FNV：改名后旧键的草稿删掉（新路径由 Rust 迁移历史/标签/同步状态）。
+    if (oldPath && oldPath !== p) void invoke('delete_draft', { key: draftKeyForPath(oldPath) }).catch(() => undefined)
     updateTitle()
     renderTabBar()
     rememberRecent(p)
-    void refreshLibrary()
+    await refreshLibrary()
+    if (prefs.showSidebar && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
     renderStats(`已重命名 · ${p.split(/[\\/]/).pop()}`)
   } catch (e) {
     renderStats(`重命名失败：${String(e)}`)
@@ -4274,19 +4376,20 @@ async function doOpen() {
  * 也不静默丢弃正在写的东西。存盘失败就不打开。
  */
 async function openPath(path: string) {
-  const t = cur()
-  if (t?.dirty) {
-    const choice = await askSave(tabTitle(t), !!t.restoredPending, !t.path)
-    if (choice === 'cancel') return
-    if (choice === 'save') {
-      const ok = await saveTab(t)
-      if (!ok) {
-        renderStats('保存失败，没打开')
-        return
-      }
+  // 始终开新标签：当前标签的未保存内容不受影响，不需要先保存/询问。
+  await openDoc(path, true)
+  updateWelcome(true)
+}
+
+/** 同一个路径打开失败（授权/权限/编码）时的统一提示，不吞错误。 */
+async function openManyPaths(paths: string[]): Promise<void> {
+  for (const p of paths) {
+    try {
+      await openPath(p)
+    } catch (e) {
+      renderStats(`没打开 ${p.split(/[\\/]/).pop() || p}：${String(e).replace(/^Error:\s*/, '')}`)
     }
   }
-  await openDoc(path, true)
 }
 
 // --- M6.1 搜索 / M9.1 查找替换 ------------------------------------------
@@ -4476,7 +4579,9 @@ async function jumpTo(block: number, globalU16: number, focus = true) {
 
 // --- M6.2 大纲 / 反向链接 / 导图演示 ------------------------------------
 
+let backlinksGen = 0
 async function refreshBacklinks(): Promise<void> {
+  const gen = ++backlinksGen
   const path = cur()?.path || docPath
   if (!path) {
     backlinksPanel.setEmpty('先打开一篇有路径的文档，才能查反向链接。')
@@ -4491,9 +4596,12 @@ async function refreshBacklinks(): Promise<void> {
   }
   try {
     const hits = await invoke<BacklinkHit[]>('find_backlinks', { target: path })
+    // 慢扫描回来时已切了文档/取消选择：丢弃过期结果，避免串台。
+    if (gen !== backlinksGen || (cur()?.path || docPath) !== path) return
     const label = path.split(/[\\/]/).pop() || path
     backlinksPanel.setItems(hits, label)
   } catch (e) {
+    if (gen !== backlinksGen) return
     backlinksPanel.setEmpty(`扫描失败：${String(e)}`)
   }
 }
@@ -4564,9 +4672,9 @@ async function refreshLibrary() {
   }
   const vault = notesRootCanon
   const p = norm(docPath)
-  const inVault = !!vault && !!p && p.toLowerCase().startsWith(vault.toLowerCase() + '/')
-  // 选了笔记库、且当前稿在其中（或还没打开稿）：书架显示整棵笔记库树。
-  const folder = vault && (!p || inVault) ? vault : p ? p.slice(0, p.lastIndexOf('/')) : ''
+  // 选了笔记库：书架始终显示整棵库（即使当前稿在库外，也不会悄悄切成任意目录）。
+  // 没选笔记库：单文件模式，书架显示当前稿所在目录。
+  const folder = vault || (p ? p.slice(0, p.lastIndexOf('/')) : '')
   library.setRoot(folder)
   library.setActive(docPath)
   wikiNotesAt = 0
@@ -4590,6 +4698,12 @@ async function refreshLibrary() {
   }
   if (gen !== refreshLibraryGen) return
   updateCrumb()
+  const newBtn = document.getElementById('shelf-new')
+  if (newBtn) {
+    const label = settings.notes_root ? '新建笔记' : '新建文档'
+    newBtn.title = label
+    newBtn.setAttribute('aria-label', label)
+  }
 }
 
 async function pickNotesRoot() {
@@ -4614,15 +4728,23 @@ async function createLibraryNote() {
 }
 
 async function updateNote(note: NoteCard, patch: { tags?: string[]; starred?: boolean }) {
-  const card = await invoke<NoteCard>('set_note_meta', {
-    path: note.path,
-    tags: patch.tags ?? note.tags,
-    starred: patch.starred ?? note.starred,
-  })
-  await refreshLibrary()
-  library.setActive(docPath || card.path)
-  updateCrumb()
-  if (settingsPanel.visible) settingsPanel.refreshDocTags()
+  try {
+    const card = await invoke<NoteCard>('set_note_meta', {
+      path: note.path,
+      tags: patch.tags ?? note.tags,
+      starred: patch.starred ?? note.starred,
+    })
+    await refreshLibrary()
+    library.setActive(docPath || card.path)
+    updateCrumb()
+    if (settingsPanel.visible) settingsPanel.refreshDocTags()
+  } catch (e) {
+    // 未选笔记库/稿在库外时 set_note_meta 必失败：明确告诉用户原因与下一步，不静默。
+    reportFailure(`星标/标签保存失败：${String(e).replace(/^Error:\s*/, '')}`, {
+      label: '选择笔记库',
+      run: () => void openSettings('files'),
+    })
+  }
 }
 
 function showLibraryContextMenu(x: number, y: number, path: string): void {
@@ -4660,6 +4782,26 @@ function showLibraryContextMenu(x: number, y: number, path: string): void {
   const rect = menu.getBoundingClientRect()
   menu.style.left = `${Math.min(x, window.innerWidth - rect.width - pad)}px`
   menu.style.top = `${Math.min(y, window.innerHeight - rect.height - pad)}px`
+  const btns = [...menu.querySelectorAll<HTMLButtonElement>('button')]
+  menu.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      menu.remove()
+      library.focusActive()
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) || !btns.length) return
+    e.preventDefault()
+    const cur = btns.indexOf(document.activeElement as HTMLButtonElement)
+    let next = cur < 0 ? 0 : cur
+    if (e.key === 'ArrowDown') next = (cur + 1 + btns.length) % btns.length
+    else if (e.key === 'ArrowUp') next = (cur - 1 + btns.length) % btns.length
+    else if (e.key === 'Home') next = 0
+    else next = btns.length - 1
+    btns[next]?.focus()
+  })
+  btns[0]?.focus({ preventScroll: true })
   const close = (ev: Event) => {
     if (ev.target instanceof Node && menu.contains(ev.target)) return
     menu.remove()
@@ -5037,7 +5179,7 @@ const baseCommands: CommandItem[] = [
   { id: 'toc', group: '段落', label: '插入目录', run: () => void insertToc() },
   { id: 'check-update', group: '帮助', label: '检查更新', run: () => void checkUpdates(true) },
   { id: 'mode', group: '视图', label: '显示 / 隐藏书架', hint: shortcutLabel('CmdOrCtrl+Shift+M'), run: toggleSidebar },
-  { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.el.focus() } },
+  { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.focusActive() } },
   { id: 'new', group: '文件', label: '新建文档', hint: shortcutLabel('CmdOrCtrl+N'), run: () => void newDoc() },
   { id: 'open', group: '文件', label: '打开文档', hint: shortcutLabel('CmdOrCtrl+O'), run: () => void doOpen() },
   { id: 'save', group: '文件', label: '保存', hint: shortcutLabel('CmdOrCtrl+S'), run: () => void doSave() },
@@ -5308,7 +5450,7 @@ async function trashCurrentFile(): Promise<void> {
     renderStats('当前文档还没有保存路径')
     return
   }
-  if (!(await askInApp(`把「${pathLabel(t.path)}」移入系统回收站？文件还在，可以再放回。`, '移入回收站'))) return
+  if (!(await askInApp(`把「${pathLabel(t.path)}」移入回收站？文件会移到墨的应用数据回收站（可在应用内恢复），不会进系统废纸篓。`, '移入回收站'))) return
   if (t.dirty && !(await saveTab(t))) return
   try {
     await invoke('trash_file', { path: t.path })
@@ -5645,6 +5787,12 @@ async function refreshWikilinkMenu(normSrc: string, normCaret: number): Promise<
     wikilinkMenu.hide()
     return
   }
+  // 代码块/行内代码里的 `[[` 是代码，不是双链补全。
+  const curMeta = activeBlock >= 0 ? blockMeta(tid(), activeBlock) : undefined
+  if ((curMeta && (curMeta.kind === KIND.CODE || curMeta.kind === KIND.HTML)) || insideInlineCode(normSrc, normCaret)) {
+    wikilinkMenu.hide()
+    return
+  }
   const match = detectWikilink(normSrc, normCaret)
   if (!match) {
     wikilinkMenu.hide()
@@ -5731,6 +5879,12 @@ async function applyWikilink(item: WikiItem, match: WikiMatch): Promise<void> {
 
 function refreshSlashMenu(normSrc: string, normCaret: number): void {
   if (viewMode === 'source' || readOnly || proxy.ime.isComposing) {
+    slashMenu.hide()
+    return
+  }
+  // 代码块/行内代码里的 `/` 不弹斜杠菜单，避免吞掉 Enter。
+  const curMeta = activeBlock >= 0 ? blockMeta(tid(), activeBlock) : undefined
+  if ((curMeta && (curMeta.kind === KIND.CODE || curMeta.kind === KIND.HTML)) || insideInlineCode(normSrc, normCaret)) {
     slashMenu.hide()
     return
   }
@@ -6385,6 +6539,14 @@ const ctxMenu = createContextMenu([])
 
 let fmOpen = false
 let selectedImg: HTMLImageElement | null = null
+
+/** 清掉图片选中态与浮动手柄（切标签、块重挂/改内容后调用）。 */
+function clearImageSelection(): void {
+  selectedImg?.classList.remove('md-selected')
+  selectedImg = null
+  content.querySelectorAll('img.md-selected').forEach((n) => n.classList.remove('md-selected'))
+  document.getElementById('img-handle')?.remove()
+}
 let findGen = 0
 let vaultGen = 0
 
@@ -6665,40 +6827,62 @@ function nudgeFindClear(): void {
 async function searchVault(query: string): Promise<void> {
   const q = query.trim()
   const host = document.getElementById('vault-hits')
+  const status = document.getElementById('vault-status')
+  const setStatus = (text: string, withPicker = false): void => {
+    if (!status) return
+    status.replaceChildren()
+    status.textContent = text
+    if (withPicker) {
+      const pick = document.createElement('button')
+      pick.type = 'button'
+      pick.className = 'panel-btn'
+      pick.textContent = '选择笔记库文件夹'
+      pick.onclick = () => void pickNotesRoot()
+      status.appendChild(pick)
+    }
+  }
+  host?.replaceChildren()
   if (!q) {
-    renderStats('先输入要查找的文字')
+    setStatus('先输入要查找的文字。')
     return
   }
   if (!settings.notes_root) {
-    renderStats('还没有笔记库。选择一个文件夹后，才能在笔记库中查找。')
+    setStatus('还没有笔记库。选择一个文件夹后，才能在笔记库中查找。', true)
     return
   }
   const gen = ++vaultGen
-  renderStats('正在笔记库中查找…')
-  const hits = await invoke<{ path: string; line: number; preview: string }[]>('search_notes', {
-    query: q,
-    limit: 80,
-  })
-  if (gen !== vaultGen || !host) return
-  host.replaceChildren()
-  if (!hits.length) {
-    renderStats('笔记库里没有找到')
-    return
-  }
-  for (const hit of hits) {
-    const b = document.createElement('button')
-    b.type = 'button'
-    b.className = 'panel-btn'
-    b.textContent = `${hit.path.split(/[\\/]/).pop() || hit.path} · ${hit.preview}`
-    b.onclick = () => {
-      vaultGen++
-      void openDoc(hit.path, true).then(() => {
-        if (hit.line > 0) void jumpToDocLine(hit.line)
-      })
+  setStatus('正在笔记库中查找…')
+  try {
+    const hits = await invoke<{ path: string; line: number; preview: string }[]>('search_notes', {
+      query: q,
+      limit: 80,
+    })
+    if (gen !== vaultGen || !host) return
+    host.replaceChildren()
+    if (!hits.length) {
+      setStatus('笔记库里没有找到匹配的正文。')
+      renderStats('笔记库里没有找到')
+      return
     }
-    host.appendChild(b)
+    setStatus(`找到 ${hits.length} 处`)
+    for (const hit of hits) {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'panel-btn'
+      b.textContent = `${hit.path.split(/[\\/]/).pop() || hit.path} · ${hit.preview}`
+      b.onclick = () => {
+        vaultGen++
+        void openDoc(hit.path, true).then(() => {
+          if (hit.line > 0) void jumpToDocLine(hit.line)
+        })
+      }
+      host.appendChild(b)
+    }
+    renderStats(`笔记库 ${hits.length} 处`)
+  } catch (e) {
+    if (gen !== vaultGen) return
+    setStatus(`查找失败：${String(e).replace(/^Error:\s*/, '')}`)
   }
-  renderStats(`笔记库 ${hits.length} 处`)
 }
 
 function handleListTab(shift: boolean): boolean {
@@ -6782,6 +6966,7 @@ function mutateBlock(index: number, map: (src: string) => string): Promise<void>
 }
 
 function selectImage(img: HTMLImageElement): void {
+  if (selectedImg && !selectedImg.isConnected) clearImageSelection()
   content.querySelectorAll('img.md-selected').forEach((n) => n.classList.remove('md-selected'))
   selectedImg = img
   img.classList.add('md-selected')
@@ -7171,36 +7356,14 @@ function wireBlockGrip(el: HTMLElement, index: number): void {
   grip.className = 'blk-grip'
   grip.draggable = true
   grip.title = '拖动调整这段的顺序'
+  grip.setAttribute('aria-label', '拖动调整这段的顺序')
+  grip.tabIndex = -1
   grip.textContent = '⋮⋮'
   grip.addEventListener('dragstart', (e) => {
     e.dataTransfer?.setData('application/x-mo-block', String(index))
     if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
   })
   el.appendChild(grip)
-  el.querySelectorAll<HTMLElement>('li').forEach((li, i) => {
-    if (li.querySelector('.li-grip')) return
-    const g = document.createElement('button')
-    g.type = 'button'
-    g.className = 'li-grip'
-    g.draggable = true
-    g.title = '拖动调整这一条'
-    g.textContent = '⋮'
-    g.addEventListener('dragstart', (e) => {
-      e.stopPropagation()
-      e.dataTransfer?.setData('application/x-mo-li', `${index}:${i}`)
-      if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
-    })
-    g.addEventListener('dragover', (e) => e.preventDefault())
-    g.addEventListener('drop', (e) => {
-      e.preventDefault()
-      e.stopPropagation()
-      const raw = e.dataTransfer?.getData('application/x-mo-li') || ''
-      const [fromBlock, fromLine] = raw.split(':').map(Number)
-      if (fromBlock !== index || !Number.isFinite(fromLine)) return
-      void mutateBlock(index, (src) => reorderLines(src, fromLine, i) ?? src)
-    })
-    li.prepend(g)
-  })
 }
 
 async function fillLiveToc(el: HTMLElement, src: string): Promise<void> {
@@ -7667,16 +7830,24 @@ async function listenDragDrop() {
     await getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type !== 'drop') return
       const paths = event.payload.paths ?? []
-      const md = paths.find((p) => /\.md(own)?$/i.test(p))
-      if (md) {
-        void openDoc(md, true).catch(async () => {
-          await new Promise((r) => setTimeout(r, 50))
-          try {
-            await openDoc(md, true)
-          } catch (e) {
-            renderStats(`没打开：${String(e)}`)
+      const md = paths.filter((p) => /\.(md|markdown|mdown|mkd)$/i.test(p))
+      if (md.length) {
+        // 一次拖入多篇：逐篇开新标签；首篇失败时短暂重试（授权注册有微小异步）。
+        void (async () => {
+          for (let i = 0; i < md.length; i++) {
+            const p = md[i]!
+            try {
+              await openPath(p)
+            } catch {
+              await new Promise((r) => setTimeout(r, 50))
+              try {
+                await openPath(p)
+              } catch (e) {
+                renderStats(`没打开 ${p.split(/[\\/]/).pop() || p}：${String(e)}`)
+              }
+            }
           }
-        })
+        })()
         return
       }
       // 非 markdown 文件：明确说一声，别让人以为"没反应"。
@@ -7694,9 +7865,15 @@ async function listenDragDrop() {
 async function listenOpenRequests() {
   const { listen } = await import('@tauri-apps/api/event')
   await listen<string>('open-request', (event) => {
-    // 队列也要清：不刷新页面会重开旧文件。
-    void invoke<string[]>('take_pending_paths')
-    void openPath(event.payload)
+    // 队列里可能有同一批多选的其它文件；取走全部按序打开，不只处理事件里的第一个。
+    void (async () => {
+      try {
+        const queued = await invoke<string[]>('take_pending_paths')
+        await openManyPaths(queued.length ? queued : [event.payload])
+      } catch {
+        await openManyPaths([event.payload])
+      }
+    })()
   })
   // macOS 的 Opened 事件可能早于前端监听注册；补取一次启动队列，
   // 否则冷启动用“打开方式”仍然没有反应。

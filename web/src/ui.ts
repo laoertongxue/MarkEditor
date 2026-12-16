@@ -334,7 +334,12 @@ export function createOutlinePanel(onPick: (block: number) => void, onClose: () 
         if (rows[i].block <= block) cur = i
         else break
       }
-      rows.forEach((r, i) => r.el.classList.toggle('cur', i === cur))
+      rows.forEach((r, i) => {
+        const on = i === cur
+        r.el.classList.toggle('cur', on)
+        if (on) r.el.setAttribute('aria-current', 'location')
+        else r.el.removeAttribute('aria-current')
+      })
     },
     /** 填大纲：每项 {level, text, block}。 */
     setItems(items: { level: number; text: string; block: number }[]): void {
@@ -349,7 +354,9 @@ export function createOutlinePanel(onPick: (block: number) => void, onClose: () 
         return
       }
       for (const it of items) {
-        const row = document.createElement('div')
+        // 真实 button：可 Tab 聚焦、Enter/Space 跳转；cur 状态加 aria-current。
+        const row = document.createElement('button')
+        row.type = 'button'
         row.className = 'outline-row'
         row.dataset.level = String(Math.max(1, Math.min(6, it.level)))
         row.dataset.block = String(it.block)
@@ -477,11 +484,39 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   el.id = 'settings-page'
   el.className = 'settings-page'
   el.hidden = true
+  el.setAttribute('role', 'dialog')
+  el.setAttribute('aria-modal', 'true')
+  el.setAttribute('aria-labelledby', 'settings-title')
+  let settingsReturnFocus: HTMLElement | null = null
+  const setPageInert = (on: boolean): void => {
+    const app = document.getElementById('app') as (HTMLElement & { inert?: boolean }) | null
+    if (!app) return
+    if (on) app.inert = true
+    else app.inert = false
+  }
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || el.hidden) return
+    const focusables = [...el.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+    )].filter((n) => n.offsetParent !== null)
+    if (!focusables.length) return
+    const first = focusables[0]!
+    const last = focusables[focusables.length - 1]!
+    const active = document.activeElement
+    if (e.shiftKey && (active === first || !el.contains(active))) {
+      e.preventDefault()
+      last.focus()
+    } else if (!e.shiftKey && (active === last || !el.contains(active))) {
+      e.preventDefault()
+      first.focus()
+    }
+  })
 
   const head = document.createElement('div')
   head.className = 'settings-page-head'
   const headText = document.createElement('div')
   const title = document.createElement('h1')
+  title.id = 'settings-title'
   title.textContent = '应用设置'
   const sub = document.createElement('p')
   sub.textContent = '字号、版心、字体和栏宽都在「外观」'
@@ -952,7 +987,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   gHistory.classList.add('settings-history')
   const historySplit = document.createElement('p')
   historySplit.className = 'settings-note'
-  historySplit.textContent = '删文件进系统回收站。删版本进版本回收站，不占下面的份数，可以再放回。同步里的删除会在本地和远端一起发生。'
+  historySplit.textContent = '删文件进墨的应用数据回收站（可在应用内恢复，不进系统废纸篓）。删版本进版本回收站，不占下面的份数，可以再放回。同步里的删除会在本地和远端一起发生。'
   gHistory.appendChild(historySplit)
   const historyLimit = document.createElement('select')
   for (const n of [50, 100, 200, 500]) {
@@ -1450,6 +1485,8 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   function abandon(): void {
     const snap = openedSnap
     el.hidden = true
+    setPageInert(false)
+    if (settingsReturnFocus?.isConnected) settingsReturnFocus.focus({ preventScroll: true })
     if (snap) h.onAbandon(snap.settings, snap.prefs, snap.reading)
   }
 
@@ -1501,6 +1538,8 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       setCategory(activeCategory)
       settingsDirty = false
       updateDirty()
+      settingsReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setPageInert(true)
       el.hidden = false
       requestAnimationFrame(() => {
         navButtons.find((b) => b.dataset.category === activeCategory)?.focus({ preventScroll: true })
@@ -1511,6 +1550,8 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     },
     close(): void {
       el.hidden = true
+      setPageInert(false)
+      if (settingsReturnFocus?.isConnected) settingsReturnFocus.focus({ preventScroll: true })
     },
     /** 关闭、取消和 Esc 放弃这次修改。完成才写入。 */
     requestClose(): void {
@@ -2630,7 +2671,7 @@ export function createTrashPanel(h: TrashPanelHandlers) {
       purge.className = 'history-action ghost'
       purge.textContent = '彻底删除'
       purge.onclick = async () => {
-        if (!(await askInApp(`彻底删除「${entry.name}」？文件从系统回收站消失，不能再放回。`, '彻底删除'))) return
+        if (!(await askInApp(`彻底删除「${entry.name}」？文件会从墨的回收站消失，不能再放回。`, '彻底删除'))) return
         try {
           await h.purge(entry.id)
           await load()

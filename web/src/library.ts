@@ -17,11 +17,8 @@ export type LibraryFilter =
 
 type Handlers = {
   onOpen: (path: string) => void
-  onToggleStar: (note: NoteCard) => void
   onPickRoot: () => void
-  onCreate: () => void
   onTrash: () => void
-  onTags: (note: NoteCard, tags: string[]) => void
 }
 
 type Folder = {
@@ -48,6 +45,19 @@ export function createLibrary(h: Handlers) {
   const el = document.createElement('div')
   el.id = 'lib-tree'
   el.tabIndex = -1
+  el.addEventListener('keydown', (e) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    const rows = [...el.querySelectorAll<HTMLButtonElement>('.tree-row')]
+    const i = rows.indexOf(document.activeElement as HTMLButtonElement)
+    if (i < 0) return
+    e.preventDefault()
+    let next = i
+    if (e.key === 'ArrowDown') next = Math.min(rows.length - 1, i + 1)
+    else if (e.key === 'ArrowUp') next = Math.max(0, i - 1)
+    else if (e.key === 'Home') next = 0
+    else next = rows.length - 1
+    rows[next]?.focus()
+  })
   let notes: NoteCard[] = []
   let root = ''
   let active = ''
@@ -110,6 +120,10 @@ export function createLibrary(h: Handlers) {
   }
 
   const paint = () => {
+    // 重绘前记住键盘焦点行与滚动位置；重绘后还回去（书架命令/折叠/筛选不丢焦点）。
+    const activeEl = document.activeElement as HTMLElement | null
+    const focusKey = activeEl && el.contains(activeEl) ? activeEl.dataset.focusKey : ''
+    const prevScroll = el.scrollTop
     el.replaceChildren()
     const current = filter
     const tags = [...new Set(notes.flatMap((n) => n.tags))].sort((a, b) => a.localeCompare(b, 'zh'))
@@ -145,6 +159,8 @@ export function createLibrary(h: Handlers) {
       const b = row('tree-row tree-cat' + (on ? ' on' : ''), '', label, String(count))
       b.querySelector('.tree-ico')!.innerHTML = ICON.chevron + icon
       b.classList.toggle('open', on)
+      b.dataset.focusKey = `cat:${kind}`
+      b.setAttribute('aria-expanded', on ? 'true' : 'false')
       b.onclick = onClick
       el.appendChild(b)
     }
@@ -164,14 +180,33 @@ export function createLibrary(h: Handlers) {
     addCat('untagged', '无标签', ICON.tag, notes.filter((n) => n.tags.length === 0).length, () =>
       setFilter({ kind: 'untagged' }),
     )
-    if (current.kind === 'untagged') paintNotes(filtered(), 1)
+    if (current.kind === 'untagged') {
+      const list = filtered()
+      paintNotes(list, 1)
+      if (!list.length) {
+        const p = document.createElement('p')
+        p.className = 'lib-empty tree-indent'
+        p.textContent = '没有无标签的笔记。'
+        el.appendChild(p)
+      }
+    }
 
     addCat('starred', '星标', ICON.star, notes.filter((n) => n.starred).length, () =>
       setFilter({ kind: 'starred' }),
     )
-    if (current.kind === 'starred') paintNotes(filtered(), 1)
+    if (current.kind === 'starred') {
+      const list = filtered()
+      paintNotes(list, 1)
+      if (!list.length) {
+        const p = document.createElement('p')
+        p.className = 'lib-empty tree-indent'
+        p.textContent = '还没有星标笔记。右键笔记可以加星标。'
+        el.appendChild(p)
+      }
+    }
 
     const trash = row('tree-row', ICON.trash, '回收站')
+    trash.dataset.focusKey = 'trash'
     trash.onclick = () => h.onTrash()
     el.appendChild(trash)
 
@@ -188,15 +223,35 @@ export function createLibrary(h: Handlers) {
           `#${tag}`,
           String(notes.filter((n) => n.tags.includes(tag)).length),
         )
+        b.dataset.focusKey = `tag:${tag}`
+        b.setAttribute('aria-expanded', on ? 'true' : 'false')
         b.onclick = () => setFilter({ kind: 'tag', tag })
         el.appendChild(b)
-        if (on) paintNotes(filtered(), 1)
+        if (on) {
+          const list = filtered()
+          paintNotes(list, 1)
+          if (!list.length) {
+            const p = document.createElement('p')
+            p.className = 'lib-empty tree-indent'
+            p.textContent = '这个标签下还没有笔记。'
+            el.appendChild(p)
+          }
+        }
       }
     }
 
     const change = row('tree-row tree-change', ICON.folder, '更换目录')
+    change.dataset.focusKey = 'change'
     change.onclick = () => h.onPickRoot()
     el.appendChild(change)
+    // 还滚动位置与焦点（元素已被 replaceChildren 换新，按 focusKey 找回同一行）。
+    el.scrollTop = prevScroll
+    if (focusKey) {
+      const target = [...el.querySelectorAll<HTMLElement>('[data-focus-key]')].find(
+        (n) => n.dataset.focusKey === focusKey,
+      )
+      target?.focus({ preventScroll: true })
+    }
   }
 
   const paintNotes = (list: NoteCard[], depth: number) => {
@@ -206,8 +261,11 @@ export function createLibrary(h: Handlers) {
   const paintNote = (note: NoteCard, depth: number) => {
     const b = document.createElement('button')
     b.type = 'button'
-    b.className = 'lib-card tree-row tree-note' + (note.path === active ? ' on' : '')
+    const isActive = note.path === active
+    b.className = 'lib-card tree-row tree-note' + (isActive ? ' on' : '')
     b.dataset.path = note.path
+    b.dataset.focusKey = `note:${note.path}`
+    if (isActive) b.setAttribute('aria-current', 'true')
     b.style.paddingLeft = `${10 + depth * 16}px`
     b.innerHTML = `<span class="tree-ico file">${ICON.file}</span><span class="tree-label"></span>${
       note.starred ? `<span class="tree-star">${ICON.star}</span>` : ''
@@ -230,6 +288,8 @@ export function createLibrary(h: Handlers) {
         String(countIn(sub)),
       )
       b.style.paddingLeft = `${10 + indent * 16}px`
+      b.dataset.focusKey = `folder:${sub.path}`
+      b.setAttribute('aria-expanded', open ? 'true' : 'false')
       b.onclick = () => {
         if (collapsed.has(sub.path)) collapsed.delete(sub.path)
         else collapsed.add(sub.path)
@@ -252,12 +312,29 @@ export function createLibrary(h: Handlers) {
       el.hidden = !on
     },
     setRoot(path: string) {
+      if (path !== root) {
+        // 换目录/换库后不沿用旧筛选和折叠（否则可能显示空白/误折叠）。
+        filter = { kind: 'all' }
+        collapsed.clear()
+      }
       root = path
       paint()
     },
     setNotes(next: NoteCard[]) {
       notes = next
+      // 上次选中的标签在新库里不存在时回到全部笔记，避免空白无解释。
+      if (filter.kind === 'tag' && !next.some((n) => n.tags.includes((filter as { tag: string }).tag))) {
+        filter = { kind: 'all' }
+      }
       paint()
+    },
+    focusActive() {
+      const target =
+        el.querySelector<HTMLElement>('.lib-card.on') ??
+        el.querySelector<HTMLElement>('.tree-row.on') ??
+        el.querySelector<HTMLElement>('.tree-row') ??
+        el.querySelector<HTMLElement>('button')
+      target?.focus({ preventScroll: true })
     },
     setActive(path: string) {
       active = path
@@ -269,12 +346,16 @@ export function createLibrary(h: Handlers) {
     findByPath(path: string): NoteCard | null {
       return notes.find((n) => n.path === path) ?? null
     },
+    relPathOf(path: string): string {
+      return relPath(path)
+    },
     match(q: string): NoteCard[] {
       const s = q.trim().toLowerCase()
       if (!s) return []
-      return notes
-        .filter((n) => n.title.toLowerCase().includes(s) || n.path.toLowerCase().includes(s))
-        .slice(0, 40)
+      // 只匹配标题与相对路径（不把用户名/根目录名当命中）；不静默截断。
+      return notes.filter(
+        (n) => (n.title || '').toLowerCase().includes(s) || relPath(n.path).toLowerCase().includes(s),
+      )
     },
   }
 }

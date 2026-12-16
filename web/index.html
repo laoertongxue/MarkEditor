@@ -15,9 +15,6 @@
               <span class="brand-ver" id="brand-ver"></span>
             </div>
             <div class="shelf-actions">
-              <button id="shelf-search" class="icon-btn" type="button" title="筛文件" aria-label="筛文件">
-                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
-              </button>
               <button id="shelf-new" class="icon-btn" type="button" title="新建文档" data-accel="CmdOrCtrl+N" aria-label="新建文档">
                 <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
               </button>
@@ -28,17 +25,17 @@
           </div>
           <div id="sidebar-body"></div>
           <div id="shelf-dock" role="tablist" aria-label="书架视图">
-            <button type="button" class="dock-btn" data-tab="files" role="tab" aria-selected="true" title="笔记">
+            <button type="button" class="dock-btn" id="dock-files" data-tab="files" role="tab" aria-selected="true" aria-controls="lib-tree" title="笔记">
               <svg viewBox="0 0 24 24"><path d="M6 4h8l4 4v12H6z"/><path d="M14 4v4h4M9 12h6M9 16h6"/></svg>
             </button>
-            <button type="button" class="dock-btn" data-tab="search" role="tab" aria-selected="false" title="筛文件">
+            <button type="button" class="dock-btn" id="dock-search" data-tab="search" role="tab" aria-selected="false" aria-controls="sidebar-search" title="筛文件">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
             </button>
-            <button type="button" class="dock-btn" data-tab="backlinks" role="tab" aria-selected="false" title="双链">
+            <button type="button" class="dock-btn" id="dock-backlinks" data-tab="backlinks" role="tab" aria-selected="false" aria-controls="backlinks-panel" title="双链">
               <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L11 5"/><path d="M14 11a5 5 0 0 0-7.1 0L4.8 13.1a5 5 0 0 0 7.1 7.1L13 19"/></svg>
             </button>
             <span class="dock-sep" aria-hidden="true"></span>
-            <button type="button" class="dock-btn" id="shelf-settings" title="设置">
+            <button type="button" class="dock-btn" id="shelf-settings" title="设置" aria-label="设置" aria-haspopup="dialog">
               <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
             </button>
           </div>
@@ -120,7 +117,7 @@
       <div id="statusbar">
         <div id="stats" aria-live="polite"></div>
         <div class="status-left" title="文档状态">
-          <span id="status-saved">已保存</span>
+          <button type="button" id="status-saved" class="status-saved" aria-live="polite">已保存</button>
           <button type="button" id="status-chars" class="status-chip">0 字</button>
           <span id="status-line" class="status-chip faint">第 1 行</span>
         </div>

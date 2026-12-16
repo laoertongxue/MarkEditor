@@ -3017,7 +3017,7 @@ html[data-mode='minimal'] #srcmode {
   html[data-printing='1'] body {
     overflow: visible !important;
     background: var(--paper, #fff) !important;
-    color: var(--ink, #1f2328) !important;
+    color: var(--fg, #1f2328) !important;
   }
 
   html[data-printing='1'] #topbar,
@@ -3076,7 +3076,7 @@ html[data-mode='minimal'] #srcmode {
     padding: 0 !important;
     margin: 0 !important;
     background: var(--paper, #fff) !important;
-    color: var(--ink, #1f2328) !important;
+    color: var(--fg, #1f2328) !important;
   }
 
   html[data-printing='1'] #print-root .blk {
@@ -3204,7 +3204,7 @@ html[data-mode='minimal'] #srcmode {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: color-mix(in srgb, var(--ink) 28%, transparent);
+  background: color-mix(in srgb, var(--fg) 28%, transparent);
   backdrop-filter: blur(2px);
 }
 
@@ -3322,7 +3322,7 @@ html[data-mode='minimal'] #srcmode {
 }
 
 .history-time {
-  font-family: var(--mono);
+  font-family: var(--md-mono);
   font-size: 11.5px;
   color: var(--fg-dim);
 }
@@ -3389,7 +3389,7 @@ html[data-mode='minimal'] #srcmode {
   overflow: auto;
   flex: 1;
   max-height: 260px;
-  font-family: var(--mono);
+  font-family: var(--md-mono);
   font-size: 11.5px;
   line-height: 1.65;
   color: var(--fg-dim);
@@ -3457,7 +3457,7 @@ html[data-mode='minimal'] #srcmode {
   max-height: 320px;
   overflow: auto;
   background: var(--bg-panel);
-  font-family: var(--mono);
+  font-family: var(--md-mono);
   font-size: 11px;
   line-height: 1.6;
   color: var(--fg-dim);
@@ -3482,7 +3482,7 @@ html[data-mode='minimal'] #srcmode {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: color-mix(in srgb, var(--ink) 28%, transparent);
+  background: color-mix(in srgb, var(--fg) 28%, transparent);
   backdrop-filter: blur(2px);
 }
 
@@ -3571,7 +3571,7 @@ html[data-mode='minimal'] #srcmode {
 .trash-meta {
   font-size: 10.5px;
   color: var(--fg-faint);
-  font-family: var(--mono);
+  font-family: var(--md-mono);
 }
 
 .trash-actions {
@@ -3756,7 +3756,7 @@ html[data-mode='minimal'] #srcmode {
 
 /* ---- 阅读设置浮层 ---- */
 .reading-icon span {
-  font-family: var(--mono);
+  font-family: var(--md-mono);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: -0.04em;
@@ -3861,7 +3861,7 @@ html[data-mode='minimal'] #srcmode {
 .reading-hint {
   display: block;
   margin-top: 6px;
-  font-family: var(--mono);
+  font-family: var(--md-mono);
   font-size: 10.5px;
   color: var(--fg-faint);
 }
@@ -3903,7 +3903,7 @@ html[data-mode='minimal'] #srcmode {
 }
 
 .reading-preview-meta {
-  font-family: var(--mono);
+  font-family: var(--md-mono);
   font-size: 10.5px;
   color: var(--fg-faint);
 }
@@ -4148,7 +4148,7 @@ textarea:focus-visible,
   align-items: flex-start;
   justify-content: center;
   padding: 110px 20px 20px;
-  background: color-mix(in srgb, var(--ink) 26%, transparent);
+  background: color-mix(in srgb, var(--fg) 26%, transparent);
   backdrop-filter: blur(2px);
 }
 
@@ -4232,7 +4232,7 @@ textarea:focus-visible,
 }
 
 .command-row kbd {
-  font-family: var(--mono);
+  font-family: var(--md-mono);
   font-size: 10.5px;
   color: var(--fg-faint);
 }
@@ -4869,11 +4869,18 @@ img.md-selected { outline: 2px solid var(--accent, #0969da); outline-offset: 2px
   left: 2px;
   top: 2px;
   z-index: 2;
-  opacity: 0.35;
+  opacity: 0;
+  transition: opacity 0.12s ease;
 }
 
-.blk:hover .blk-grip {
-  opacity: 1;
+.blk:hover .blk-grip,
+.blk:focus-within .blk-grip {
+  opacity: 0.85;
+}
+
+/* 列表项不再单独插入常驻把手（任务项不再出现「⋮ ☑ 文本」双把手）。 */
+.li-grip {
+  display: none !important;
 }
 
 .math-edit {
@@ -4885,7 +4892,7 @@ img.md-selected { outline: 2px solid var(--accent, #0969da); outline-offset: 2px
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--paper);
-  color: var(--ink);
+  color: var(--fg);
 }
 
 .md-cell-range {
@@ -5054,7 +5061,7 @@ html[data-sidebar='0'] #sidebar { display: none !important; }
 .status-center { border-left-color: var(--border-soft); border-right-color: var(--border-soft); }
 
 /* --- 欢迎页 --- */
-#welcome { z-index: 15; background: var(--bg); gap: 24px; }
+#welcome { z-index: 30; background: var(--bg); gap: 24px; overflow-y: auto; justify-content: flex-start; padding: 7vh 24px 32px; }
 .welcome-mark { border-color: var(--accent); color: var(--accent); }
 .welcome-brand h1 { color: var(--fg); }
 .welcome-brand p { color: var(--fg-dim); }
@@ -5180,3 +5187,22 @@ button.status-chip[aria-pressed='true']::before {
   #statusbar .status-center { display: none; }
   #welcome { overflow-y: auto; justify-content: flex-start; padding: 28px 18px; }
 }
+
+
+/* --- P2 UI 打磨：大纲、状态栏、按钮语义 --- */
+.outline-row { display: block; width: 100%; border: 0; background: transparent; text-align: left; font-family: inherit; cursor: pointer; }
+#outline-panel .outline-close { width: 28px; height: 28px; display: grid; place-items: center; flex: none; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--fg-dim); font-size: 18px; line-height: 1; cursor: pointer; }
+#outline-panel .outline-close:hover { background: var(--pill-hover); color: var(--fg); }
+.outline-row.cur { background: var(--pill-hover); color: var(--fg); font-weight: 600; box-shadow: inset 2px 0 0 var(--accent); }
+
+#statusbar { height: 28px; font-size: 12px; }
+.status-right .status-chip { display: inline-flex; align-items: center; min-height: 24px; height: 24px; box-sizing: border-box; padding: 3px 10px 3px 22px; font-size: 12px; line-height: 1.2; }
+.status-saved { border: 0; background: transparent; padding: 0; font: inherit; color: inherit; cursor: default; }
+.status-saved.is-dirty { cursor: pointer; text-decoration: underline; }
+
+/* --- P2-23：五类 alert 各自浅底，不被末尾通用 background 覆盖 --- */
+#content .markdown-alert-note { background: #f2f5f3; border-left-color: var(--accent); }
+#content .markdown-alert-tip { background: #f1f6f2; border-left-color: var(--accent); }
+#content .markdown-alert-important { background: #f5f2fa; border-left-color: #7a5f9e; }
+#content .markdown-alert-warning { background: #faf5ea; border-left-color: var(--gold); }
+#content .markdown-alert-caution { background: #faf0ee; border-left-color: var(--danger); }

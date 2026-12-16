@@ -9,16 +9,38 @@ export function isTable(src: string): boolean {
 
 type Cell = { start: number; end: number; sep: boolean }
 
+/**
+ * 一行表格的单元格区间：兼容 GFM 可选的首/尾竖线（`a | b | c` 与 `| a | b | c |` 都合法）。
+ * 返回的 start/end 保留格内前后空格（插入光标/合并时再 trim）。
+ */
+function rowCellRanges(line: string): { start: number; end: number }[] {
+  const segs: { start: number; end: number }[] = []
+  let segStart = 0
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '|') {
+      segs.push({ start: segStart, end: i })
+      segStart = i + 1
+    }
+  }
+  segs.push({ start: segStart, end: line.length })
+  const trimmed = line.trim()
+  if (trimmed.startsWith('|')) segs.shift()
+  if (trimmed.endsWith('|') && segs.length) segs.pop()
+  return segs
+}
+
+function rowCellTexts(line: string): string[] {
+  return rowCellRanges(line).map((r) => line.slice(r.start, r.end).trim())
+}
+
 function tableCells(src: string): Cell[] {
   const cells: Cell[] = []
   let lineStart = 0
   for (const line of src.split('\n')) {
-    const sep = /:?-{3,}:?/.test(line) && line.includes('|') && !/[A-Za-z0-9\u4e00-\u9fff]/.test(line.replace(/[-:|\s]/g, ''))
+    const sep = isSep(line)
     if (line.includes('|')) {
-      const bars: number[] = []
-      for (let i = 0; i < line.length; i++) if (line[i] === '|') bars.push(lineStart + i)
-      for (let k = 0; k + 1 < bars.length; k++) {
-        cells.push({ start: bars[k] + 1, end: bars[k + 1], sep })
+      for (const r of rowCellRanges(line)) {
+        cells.push({ start: lineStart + r.start, end: lineStart + r.end, sep })
       }
     }
     lineStart += line.length + 1
@@ -42,8 +64,9 @@ export function tableCellOffset(src: string, at: number, dir: 1 | -1): number | 
 export function tableAddRow(src: string): string {
   const lines = src.replace(/\n$/, '').split('\n')
   const header = lines.find((l) => l.includes('|') && !isSep(l)) || '|  |'
-  const cols = Math.max(1, header.split('|').length - 2)
-  const row = `|${'  |'.repeat(cols)}`
+  const cols = Math.max(1, rowCellTexts(header).length)
+  const bordered = header.trim().startsWith('|') || header.trim().endsWith('|')
+  const row = bordered ? `|${'  |'.repeat(cols)}` : Array(cols).fill('  ').join('|')
   return `${lines.join('\n')}\n${row}`
 }
 
@@ -141,9 +164,14 @@ export function tableInsertCol(src: string, at: number): string {
     .map((line) => {
       if (!line.includes('|')) return line
       const parts = line.split('|')
-      if (parts.length < 3) return line
+      const cells = rowCellRanges(line).length
+      if (cells < 1) return line
+      const trimmed = line.trim()
+      const leading = trimmed.startsWith('|')
       const pad = isSep(line) ? ' --- ' : '  '
-      parts.splice(Math.min(parts.length - 1, col + 2), 0, pad)
+      // 目标: 插到光标所在列右侧；有无首尾竖线都用同一公式。
+      const insertAt = Math.min(parts.length, (leading ? 1 : 0) + Math.min(col + 1, cells))
+      parts.splice(insertAt, 0, pad)
       return parts.join('|')
     })
     .join('\n')
@@ -193,9 +221,9 @@ export function tableMerge(src: string, r0: number, c0: number, r1: number, c1: 
   const data: string[][] = []
   for (const line of src.split('\n')) {
     if (!line.includes('|') || isSep(line) || line.includes('mo-cols')) continue
-    const parts = line.split('|')
-    if (parts.length < 3) continue
-    data.push(parts.slice(1, -1).map((s) => s.trim()))
+    const parts = rowCellTexts(line)
+    if (!parts.length) continue
+    data.push(parts)
   }
   if (!data.length || bottom >= data.length) return src
   const cols = Math.max(...data.map((r) => r.length), right + 1)
@@ -276,18 +304,50 @@ export function withImageAlt(src: string, url: string, alt: string): string {
 
 /** 把标签写进文首 YAML。已有文首就替换 tags，没有就加在最前。 */
 export function tagsToFrontMatter(text: string, tags: string[]): string {
-  const body = tags.map((t) => `  - ${t.replace(/\n/g, '')}`).join('\n')
-  const block = tags.length ? `tags:\n${body}\n` : 'tags: []\n'
-  if (text.startsWith('---\n') || text.startsWith('---\r\n')) {
-    const nl = text.startsWith('---\r\n') ? '\r\n' : '\n'
-    const end = text.indexOf(`${nl}---`, 3)
-    if (end > 0) {
-      const fm = text.slice(4, end)
-      const rest = text.slice(end)
-      const next = fm.replace(/^tags:[\s\S]*?(?=\n[A-Za-z_]|\n*$)/, block.trimEnd())
-      const merged = /tags:/.test(fm) ? next : `${block}${fm}`
-      return `---${nl}${merged.replace(/^\n/, '')}${rest.startsWith(nl) ? rest : nl + rest}`
+  const open = /^---(\r?\n)/.exec(text)
+  const quote = (t: string) => JSON.stringify(t)
+  const tagLines = tags.length ? ['tags:', ...tags.map((t) => `  - ${quote(t)}`)] : ['tags: []']
+  if (open) {
+    const nl = open[1]
+    let pos = open[0].length
+    let fmEnd = -1
+    let closeEnd = -1
+    let delimiter = ''
+    while (pos <= text.length) {
+      const lineEnd = text.indexOf('\n', pos)
+      const rawEnd = lineEnd < 0 ? text.length : lineEnd
+      const line = text.slice(pos, rawEnd).replace(/\r$/, '')
+      if ((line === '---' || line === '...') && pos > open[0].length) {
+        fmEnd = pos
+        closeEnd = lineEnd < 0 ? text.length : lineEnd + 1
+        delimiter = line
+        break
+      }
+      if (lineEnd < 0) break
+      pos = lineEnd + 1
+    }
+    if (fmEnd > 0) {
+      const fm = text.slice(open[0].length, fmEnd).replace(/\r\n/g, '\n')
+      const fmLines = fm.replace(/\n+$/, '').split('\n')
+      // 只有像 YAML 键值（首行有 key:）才当作 front matter；否则 `---` 是水平线/正文分隔。
+      const first = fmLines.find((l) => l.trim() && !l.trim().startsWith('#'))
+      if (first && /^[^\s:#][^:]*:\s*/.test(first)) {
+        const i = fmLines.findIndex((l) => /^tags\s*:/.test(l))
+        let mergedLines: string[]
+        if (i >= 0) {
+          let j = i + 1
+          while (j < fmLines.length && (/^\s/.test(fmLines[j]!) || /^-/.test(fmLines[j]!))) j++
+          mergedLines = [...fmLines.slice(0, i), ...tagLines, ...fmLines.slice(j)]
+        } else {
+          mergedLines = [...tagLines, ...fmLines]
+        }
+        const body = text.slice(closeEnd)
+        return `---${nl}${mergedLines.join(nl)}${nl}${delimiter}${nl}${body}`
+      }
     }
   }
-  return `---\n${block}---\n\n${text}`
+  // 新建/保留 front matter：标签用 YAML 双引号，文档自身 EOL 沿用。
+  const nl = text.includes('\r\n') ? '\r\n' : '\n'
+  const block = `${tagLines.join(nl)}${nl}`
+  return `---${nl}${block}---${nl}${nl}${text}`
 }

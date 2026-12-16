@@ -59,12 +59,14 @@ export function makeExportStage(htmls: string[]): HTMLElement {
   stage.className = 'md-export-stage'
   stage.style.cssText =
     'position:absolute;left:-30000px;top:0;width:760px;background:#fff;color:#1f2328;padding:32px;'
-  for (const h of htmls) {
+  htmls.forEach((h, i) => {
     const d = document.createElement('div')
     d.className = 'blk'
+    // 与编辑器块同步 data-index：首块 40px H1 等规则在导出舞台同样命中。
+    d.dataset.index = String(i)
     d.innerHTML = h
     stage.appendChild(d)
-  }
+  })
   return stage
 }
 

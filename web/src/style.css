@@ -5138,3 +5138,21 @@ html[data-printing='1'] #sidebar { display: none !important; }
   border-width: 0 1.8px 1.8px 0;
   transform: rotate(45deg);
 }
+
+/* --- 禅模式：新外壳里连面包屑/动作行一起收起 --- */
+html[data-zen='1'] #docbar { display: none !important; }
+html[data-zen='1'] #mainpane { background: var(--bg); }
+
+/* --- 状态栏右侧：专注 / 打字机 / 禅 --- */
+.status-right { gap: 6px; }
+.status-right .status-chip { color: var(--fg-dim); }
+button.status-chip:hover { background: var(--pill-hover); color: var(--fg); }
+button.status-chip[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+button.status-chip[aria-pressed='true']::before {
+  background: var(--accent);
+  box-shadow: none;
+}

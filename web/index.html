@@ -76,10 +76,6 @@
                   <div class="menu-sep"></div>
                   <button type="button" data-cmd="reading-settings" role="menuitem">外观与阅读…</button>
                   <button type="button" data-cmd="word-count" role="menuitem">字数统计</button>
-                  <div class="menu-sep"></div>
-                  <button type="button" id="status-focus" role="menuitem" aria-pressed="false" title="专注模式 (F8)">专注</button>
-                  <button type="button" id="status-typewriter" role="menuitem" aria-pressed="false" title="打字机模式 (F9)">打字机</button>
-                  <button type="button" id="status-zen" role="menuitem" aria-pressed="false" title="禅模式">禅</button>
                 </div>
               </div>
             </div>
@@ -129,6 +125,11 @@
         </div>
         <div class="status-center" title="选区">
           <span id="status-perf" class="status-chip faint"></span>
+        </div>
+        <div class="status-right" title="视图模式">
+          <button type="button" id="status-focus" class="status-chip" aria-pressed="false" title="专注模式 (F8)">专注</button>
+          <button type="button" id="status-typewriter" class="status-chip" aria-pressed="false" title="打字机模式 (F9)">打字机</button>
+          <button type="button" id="status-zen" class="status-chip" aria-pressed="false" title="禅模式">禅</button>
         </div>
       </div>
 

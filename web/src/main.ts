@@ -967,6 +967,12 @@ async function main() {
   else if (uiShot === 'outline') setOutline(true)
   else if (uiShot === 'source') void toggleSourceMode()
   else if (uiShot === 'split') void toggleSplitPreview()
+  else if (uiShot === 'focus') {
+    toggleFocusMode()
+    void (window as unknown as { __mdFocusEditor?: () => Promise<boolean> }).__mdFocusEditor?.()
+  }
+  else if (uiShot === 'typewriter') toggleTypewriterMode()
+  else if (uiShot === 'zen') toggleZenMode(true)
 
   // ?verify=1 → 总验收：滚动 + 编辑 + 定位（含"滚动中输入"）
   if (params.has('verify')) {
@@ -5394,7 +5400,6 @@ const TYPEWRITER_KEY = 'md-typewriter'
 const ZEN_KEY = 'md-zen-mode'
 let typewriterMode = localStorage.getItem(TYPEWRITER_KEY) === '1'
 let zenMode = false
-let zenPrevSidebar: boolean | null = null
 
 function applyTypewriterChrome(): void {
   if (ui.statusTypewriter) {
@@ -5438,23 +5443,8 @@ function toggleZenMode(on?: boolean): void {
     applyZenChrome()
     return
   }
-  if (want) {
-    zenPrevSidebar = prefs.showSidebar
-    if (prefs.showSidebar) {
-      prefs.showSidebar = false
-      savePrefs()
-      applyPrefs()
-    }
-    zenMode = true
-  } else {
-    zenMode = false
-    if (zenPrevSidebar != null) {
-      prefs.showSidebar = zenPrevSidebar
-      zenPrevSidebar = null
-      savePrefs()
-      applyPrefs()
-    }
-  }
+  // 禅模式只靠 CSS 藏书架 / 大纲 / 文档栏 / 状态栏；不动偏好，退出时自然恢复。
+  zenMode = want
   applyZenChrome()
 }
 

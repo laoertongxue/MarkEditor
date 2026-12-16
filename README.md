@@ -158,7 +158,7 @@ src-tauri/          Rust：Tauri 命令、文档模型、块索引、渲染、�
   src/app/          文件、历史、回收站、笔记库、S3、搜索、导出、Word、草稿、拼写
 web/src/            前端：虚拟滚动器、代理 textarea、caret 映射、行内格式、表格/粘贴改写、面板
 web/test/           前端单元测试
-docs/               截图、问题清单与调整方案
+docs/               截图、当前问题清单（2026-12-16）、历史归档、审查原文与调整方案
 scripts/            本地打包辅助脚本
 .github/workflows/  CI（三平台测试 / 打包）+ Release 发布
 ```

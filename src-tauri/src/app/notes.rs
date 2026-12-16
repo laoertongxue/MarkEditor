@@ -251,6 +251,20 @@ pub struct BacklinkHit {
     pub line: u32,
 }
 
+/// 取不超过 `max_bytes` 的最长前缀，且落点一定在 UTF-8 字符边界上。
+///
+/// 超长中文/emoji 笔记按字节硬切会 panic；这里回退到前一个字符边界。
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// 扫描笔记库：谁用 Markdown 链接或 `[[wikilink]]` 链到了 `target`。
 pub fn find_backlinks(root: &str, target: &str) -> Result<Vec<BacklinkHit>, String> {
     let root_key = canonical_key(root)?;
@@ -277,12 +291,8 @@ pub fn find_backlinks(root: &str, target: &str) -> Result<Vec<BacklinkHit>, Stri
         let Ok(raw) = std::fs::read_to_string(&note.path) else {
             continue;
         };
-        // 大文件只扫前 256KB，够找链接。
-        let text = if raw.len() > 256 * 1024 {
-            &raw[..256 * 1024]
-        } else {
-            &raw
-        };
+        // 大文件只扫前 256KB，够找链接；按字符边界截断，中文/emoji 长文不能切半。
+        let text = utf8_prefix(&raw, 256 * 1024);
         let needles = [
             target_name.as_str(),
             target_stem.as_str(),
@@ -464,5 +474,52 @@ mod tests {
         assert!(hits.iter().any(|h| h.path.contains("枢纽")));
         assert!(hits.iter().any(|h| h.excerpt.contains("染色加工") || h.excerpt.contains("染整")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 反链扫描超长中文笔记在字符边界截断() {
+        let d = std::env::temp_dir().join(format!("md_backlinks_long_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("目标.md");
+        std::fs::write(&target, "# 目标\n\n正文\n").unwrap();
+        let mut long = String::from("# 长文\n\n第一行 [[目标]]a\n");
+        long.push_str(&"中".repeat(88_000));
+        long.push_str("\n\n末尾 [[目标]]\n");
+        assert!(long.len() > 256 * 1024 + 100, "测试文本应超过 256KiB");
+        assert!(
+            !long.is_char_boundary(256 * 1024),
+            "截断点必须落在中文字符中间，才能复现原 panic"
+        );
+        let src = d.join("长文.md");
+        std::fs::write(&src, &long).unwrap();
+
+        let hits = find_backlinks(d.to_str().unwrap(), target.to_str().unwrap()).unwrap();
+        let from_long: Vec<_> = hits.iter().filter(|h| h.path.ends_with("长文.md")).collect();
+        assert_eq!(from_long.len(), 1, "只应扫到截断前那一条链接且不 panic：{from_long:?}");
+        assert_eq!(from_long[0].line, 3, "截断不应改变截断前的行号");
+        assert!(from_long[0].excerpt.contains("[[目标]]"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn utf8前缀不切坏多字节字符() {
+        // 270000 字节纯中文：上限 262144 落在某个字的中间，应回退到 262143。
+        let zh = "中".repeat(90_000);
+        let cut = utf8_prefix(&zh, 256 * 1024);
+        assert_eq!(cut.len(), 262_143);
+        assert!(cut.len() <= 256 * 1024);
+        assert!(cut.chars().all(|c| c == '中'));
+
+        // 刚好落在字符边界、小串、上限为 0 都安全。
+        let exact = format!("aaa{}", "中");
+        assert_eq!(utf8_prefix(&exact, 3), "aaa");
+        assert_eq!(utf8_prefix(&exact, 4), "aaa");
+        assert_eq!(utf8_prefix(&exact, exact.len()), exact);
+        assert_eq!(utf8_prefix("短文本", 100), "短文本");
+        assert_eq!(utf8_prefix("abc", 0), "");
+        assert_eq!(utf8_prefix("a中", 2), "a");
+        assert_eq!(utf8_prefix("😀x", 3), "");
+        assert_eq!(utf8_prefix("😀x", 4), "😀");
     }
 }

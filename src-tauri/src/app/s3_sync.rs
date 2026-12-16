@@ -7,7 +7,7 @@
 //! 密钥暂时保存在本机 settings.json（后续可迁移到系统钥匙串）。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -570,10 +570,13 @@ pub fn sync_root(cfg: &SyncConfig, open_paths: &[String], allow_delete: bool) ->
             };
             rest
         };
-        if rel.is_empty() || rel.contains("..") {
-            continue;
+        match safe_remote_rel(rel) {
+            Some(rel) => {
+                remote.insert(rel, key.clone());
+            }
+            // 非法 key 不参与下载/删除，并让用户看到被忽略的条目。
+            None => result.errors.push(format!("远端 key 已忽略（路径不安全）：{key}")),
         }
-        remote.insert(rel.to_string(), key.clone());
     }
 
     if list_ok {
@@ -702,7 +705,11 @@ pub fn sync_root(cfg: &SyncConfig, open_paths: &[String], allow_delete: bool) ->
 
     // 远端有、本地没有的文件：下载。
     for (rel, key) in &remote {
-        let local = root.join(rel);
+        // 落盘前再校验一次，且目标只从同步根逐段拼出来，绝不直接 join 未校验的远端 key。
+        let Some(local) = download_target(&root, rel) else {
+            result.errors.push(format!("远端 key 已忽略（路径不安全）：{key}"));
+            continue;
+        };
         if local.exists() || !syncable(&local) {
             continue;
         }
@@ -724,7 +731,20 @@ pub fn sync_root(cfg: &SyncConfig, open_paths: &[String], allow_delete: bool) ->
             continue;
         }
         if let Some(dir) = local.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                result.errors.push(format!("{}：创建目录失败：{e}", local.display()));
+                continue;
+            }
+            // 目录建好后解析真实路径，确认没被同步根里的符号链接带到根外。
+            match dir.canonicalize() {
+                Ok(real) if real.starts_with(&root) => {}
+                _ => {
+                    result
+                        .errors
+                        .push(format!("{}：目标目录不在同步根内，已跳过", local.display()));
+                    continue;
+                }
+            }
         }
         match super::atomic::atomic_write(&local, &bytes) {
             Ok(()) => {
@@ -746,6 +766,46 @@ pub fn sync_root(cfg: &SyncConfig, open_paths: &[String], allow_delete: bool) ->
     let _ = save_state(&state);
     result.skipped += result.errors.len();
     Ok(result)
+}
+
+/// 校验并规范化远端相对 key（去掉同步前缀后的部分），只接受同步根内的普通相对路径。
+///
+/// 先把 `\` 当分隔符归一化，再逐段检查：空段、`.`、`..`、NUL、冒号（盘符/ADS）以及
+/// 任何非 `Component::Normal` 的段一律拒绝。这样 `/abs.md`、`a/../../b.md`、`C:/x.md`、
+/// `a\..\b.md`、`a//b.md` 都进不了 `root.join(rel)`。
+fn safe_remote_rel(rel: &str) -> Option<String> {
+    let normalized = rel.replace('\\', "/");
+    if normalized.contains('\0') || normalized.contains(':') {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        // 逐段交给 Path 再确认一次：只允许普通段，拒绝根/前缀/父目录等组件。
+        let mut comps = Path::new(seg).components();
+        if !matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
+            return None;
+        }
+        segs.push(seg);
+    }
+    Some(segs.join("/"))
+}
+
+/// 远端 key 在同步根下的落盘目标：基于 canonical 的 `root` 逐段拼接，
+/// 每一段都必须是普通相对段；非法 key 返回 None（调用方跳过并记错误）。
+fn download_target(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = safe_remote_rel(rel)?;
+    let mut target = root.to_path_buf();
+    for seg in rel.split('/') {
+        let mut comps = Path::new(seg).components();
+        if !matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
+            return None;
+        }
+        target.push(seg);
+    }
+    Some(target)
 }
 
 fn relative_path(root: &Path, path: &Path) -> Option<String> {
@@ -798,5 +858,48 @@ mod tests {
         assert_eq!(keys, vec!["notes/a.md", "notes/b.md"]);
         assert!(truncated);
         assert_eq!(next.as_deref(), Some("tok+/="));
+    }
+
+    #[test]
+    fn 远端key只接受同步根内的普通相对路径() {
+        let root = Path::new("/tmp/md-sync-root");
+        let rejected = [
+            "",
+            "/abs.md",
+            "a/../../b.md",
+            "a/../b.md",
+            "../b.md",
+            "..",
+            ".",
+            "C:/x.md",
+            "C:\\x.md",
+            "a\\..\\b.md",
+            "\\abs.md",
+            "a//b.md",
+            "a/./b.md",
+            "dir/",
+            "a\0b.md",
+            "a:b.md",
+            "//server/share/x.md",
+        ];
+        for bad in rejected {
+            assert!(safe_remote_rel(bad).is_none(), "应拒绝非法远端 key：{bad:?}");
+            assert!(
+                download_target(root, bad).is_none(),
+                "非法 key 不应得到落盘路径：{bad:?}"
+            );
+        }
+
+        for (raw, want) in [
+            ("dir/ok.md", "dir/ok.md"),
+            ("a b.md", "a b.md"),
+            ("a/带 空格.md", "a/带 空格.md"),
+            ("a\\b.md", "a/b.md"),
+        ] {
+            assert_eq!(safe_remote_rel(raw).as_deref(), Some(want), "raw={raw:?}");
+            let target = download_target(root, raw).expect("合法 key 应有落盘路径");
+            assert_eq!(target, root.join(want));
+            assert!(target.starts_with(root), "落盘目标必须在同步根内：{}", target.display());
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! 最小 docx：标题、段落、列表、代码、加粗、斜体、链接、文档旁边已有的图片。
 //! STORE 方式打包，不引入压缩库。用户点导出才走这里。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn export_docx(text: &str, doc_dir: &Path) -> Vec<u8> {
     let mut images: Vec<(String, Vec<u8>)> = Vec::new();
@@ -514,12 +514,65 @@ fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+/// Word 导出只认写入器能正确声明/命名的图片格式（见 `[Content_Types].xml`）。
+const DOCX_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg"];
+
+/// 解析 Markdown 里的图片地址：只允许文档目录内的相对路径图片。
+///
+/// 先拒绝空串、`..`、绝对路径、盘符/前缀、网络/data 等 scheme，再对文档目录和候选文件
+/// 都做 canonicalize，确认真实路径仍在文档目录内（符号链接逃逸会被拦下），
+/// 最后要求请求路径与真实文件都在图片扩展名白名单内。
 fn resolve_image(doc_dir: &Path, url: &str) -> Option<PathBuf> {
-    if url.is_empty() || url.contains("..") || url.starts_with("http://") || url.starts_with("https://") {
+    let url = url.trim();
+    if url.is_empty() || url.contains("..") || url.contains('\0') {
         return None;
     }
-    let p = doc_dir.join(url.trim());
-    if p.is_file() { Some(p) } else { None }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("asset:")
+        || lower.starts_with("file:")
+        || lower.starts_with("//")
+    {
+        return None;
+    }
+    let rel = Path::new(url);
+    if rel.is_absolute() {
+        return None;
+    }
+    // 只接受普通相对段：`./a.png`、`a/./b.png`、`C:/x.png`、UNC 前缀等一律拒绝。
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let ext = rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !DOCX_IMAGE_EXTS.contains(&ext.as_str()) {
+        return None;
+    }
+    // 文档目录 canonicalize 失败（不存在/无权限）时宁可不嵌图，也不去猜路径。
+    let doc_root = doc_dir.canonicalize().ok()?;
+    if !doc_root.is_dir() {
+        return None;
+    }
+    let real = doc_root.join(rel).canonicalize().ok()?;
+    if !real.starts_with(&doc_root) || !real.is_file() {
+        return None;
+    }
+    // 真实文件也必须在白名单内：防文档目录内 `.png -> .txt` 这类符号链接。
+    let real_ext = real
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !DOCX_IMAGE_EXTS.contains(&real_ext.as_str()) {
+        return None;
+    }
+    Some(real)
 }
 
 fn escape(s: &str) -> String {
@@ -639,5 +692,77 @@ mod tests {
         assert!(xml.contains("highlight"));
         assert!(xml.contains("superscript"));
         assert!(xml.contains("<w:b/>"));
+    }
+
+    fn zip_contains(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn docx_只嵌入文档目录内的白名单图片() {
+        let root = std::env::temp_dir().join(format!("md_docx_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let doc_dir = root.join("doc");
+        std::fs::create_dir_all(doc_dir.join("sub")).unwrap();
+        std::fs::write(doc_dir.join("a.png"), b"PNG-INSIDE-A").unwrap();
+        std::fs::write(doc_dir.join("inside-abs.png"), b"PNG-INSIDE-ABS").unwrap();
+        std::fs::write(doc_dir.join("note.txt"), b"DOC-TXT").unwrap();
+        let secret_txt = root.join("secret.txt");
+        std::fs::write(&secret_txt, b"SECRET-TXT").unwrap();
+        let secret_png = root.join("secret.png");
+        std::fs::write(&secret_png, b"SECRET-PNG").unwrap();
+
+        // 相对路径、白名单内的图片正常嵌入。
+        let embedded = export_docx("![图](a.png)\n", &doc_dir);
+        assert!(zip_contains(&embedded, b"word/media/image1.png"), "相对路径图片应嵌入");
+        assert!(zip_contains(&embedded, b"PNG-INSIDE-A"));
+
+        // 绝对路径（外部 .txt/.png）、`..` 穿越、网络/data URL，全部拒绝。
+        let mut cases = vec![
+            format!("![x]({})\n", secret_txt.display()),
+            format!("![x]({})\n", secret_png.display()),
+            format!("![x]({})\n", doc_dir.join("inside-abs.png").display()),
+            "![x](../secret.png)\n".to_string(),
+            "![x](../secret.txt)\n".to_string(),
+            "![x](sub/../../secret.png)\n".to_string(),
+            "![x](sub/../../secret.txt)\n".to_string(),
+            "![x](https://example.com/a.png)\n".to_string(),
+            "![x](http://example.com/a.png)\n".to_string(),
+            "![x](data:image/png;base64,AAAA)\n".to_string(),
+            "![x](note.txt)\n".to_string(),
+        ];
+        for md in cases.drain(..) {
+            let out = export_docx(&md, &doc_dir);
+            assert!(!zip_contains(&out, b"word/media/"), "不应嵌入图片：{md}");
+            assert!(!zip_contains(&out, b"SECRET-TXT"), "不应读到外部文件：{md}");
+            assert!(!zip_contains(&out, b"SECRET-PNG"), "不应读到外部文件：{md}");
+            assert!(!zip_contains(&out, b"PNG-INSIDE-ABS"), "绝对路径也不应嵌入：{md}");
+            assert!(!zip_contains(&out, b"DOC-TXT"), "非白名单扩展名不应嵌入：{md}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 符号链接指向文档目录之外：canonicalize 后不在 doc_dir 内，拒绝。
+            let escape = doc_dir.join("escape.png");
+            symlink(&secret_png, &escape).unwrap();
+            let out = export_docx("![x](escape.png)\n", &doc_dir);
+            assert!(!zip_contains(&out, b"word/media/"), "符号链接逃逸不应嵌入");
+            assert!(!zip_contains(&out, b"SECRET-PNG"), "符号链接指向的外部文件不能被读入");
+
+            // 文档目录内指向 .txt 的 .png 别名：真实扩展名不在白名单，拒绝。
+            let alias = doc_dir.join("alias.png");
+            symlink(doc_dir.join("note.txt"), &alias).unwrap();
+            let out = export_docx("![x](alias.png)\n", &doc_dir);
+            assert!(!zip_contains(&out, b"word/media/"), "真实文件不是白名单图片时不应嵌入");
+            assert!(!zip_contains(&out, b"DOC-TXT"));
+        }
+
+        // 文档目录不存在 / 无法 canonicalize 时不嵌入也不 panic。
+        let missing = root.join("no-such-doc-dir");
+        let out = export_docx("![x](a.png)\n", &missing);
+        assert!(!zip_contains(&out, b"word/media/"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -102,8 +102,12 @@ pub fn delete_draft(key: &str) -> Result<(), String> {
 }
 
 pub fn list_untitled() -> Vec<DraftInfo> {
-    let dir = drafts_root();
-    let Ok(rd) = std::fs::read_dir(&dir) else {
+    untitled_in(&drafts_root())
+}
+
+/// 列出目录里所有未绑定文件路径的草稿，按修改时间倒序。
+fn untitled_in(dir: &Path) -> Vec<DraftInfo> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -126,7 +130,6 @@ pub fn list_untitled() -> Vec<DraftInfo> {
         });
     }
     out.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
-    out.truncate(5);
     out
 }
 
@@ -147,5 +150,40 @@ mod tests {
         assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(safe_key(&k).is_ok());
         assert!(safe_key("../x").is_err());
+    }
+
+    #[test]
+    fn 未命名草稿列表不截断且按时间倒序() {
+        let d = std::env::temp_dir().join(format!("md_drafts_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // 7 条真实未命名草稿（超过原来的 5 条上限），再加一条绑定文件的草稿干扰。
+        for i in 1..=7u64 {
+            let meta = DraftMeta {
+                path: String::new(),
+                title: format!("草稿{i}"),
+                mtime_ms: 1_000 + i,
+            };
+            std::fs::write(
+                d.join(format!("untitled-t{i}.json")),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+        let bound = DraftMeta {
+            path: "/tmp/real.md".into(),
+            title: "已保存文档".into(),
+            mtime_ms: 9_999,
+        };
+        std::fs::write(d.join("untitled-t8.json"), serde_json::to_vec(&bound).unwrap()).unwrap();
+        std::fs::write(d.join("other-t9.json"), b"not json").unwrap();
+
+        let list = untitled_in(&d);
+        assert_eq!(list.len(), 7, "7 条未命名草稿都应返回，不能截断到 5");
+        assert_eq!(list[0].key, "untitled-t7");
+        assert_eq!(list[6].key, "untitled-t1");
+        assert!(list.iter().all(|x| x.path.is_empty() && x.title.starts_with("草稿")));
+        assert!(list.windows(2).all(|w| w[0].mtime_ms >= w[1].mtime_ms), "应按 mtime 倒序");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

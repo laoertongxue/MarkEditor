@@ -349,7 +349,10 @@ fn create_note(state: tauri::State<AppState>) -> Result<String, String> {
     Ok(path)
 }
 
-/// 选择笔记库目录，写入设置。
+/// 选择笔记库目录：只弹文件夹选择并返回 canonical 路径，不读写设置。
+///
+/// 设置页暂存后由 `finish()` 统一落盘，主界面的 `pickNotesRoot()` 自己保存；
+/// 这里落盘会让「取消设置」或旧值覆盖新路径。
 #[tauri::command]
 async fn pick_notes_root(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let Some(folder) = app.dialog().file().blocking_pick_folder() else {
@@ -357,9 +360,6 @@ async fn pick_notes_root(app: tauri::AppHandle) -> Result<Option<String>, String
     };
     let path = folder.into_path().map_err(|e| e.to_string())?;
     let key = canonical_key(&path.to_string_lossy())?;
-    let mut settings = app::settings::load_settings();
-    settings.notes_root = key.clone();
-    app::settings::save_settings(&settings)?;
     Ok(Some(key))
 }
 
@@ -946,6 +946,87 @@ async fn export_docx_file(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// 分页 PNG 的目标路径：第 1 页是保存框确认的路径，后续页是 `{stem}-2.png`、`{stem}-3.png`…
+fn pages_target_plan(path: &Path, len: usize) -> Vec<PathBuf> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut plan = Vec::with_capacity(len);
+    plan.push(path.to_path_buf());
+    if len > 1 {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
+        for i in 1..len {
+            plan.push(parent.join(format!("{stem}-{}.png", i + 1)));
+        }
+    }
+    plan
+}
+
+/// 后续页里已存在的目标（第 1 页是用户在保存框确认覆盖的，不算冲突）。
+fn pages_conflicts(plan: &[PathBuf]) -> Vec<PathBuf> {
+    plan.iter()
+        .skip(1)
+        // symlink_metadata：悬空符号链接也算已有文件，不能被后续页悄悄替换。
+        .filter(|p| p.symlink_metadata().is_ok())
+        .cloned()
+        .collect()
+}
+
+fn write_png_pages(path: &Path, pages: &[Vec<u8>]) -> Result<(), String> {
+    write_png_pages_with(path, pages, app::atomic::atomic_write)
+}
+
+/// 写分页 PNG：写任何文件前先检查后续页是否已有同名文件，有冲突就整体放弃；
+/// 中途失败只清理本次新写出的后续页，用户确认过的第 1 页保留。
+fn write_png_pages_with<F>(path: &Path, pages: &[Vec<u8>], mut write: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &[u8]) -> Result<(), String>,
+{
+    if pages.is_empty() {
+        return Err("没有可以保存的图片".into());
+    }
+    let plan = pages_target_plan(path, pages.len());
+    let conflicts = pages_conflicts(&plan);
+    if !conflicts.is_empty() {
+        let names = conflicts
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(format!(
+            "导出取消：以下后续页文件已存在，请换一个文件名或先移走它们：{names}"
+        ));
+    }
+    write(&plan[0], &pages[0])?;
+    let mut written: Vec<&PathBuf> = Vec::new();
+    for (i, bytes) in pages.iter().enumerate().skip(1) {
+        match write(&plan[i], bytes) {
+            Ok(()) => written.push(&plan[i]),
+            Err(e) => {
+                let mut leftover = Vec::new();
+                for p in &written {
+                    if std::fs::remove_file(p).is_err() {
+                        leftover.push(p.display().to_string());
+                    }
+                }
+                let cleanup = if leftover.is_empty() {
+                    "已清理本次新写出的后续页".to_string()
+                } else {
+                    format!("以下后续页未能清理：{}", leftover.join("、"))
+                };
+                return Err(format!(
+                    "写入第 {} 页（{}）失败：{e}；{cleanup}；第 1 页已写入 {}",
+                    i + 1,
+                    plan[i].display(),
+                    plan[0].display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn export_png_pages(
     app: tauri::AppHandle,
@@ -965,15 +1046,7 @@ async fn export_png_pages(
         return Ok(None);
     };
     let path = file.into_path().map_err(|e| e.to_string())?;
-    app::atomic::atomic_write(&path, &pages[0])?;
-    if pages.len() > 1 {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
-        for (i, bytes) in pages.iter().enumerate().skip(1) {
-            let next = parent.join(format!("{stem}-{}.png", i + 1));
-            app::atomic::atomic_write(&next, bytes)?;
-        }
-    }
+    write_png_pages(&path, &pages)?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
@@ -1713,5 +1786,87 @@ mod tests {
                 "菜单条目 {id} 在前端没有对应的 case"
             );
         }
+    }
+
+    fn png_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("md_export_png_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn 分页png目标命名() {
+        let plan = pages_target_plan(Path::new("/tmp/report.png"), 3);
+        assert_eq!(
+            plan,
+            vec![
+                PathBuf::from("/tmp/report.png"),
+                PathBuf::from("/tmp/report-2.png"),
+                PathBuf::from("/tmp/report-3.png"),
+            ]
+        );
+        assert_eq!(
+            pages_target_plan(Path::new("/tmp/report.png"), 1),
+            vec![PathBuf::from("/tmp/report.png")]
+        );
+        assert!(pages_target_plan(Path::new("/tmp/report.png"), 0).is_empty());
+    }
+
+    #[test]
+    fn 分页png后续页撞名时写前整体失败() {
+        let d = png_tmp_dir("conflict");
+        let first = d.join("report.png");
+        let second = d.join("report-2.png");
+        std::fs::write(&first, b"OLD-FIRST").unwrap();
+        std::fs::write(&second, b"OLD-SECOND").unwrap();
+        let pages = vec![b"NEW-1".to_vec(), b"NEW-2".to_vec(), b"NEW-3".to_vec()];
+        let plan = pages_target_plan(&first, pages.len());
+        assert_eq!(pages_conflicts(&plan), vec![second.clone()]);
+
+        let err = write_png_pages(&first, &pages).unwrap_err();
+        assert!(err.contains("report-2.png"), "错误信息要指出冲突文件名：{err}");
+        // 预检失败时连第 1 页也不能写，用户已有文件保持原样。
+        assert_eq!(std::fs::read(&first).unwrap(), b"OLD-FIRST");
+        assert_eq!(std::fs::read(&second).unwrap(), b"OLD-SECOND");
+        assert!(!d.join("report-3.png").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 分页png全部成功时写出所有页面() {
+        let d = png_tmp_dir("ok");
+        let first = d.join("report.png");
+        let pages = vec![b"P1".to_vec(), b"P2".to_vec(), b"P3".to_vec()];
+        write_png_pages(&first, &pages).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"P1");
+        assert_eq!(std::fs::read(d.join("report-2.png")).unwrap(), b"P2");
+        assert_eq!(std::fs::read(d.join("report-3.png")).unwrap(), b"P3");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 分页png中途失败只清理新写出的后续页() {
+        let d = png_tmp_dir("fail_mid");
+        let first = d.join("report.png");
+        // 用户在保存框确认覆盖的旧文件：后续页失败也不能删它。
+        std::fs::write(&first, b"OLD-FIRST").unwrap();
+        let pages = vec![b"NEW-1".to_vec(), b"NEW-2".to_vec(), b"NEW-3".to_vec()];
+        let calls = std::cell::Cell::new(0u32);
+        let err = write_png_pages_with(&first, &pages, |p, b| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 3 {
+                return Err("模拟磁盘写满".into());
+            }
+            std::fs::write(p, b).map_err(|e| e.to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("模拟磁盘写满"), "err={err}");
+        assert!(err.contains("已清理"), "错误信息应说明已清理后续页：{err}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"NEW-1", "第 1 页是确认过的目标，不能删");
+        assert!(!d.join("report-2.png").exists(), "中途失败要清理本次新写出的后续页");
+        assert!(!d.join("report-3.png").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

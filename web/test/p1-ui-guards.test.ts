@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
-const ui = readFileSync(new URL('../src/ui.ts', import.meta.url), 'utf8')
-const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
-const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
+const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+const ui = readFileSync(new URL('../src/ui.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 
 function between(src: string, a: string, b: string): string {
   const i = src.indexOf(a)

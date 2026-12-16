@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-const src = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
+const src = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 
 function between(start: string, end: string): string {
   const a = src.indexOf(start)

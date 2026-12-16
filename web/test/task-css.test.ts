@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 // 找到任务列表相关规则（按选择器切块）
 const blocks = css.split('}')
 const body = (sel: string) =>

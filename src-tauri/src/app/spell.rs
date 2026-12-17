@@ -69,6 +69,7 @@ result
     Ok(parse_ranges(&String::from_utf8_lossy(&out.stdout)))
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_ranges(s: &str) -> Vec<(u32, u32)> {
     s.split(',')
         .filter_map(|p| {
@@ -80,6 +81,7 @@ pub(crate) fn parse_ranges(s: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn b64(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

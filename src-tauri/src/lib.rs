@@ -1404,6 +1404,7 @@ fn lookup_text(text: String) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {

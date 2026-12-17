@@ -70,6 +70,12 @@ assert.equal(count(/^#statusbar \{$/gm), 1, 'duplicate #statusbar rules')
 assert.equal(count(/^\.menu \{$/gm), 1, 'duplicate .menu rules')
 assert.equal(count(/^\.outline-row\.cur\s*\{/gm), 1, 'duplicate .outline-row.cur rules')
 
+// CI 跨平台零告警：macOS/测试专用 helper 必须带 cfg，避免非 macOS -D warnings 报 dead_code
+assert.ok(/#\[cfg\(target_os = "macos"\)\]\s*\nfn percent_encode/.test(lib), 'percent_encode must be macOS-only')
+const spellRs = read('../../src-tauri/src/app/spell.rs')
+assert.ok(/#\[cfg\(any\(target_os = "macos", test\)\)\]\s*\n(?:pub\(crate\) )?fn parse_ranges/.test(spellRs), 'parse_ranges cfg missing')
+assert.ok(/#\[cfg\(any\(target_os = "macos", test\)\)\]\s*\nfn b64/.test(spellRs), 'b64 cfg missing')
+
 // P3-01：Rust 清理 / 零 warning 门禁
 assert.equal(/pub theme:|pub code_theme:|theme:\s*String|code_theme:\s*String/.test(settingsRs), false, 'legacy Settings theme fields remain')
 assert.equal(/fn draft_key_for_path|sha2|Sha256/.test(draftsRs), false, 'dual draft key function remains')

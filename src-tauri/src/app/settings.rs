@@ -12,15 +12,9 @@ use tauri::ipc::{IpcResponse, InvokeResponseBody};
 
 /// 应用级设置。
 ///
-/// Default **手写**（见下面的 impl）：派生 Default 会造出空主题（非法值）。
+/// Default **手写**（见下面的 impl）：新装默认自动保存 10 秒、保留 100 版历史。
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Settings {
-    /// "light" | "dark" | "auto" | 命名主题 id
-    #[serde(default)]
-    pub theme: String,
-    /// 代码高亮主题 id（auto | github | monokai …）
-    #[serde(default)]
-    pub code_theme: String,
     /// 正文字号（px），0 表示用默认
     #[serde(default)]
     pub font_size: f32,
@@ -50,13 +44,10 @@ pub struct Settings {
     pub notes_root: String,
 }
 
-/// Default 手写而不是 derive：主题的合法值只有 light/dark/auto，
-/// `String::default()` 给的是空串，派生 Default 会造出一个非法主题。
+/// Default 手写而不是 derive：新装默认自动保存 10 秒、保留 100 版历史。
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: "light".to_string(),
-            code_theme: "auto".to_string(),
             font_size: 0.0,
             image_folder: String::new(),
             autosave_secs: 10,
@@ -226,60 +217,9 @@ pub(crate) fn save_settings_to(path: &Path, s: &Settings) -> Result<(), String> 
 }
 
 impl Settings {
-    /// 清洗读到的值：非法主题回退 light，字号超出 12..=48 回退 0，
-    /// 自动保存上限 3600 秒，最近文件最多 20 条。
+    /// 清洗读到的值：字号超出 12..=48 回退 0，自动保存上限 3600 秒，
+    /// 最近文件最多 20 条。
     fn sanitize(&mut self) {
-        // light/dark/auto 或命名主题 id（宣纸等）；未知值回退 auto。
-        let ok = matches!(self.theme.as_str(), "light" | "dark" | "auto")
-            || matches!(
-                self.theme.as_str(),
-                "xuan"
-                    | "snow"
-                    | "mist"
-                    | "lilac"
-                    | "rouge"
-                    | "celadon"
-                    | "letter"
-                    | "mo"
-                    | "sea"
-                    | "rime"
-                    | "dusk"
-                    | "pine"
-                    | "lacquer"
-                    | "lamplight"
-                    | "beitou"
-                    | "chanyi"
-                    | "zhusha"
-                    | "qingyan"
-                    | "suxi"
-                    | "jiaomo"
-                    | "hanbei"
-                    | "nijin"
-            );
-        if !ok {
-            self.theme = "auto".to_string();
-        }
-        let code_ok = matches!(
-            self.code_theme.as_str(),
-            "auto"
-                | "github"
-                | "quiet"
-                | "solarized-light"
-                | "xcode"
-                | "one-light"
-                | "rose-dawn"
-                | "github-dark"
-                | "monokai"
-                | "dracula"
-                | "nord"
-                | "one-dark"
-                | "tokyo-night"
-                | "solarized-dark"
-                | "ayu-mirage"
-        );
-        if !code_ok {
-            self.code_theme = "auto".to_string();
-        }
         if !(12.0..=48.0).contains(&self.font_size) {
             self.font_size = 0.0;
         }
@@ -335,7 +275,6 @@ mod tests {
     fn 存取往返一致() {
         let p = tmp_settings_path("roundtrip");
         let mut s = Settings::default();
-        s.theme = "dark".to_string();
         s.font_size = 16.0;
         s.image_folder = "img".to_string();
         s.autosave_secs = 30;
@@ -348,7 +287,6 @@ mod tests {
         save_settings_to(&p, &s).unwrap();
         let back = load_settings_from(&p);
 
-        assert_eq!(back.theme, s.theme);
         assert_eq!(back.font_size, s.font_size);
         assert_eq!(back.image_folder, s.image_folder);
         assert_eq!(back.autosave_secs, s.autosave_secs);
@@ -364,13 +302,13 @@ mod tests {
     #[test]
     fn 缺字段的老配置文件能读() {
         let p = tmp_settings_path("partial");
-        std::fs::write(&p, r#"{"theme":"dark"}"#).unwrap();
+        std::fs::write(&p, r#"{"theme":"dark","code_theme":"monokai","image_folder":"img"}"#)
+            .unwrap();
 
         let s = load_settings_from(&p);
-        assert_eq!(s.theme, "dark");
+        assert_eq!(s.image_folder, "img", "旧主题字段被忽略，其余字段照常读取");
         // 其余字段取默认值
         assert_eq!(s.font_size, 0.0);
-        assert_eq!(s.image_folder, "");
         assert_eq!(s.autosave_secs, 0);
         assert_eq!(s.s3.endpoint, "");
         assert!(s.recent.is_empty());
@@ -384,7 +322,7 @@ mod tests {
         std::fs::write(&p, "{not json").unwrap();
 
         let s = load_settings_from(&p);
-        assert_eq!(s.theme, "light");
+        assert_eq!(s.autosave_secs, 10);
         assert_eq!(s.font_size, 0.0);
         assert!(s.recent.is_empty());
 
@@ -395,7 +333,6 @@ mod tests {
     fn 文件不存在回退默认值不崩() {
         let p = tmp_settings_path("missing");
         let s = load_settings_from(&p);
-        assert_eq!(s.theme, "light");
         assert_eq!(s.font_size, 0.0);
         assert_eq!(s.autosave_secs, 10, "没有设置文件时用新装默认");
     }
@@ -412,12 +349,39 @@ mod tests {
     #[test]
     fn 越界的值被清洗() {
         let p = tmp_settings_path("sanitize");
-        std::fs::write(&p, r#"{"theme":"rainbow","font_size":999,"autosave_secs":99999}"#).unwrap();
+        std::fs::write(&p, r#"{"font_size":999,"autosave_secs":99999}"#).unwrap();
 
         let s = load_settings_from(&p);
-        assert_eq!(s.theme, "auto");
         assert_eq!(s.font_size, 0.0);
         assert_eq!(s.autosave_secs, 3600);
+
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn 旧主题字段读取时忽略_保存后不再写回() {
+        let p = tmp_settings_path("legacy_theme");
+        std::fs::write(
+            &p,
+            r#"{"theme":"dark","code_theme":"monokai","font_size":16,"notes_root":"/tmp/notes"}"#,
+        )
+        .unwrap();
+
+        let s = load_settings_from(&p);
+        assert_eq!(s.font_size, 16.0);
+        assert_eq!(s.notes_root, "/tmp/notes");
+
+        save_settings_to(&p, &s).unwrap();
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("\"theme\""), "旧 theme 字段不应再写回：{raw}");
+        assert!(!raw.contains("code_theme"), "旧 code_theme 字段不应再写回：{raw}");
+        let back = load_settings_from(&p);
+        assert_eq!(back.font_size, 16.0);
+        assert_eq!(back.notes_root, "/tmp/notes");
+
+        let default_json = to_json(&Settings::default()).unwrap();
+        assert!(!default_json.contains("\"theme\""));
+        assert!(!default_json.contains("code_theme"));
 
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }

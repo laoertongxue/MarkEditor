@@ -47,3 +47,29 @@ export function compareSemver(a: string, b: string): number {
   }
   return 0
 }
+
+/**
+ * 面包屑文本（标题由标签/H1 承担，不再重复文件名）：
+ * - 库内：相对笔记库的祖先文件夹路径（根目录笔记显示库目录名）；
+ * - 库外：当前文件所在目录，用户主目录缩写成 `~`（完整路径留在 title）。
+ */
+export function formatCrumb(docPath: string, notesRoot: string): string {
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+  const p = norm(docPath)
+  if (!p) return ''
+  const root = norm(notesRoot)
+  const relDir = (rel: string): string => {
+    const parts = rel.split('/').filter(Boolean)
+    parts.pop() // 去掉文件名
+    return parts.join(' / ')
+  }
+  if (root && p.toLowerCase().startsWith(root.toLowerCase() + '/')) {
+    const rel = p.slice(root.length + 1)
+    const shown = relDir(rel)
+    return shown || root.split('/').pop() || '笔记库'
+  }
+  const slash = p.lastIndexOf('/')
+  const dir = slash >= 0 ? p.slice(0, slash) || '/' : ''
+  // Windows 盘符/Unix 主目录 → ~（不把 /tmp/... 等非家目录路径误缩写）。
+  return dir.replace(/^(?:[A-Za-z]:)?\/(?:Users|home)\/[^/]+(?=\/|$)/i, '~')
+}

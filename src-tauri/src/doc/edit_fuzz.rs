@@ -209,11 +209,11 @@ fn catch_msg<T, F: FnOnce() -> T>(f: F) -> Result<T, String> {
             .location()
             .map(|l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_default();
-        *LAST_PANIC.lock().unwrap() = format!("{msg}{loc}");
+        *LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()) = format!("{msg}{loc}");
     }));
     let r = catch_unwind(AssertUnwindSafe(f));
     std::panic::set_hook(prev);
-    r.map_err(|_| LAST_PANIC.lock().unwrap().clone())
+    r.map_err(|_| LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 /// 出问题时把现场拼成一段文本。

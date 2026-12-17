@@ -90,7 +90,7 @@ import { createLibrary, type NoteCard } from './library'
 import { draftKeyFor, draftKeyForPath } from './draft-key'
 import { planCadence } from './save-cadence'
 import { insideInlineCode } from './editor-context'
-import { compareSemver, prepareSettingsForSave, resolveStartupSource } from './shell-flow'
+import { compareSemver, formatCrumb, prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
 import {
   createCommandPalette,
@@ -1025,9 +1025,9 @@ async function main() {
       renderStats(`自检抛异常：${String(e)}`)
     }
   }
-  // ?ui=themes|mindmap|present|backlinks|outline|source|split → 验收入口（不依赖前台快捷键）
+  // ?ui=appearance|mindmap|present|backlinks|outline|source|split → 验收入口（不依赖前台快捷键）
   const uiShot = params.get('ui')
-  if (uiShot === 'themes') void openSettings('appearance')
+  if (uiShot === 'appearance') void openSettings('appearance')
   else if (uiShot === 'mindmap') void openMindmap()
   else if (uiShot === 'present') void openPresent()
   else if (uiShot === 'backlinks') setSidebarTab('backlinks')
@@ -1545,20 +1545,7 @@ function updateCrumb(): void {
     el.title = ''
     return
   }
-  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
-  const p = norm(docPath)
-  const notesRoot = norm(notesRootCanon || settings.notes_root || '')
-  const inVault = !!notesRoot && p.toLowerCase().startsWith(notesRoot.toLowerCase() + '/')
-  const dir = inVault ? notesRoot : p.slice(0, p.lastIndexOf('/'))
-  const dirName = dir.split('/').pop() || ''
-  const rel = (inVault ? p.slice(notesRoot.length + 1) : p.slice(dir.length + 1)).replace(
-    /\.(md|markdown|mdown)$/i,
-    '',
-  )
-  const parts = rel.split('/').filter(Boolean)
-  // 选了笔记库：面包屑就是「文件夹 / 笔记」，不再带根目录名。
-  if (dirName && !inVault) parts.unshift(dirName)
-  el.textContent = parts.join(' / ')
+  el.textContent = formatCrumb(docPath, notesRootCanon || settings.notes_root || '')
   el.title = docPath
 }
 
@@ -2422,19 +2409,6 @@ function wireInput() {
     e.preventDefault()
     beginEmptyEdit()
   })
-
-  // 旧按钮（兼容快捷键脚本 / 验收脚本）：仍然保留在 DOM 里，只是藏在 #toolbar。
-  document.querySelector('#btn-new')!.addEventListener('click', () => void newDoc())
-  document.querySelector('#btn-open')!.addEventListener('click', () => void doOpen())
-  document.querySelector('#btn-save')!.addEventListener('click', () => void doSave())
-  document.querySelector('#btn-search')!.addEventListener('click', () => void openSearch())
-  document.querySelector('#btn-outline')!.addEventListener('click', () => void toggleOutline())
-  document.querySelector('#btn-export')!.addEventListener('click', () => void openExport())
-  document.querySelector('#btn-settings')!.addEventListener('click', () => void openSettings('appearance'))
-  document.querySelector('#btn-mindmap')!.addEventListener('click', () => void openMindmap())
-  document.querySelector('#btn-present')!.addEventListener('click', () => void openPresent())
-  document.querySelector('#srcmode-btn')!.addEventListener('click', () => void toggleSourceMode())
-  document.querySelector('#setdefault-btn')!.addEventListener('click', () => void setDefaultApp())
 
   // 顶栏：源码切换。
   ui.sourceBtn?.addEventListener('click', () => void toggleSourceMode())
@@ -5162,6 +5136,7 @@ const settingsPanel = createSettingsPage({
     else if (id === 'typewriter') toggleTypewriterMode()
     else toggleZenMode()
   },
+  getEditorModes: () => ({ focus: focusMode, typewriter: typewriterMode, zen: zenMode }),
   onOpenExport: () => void openExport(),
   onQuickExport: (kind) => void doExport(kind),
   onOpenTrash: () => trashPanel.show(),
@@ -5241,13 +5216,21 @@ const trashPanel = createTrashPanel({
 let revealPhrase = '在访达中显示'
 
 const baseCommands: CommandItem[] = [
-  { id: 'settings', group: '帮助', label: '设置', hint: shortcutLabel('CmdOrCtrl+,'), run: () => void openSettings() },
+  { id: 'app-settings', group: '帮助', label: '设置…', hint: shortcutLabel('CmdOrCtrl+,'), run: () => void openSettings() },
   { id: 'command-palette', group: '帮助', label: '命令面板', hint: shortcutLabel('CmdOrCtrl+Shift+P'), run: () => openCommandPalette() },
-  { id: 'reading', group: '视图', label: '字号和版心（外观）', run: openReadingPanel },
+  { id: 'reading-settings', group: '视图', label: '阅读设置…', run: openReadingPanel },
+  // 段落块命令与原生「段落」菜单 / 右键菜单共用 BLOCK_COMMANDS 同一份 id、标签与加速键。
+  ...BLOCK_COMMANDS.map((c) => ({
+    id: c.cmd,
+    group: '段落',
+    label: c.label,
+    hint: c.accel ? shortcutLabel(c.accel) : undefined,
+    run: () => void runBlockCommand(c.cmd),
+  })),
   { id: 'footnote', group: '段落', label: '插入脚注', run: () => void insertFootnote() },
   { id: 'toc', group: '段落', label: '插入目录', run: () => void insertToc() },
   { id: 'check-update', group: '帮助', label: '检查更新', run: () => void checkUpdates(true) },
-  { id: 'mode', group: '视图', label: '显示 / 隐藏书架', hint: shortcutLabel('CmdOrCtrl+Shift+M'), run: toggleSidebar },
+  { id: 'sidebar', group: '视图', label: '显示 / 隐藏书架', hint: shortcutLabel('CmdOrCtrl+Shift+M'), run: toggleSidebar },
   { id: 'library', group: '视图', label: '笔记库', run: () => { setSidebarTab('files'); library.focusActive() } },
   { id: 'new', group: '文件', label: '新建文档', hint: shortcutLabel('CmdOrCtrl+N'), run: () => void newDoc() },
   { id: 'open', group: '文件', label: '打开文档', hint: shortcutLabel('CmdOrCtrl+O'), run: () => void doOpen() },
@@ -5266,6 +5249,9 @@ const baseCommands: CommandItem[] = [
   { id: 'trash-file', group: '文件', label: '移入回收站', run: () => void trashCurrentFile() },
   { id: 'export', group: '文件', label: '导出…', run: () => void openExport() },
   { id: 'quick-export', group: '文件', label: '按默认格式导出', run: () => void doExport(prefs.exportFormat) },
+  { id: 'export-docx', group: '文件', label: '导出 Word…', run: () => void doExport('docx') },
+  { id: 'print', group: '文件', label: '打印…', run: () => void printDocument() },
+  { id: 'pick-notes-root', group: '文件', label: '选择笔记库文件夹…', run: () => void pickNotesRoot() },
   { id: 'copy-plain', group: '格式', label: '复制为纯文本', run: () => void copyPlainText() },
   { id: 'copy-html', group: '格式', label: '复制为 HTML', run: () => void copyHtml() },
   { id: 'copy-markdown', group: '格式', label: '复制为 Markdown', hint: shortcutLabel('CmdOrCtrl+Shift+C'), run: () => void copyMarkdown() },
@@ -5294,6 +5280,8 @@ const baseCommands: CommandItem[] = [
   { id: 'zoom-out', group: '视图', label: '缩小', hint: shortcutLabel('CmdOrCtrl+-'), run: () => void applyZoom(viewZoom - 0.1) },
   { id: 'zoom-reset', group: '视图', label: '实际大小（100%）', hint: shortcutLabel('CmdOrCtrl+Alt+0'), run: () => void applyZoom(1) },
   { id: 'default', group: '帮助', label: '设为默认 Markdown 编辑器', run: () => void setDefaultApp() },
+  { id: 'shortcuts', group: '帮助', label: '快捷键', run: showShortcuts },
+  { id: 'about', group: '帮助', label: '关于墨', run: () => void showAbout() },
 ]
 
 const commandPalette = createCommandPalette(baseCommands)
@@ -5768,7 +5756,6 @@ function toggleFocusMode(): void {
 }
 
 const TYPEWRITER_KEY = 'md-typewriter'
-const ZEN_KEY = 'md-zen-mode'
 let typewriterMode = localStorage.getItem(TYPEWRITER_KEY) === '1'
 let zenMode = false
 
@@ -6670,19 +6657,15 @@ async function showAbout(): Promise<void> {
 
 function showShortcuts(): void {
   const body = document.createElement('div')
-  const lines = [
-    `加粗 ${shortcutLabel('CmdOrCtrl+B')}`,
-    `斜体 ${shortcutLabel('CmdOrCtrl+I')}`,
-    `链接 ${shortcutLabel('CmdOrCtrl+K')}`,
-    `查找 ${shortcutLabel('CmdOrCtrl+F')}`,
-    `命令面板 ${shortcutLabel('CmdOrCtrl+Shift+P')}`,
-    `复制为 Markdown ${shortcutLabel('CmdOrCtrl+Shift+C')}`,
-    `源码模式 ${shortcutLabel('CmdOrCtrl+/')}`,
-    `保存 ${shortcutLabel('CmdOrCtrl+S')}`,
-  ]
-  for (const line of lines) {
+  // 快捷键表与命令面板/原生菜单同源（baseCommands 的 id/label/hint），不再手写 8 条。
+  const seen = new Set<string>()
+  for (const c of baseCommands) {
+    if (!c.hint) continue
+    const key = `${c.label}|${c.hint}`
+    if (seen.has(key)) continue
+    seen.add(key)
     const p = document.createElement('p')
-    p.textContent = line
+    p.textContent = `${c.label}  ${c.hint}`
     body.appendChild(p)
   }
   showNote('快捷键', body)

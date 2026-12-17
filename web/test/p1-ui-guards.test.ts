@@ -38,7 +38,7 @@ assert.ok(/#tabs\s*\{[^}]*(overflow-x\s*:\s*auto|scroll)/.test(css), '#tabs scro
 
 // P1-20: 次级文字对比度提升；图标/版本徽标不再低对比
 assert.ok(/--fg-faint:\s*#6b7176/.test(css), '--fg-faint should be darkened to #6b7176')
-assert.ok(/\.tree-note \.tree-ico\s*\{[^}]*color:\s*#7a8187/.test(css), 'tree note icon should be readable')
+assert.ok(/\.tree-note \.tree-ico\s*\{[^}]*color:\s*var\(--fg-icon-muted\)/.test(css) && /--fg-icon-muted:\s*#7a8187/.test(css), 'tree note icon should be readable')
 assert.ok(/\.brand-ver\s*\{[^}]*color:\s*var\(--accent\)[^}]*background:\s*var\(--accent-soft\)/.test(css), 'brand-ver should use token pair')
 
 // P1-22: 窄窗断点：隐藏/收窄停靠大纲并限制书架宽度，不再把正文挤成 100px

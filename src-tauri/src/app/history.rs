@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 use super::atomic::atomic_write;
 
+/// 测试里默认保留份数；运行时份数来自设置 `history_limit`。
+#[cfg(test)]
 const MAX_VERSIONS: usize = 100;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -197,6 +199,7 @@ pub fn snapshot(path: &str, bytes: &[u8], source: &str) -> Result<HistoryVersion
     )
 }
 
+#[cfg(test)]
 fn snapshot_in(root: &Path, path: &str, bytes: &[u8], source: &str) -> Result<HistoryVersion, String> {
     snapshot_in_with(root, path, bytes, source, MAX_VERSIONS, 0)
 }

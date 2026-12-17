@@ -449,6 +449,7 @@ export type SettingsPanelHandlers = {
   onAbandon: (s: Settings, prefs: SettingsPrefs, reading: ReadingView) => void
   /** 编辑器页上的写作视图。 */
   onEditorAction: (id: 'focus' | 'typewriter' | 'zen') => void
+  getEditorModes: () => { focus: boolean; typewriter: boolean; zen: boolean }
   /** 「导出」组里打开导出面板。 */
   onOpenExport: () => void
   /** 「导出」组里的快捷导出（直接拉起保存对话框）。 */
@@ -626,15 +627,28 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   function nNumber(v: string): number {
     return Number(v)
   }
+  /** 旧版/非预设值（1.7、段距 20/36、自定义版心）不能假装成预设：临时插入并选中「当前 X」选项。 */
+  const syncReadingSelect = (sel: HTMLSelectElement, value: string, label: string): void => {
+    sel.querySelectorAll('option[data-current-value]').forEach((o) => o.remove())
+    if (![...sel.options].some((o) => o.value === value)) {
+      const o = document.createElement('option')
+      o.value = value
+      o.textContent = label
+      o.dataset.currentValue = '1'
+      sel.appendChild(o)
+    }
+    sel.value = value
+  }
   function paintReading(): void {
     const r = h.onGetReading()
     for (const b of fontButtons) b.el.classList.toggle('on', b.value === r.fontSize)
-    if ([680, 744, 820].includes(r.colWidth)) widthSel.value = String(r.colWidth)
-    faceSel.value = r.fontFamily || ''
-    const lh = [1.4, 1.6, 1.8, 2, 2.2].includes(r.lineHeight) ? r.lineHeight : 1.8
-    lhSel.value = String(lh)
-    const gap = [8, 12, 18, 24, 32].includes(r.paraGap) ? r.paraGap : 18
-    gapSel.value = String(gap)
+    syncReadingSelect(widthSel, String(r.colWidth), `当前 ${r.colWidth}px`)
+    const face = r.fontFamily || ''
+    syncReadingSelect(faceSel, face, face ? `当前字体（${face.split(',')[0]?.trim()}）` : '当前字体')
+    const lh = Number.isFinite(r.lineHeight) ? r.lineHeight : 1.8
+    syncReadingSelect(lhSel, String(lh), `当前行距 ${lh}`)
+    const gap = Number.isFinite(r.paraGap) ? r.paraGap : 18
+    syncReadingSelect(gapSel, String(gap), `当前段距 ${gap}`)
   }
   readBox.append(readNote, faceSel, fontSeg, lhSel, gapSel, widthSel)
   gAppearance.appendChild(readBox)
@@ -796,6 +810,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   gEditor.appendChild(rowEl('行内标记在光标离开后收起', hintEl('默认开。自动保存的间隔在「通用」。字体和版心在「外观」，只改当前这篇。'), fold))
   const modeRow = document.createElement('span')
   modeRow.className = 'quick-export'
+  const modeButtons: { id: 'focus' | 'typewriter' | 'zen'; el: HTMLButtonElement }[] = []
   for (const [id, label] of [
     ['focus', '专注'],
     ['typewriter', '打字机'],
@@ -804,10 +819,22 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     const b = document.createElement('button')
     b.type = 'button'
     b.textContent = label
-    b.onclick = () => h.onEditorAction(id)
+    b.onclick = () => {
+      h.onEditorAction(id)
+      paintEditorModes()
+    }
     modeRow.appendChild(b)
+    modeButtons.push({ id, el: b })
   }
-  gEditor.appendChild(rowEl('写作视图', hintEl('不放在状态栏。禅会收起界面。'), modeRow))
+  function paintEditorModes(): void {
+    const m = h.getEditorModes()
+    for (const b of modeButtons) {
+      const on = m[b.id]
+      b.el.classList.toggle('on', on)
+      b.el.setAttribute('aria-pressed', on ? 'true' : 'false')
+    }
+  }
+  gEditor.appendChild(rowEl('写作视图', hintEl('状态栏右侧常驻；禅会收起书架、顶栏、大纲与状态栏。'), modeRow))
   appPane.appendChild(gEditor)
 
   // ---- 图像：本地图片 + 图床 ----
@@ -1566,6 +1593,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       docTagDirty = false
       docTagError = ''
       paintDocTags()
+      paintEditorModes()
       setCategory(activeCategory)
       settingsDirty = false
       updateDirty()

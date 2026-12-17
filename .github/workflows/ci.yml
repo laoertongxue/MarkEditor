@@ -55,6 +55,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
+      - name: Rust 编译零告警（lib）
+        run: cargo rustc --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
+
       - name: Rust 单元测试
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 

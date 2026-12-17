@@ -206,12 +206,20 @@ fn is_md_table(line: &str, next: Option<&str>) -> bool {
 }
 
 fn split_cells(line: &str) -> Vec<String> {
-    let parts: Vec<&str> = line.split('|').collect();
-    if parts.len() < 2 {
-        return vec![line.trim().to_string()];
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return vec![trimmed.to_string()];
     }
-    parts[1..parts.len() - 1]
-        .iter()
+    // GFM 的首/尾竖线都可选：`a | b`、`| a | b |`、`| a | b`、`a | b |` 是同一套列。
+    let mut parts: Vec<&str> = trimmed.split('|').collect();
+    if trimmed.starts_with('|') {
+        parts.remove(0);
+    }
+    if trimmed.ends_with('|') && !parts.is_empty() {
+        parts.pop();
+    }
+    parts
+        .into_iter()
         .map(|s| s.trim().to_string())
         .collect()
 }
@@ -677,6 +685,107 @@ mod tests {
         assert!(xml.contains("<m:oMath"), "公式应是 oMath");
         assert!(xml.contains("<m:sSup>"), "上标应是 sSup");
         assert!(xml.contains(">2<"));
+    }
+
+    fn table_cells(xml: &str) -> Vec<Vec<String>> {
+        let Some(start) = xml.find("<w:tbl>") else {
+            return Vec::new();
+        };
+        let Some(end) = xml[start..].find("</w:tbl>").map(|i| start + i) else {
+            return Vec::new();
+        };
+        xml[start..end]
+            .split("<w:tr>")
+            .skip(1)
+            .map(|row| {
+                row.split("<w:tc>")
+                    .skip(1)
+                    .map(|cell| {
+                        let mut text = String::new();
+                        let mut rest = cell;
+                        while let Some(i) = rest.find("<w:t xml:space=\"preserve\">") {
+                            rest = &rest[i + "<w:t xml:space=\"preserve\">".len()..];
+                            let Some(j) = rest.find("</w:t>") else { break };
+                            text.push_str(&rest[..j]);
+                            rest = &rest[j + "</w:t>".len()..];
+                        }
+                        text
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn 表格行切分兼容可选外框并去空白() {
+        assert_eq!(split_cells("a | b | c"), vec!["a", "b", "c"]);
+        assert_eq!(split_cells("| a | b |"), vec!["a", "b"]);
+        assert_eq!(split_cells("| a | b"), vec!["a", "b"]);
+        assert_eq!(split_cells("a | b"), vec!["a", "b"]);
+        assert_eq!(split_cells("  | 甲 | 乙 |  "), vec!["甲", "乙"]);
+        assert_eq!(split_cells("无竖线"), vec!["无竖线"]);
+    }
+
+    #[test]
+    fn 表格判定要求表头含竖线且下一行是分隔行() {
+        assert!(is_md_table("a | b", Some("--- | ---")));
+        assert!(is_md_table("| a | b |", Some("| --- | --- |")));
+        assert!(!is_md_table("普通段落", Some("--- | ---")));
+        assert!(!is_md_table("a | b", Some("普通段落")));
+        assert!(!is_md_table("--- | ---", Some("--- | ---")));
+    }
+
+    #[test]
+    fn docx_有无外框表格都保留全部单元格与列数() {
+        let cases: Vec<(&str, Vec<Vec<&str>>)> = vec![
+            (
+                "a | b | c\n--- | --- | ---\n1 | 2 | 3\n",
+                vec![vec!["a", "b", "c"], vec!["1", "2", "3"]],
+            ),
+            (
+                "| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+                vec![vec!["a", "b"], vec!["1", "2"]],
+            ),
+            (
+                "| a | b\n--- | ---\n1 | 2 |\n",
+                vec![vec!["a", "b"], vec!["1", "2"]],
+            ),
+            (
+                "a | b\n--- | ---\n1 | 2",
+                vec![vec!["a", "b"], vec!["1", "2"]],
+            ),
+        ];
+        for (md, expected) in cases {
+            let bytes = export_docx(md, Path::new("/tmp/no-such-doc"));
+            let xml = String::from_utf8_lossy(&bytes);
+            let expected: Vec<Vec<String>> = expected
+                .iter()
+                .map(|row| row.iter().map(|s| s.to_string()).collect())
+                .collect();
+            assert_eq!(table_cells(&xml), expected, "md={md:?}\n{xml}");
+            assert!(
+                !xml.contains(">---<") && !xml.contains(":---"),
+                "分隔行不应写成数据行：{xml}"
+            );
+            assert_eq!(
+                xml.matches("<w:tc>").count(),
+                expected.iter().map(Vec::len).sum::<usize>()
+            );
+        }
+    }
+
+    #[test]
+    fn docx_无外框表格后的段落不被吞() {
+        let bytes = export_docx("a | b\n--- | ---\n1 | 2\n\n后记\n", Path::new("/tmp/no-such-doc"));
+        let xml = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            table_cells(&xml),
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["1".to_string(), "2".to_string()]
+            ]
+        );
+        assert!(xml.contains("<w:t xml:space=\"preserve\">后记</w:t>"), "{xml}");
     }
 
     #[test]

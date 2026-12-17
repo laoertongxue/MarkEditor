@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager};
@@ -81,6 +81,11 @@ fn ensure_writable(state: &AppState) -> Result<(), String> {
     }
 }
 
+/// 锁中毒（持锁线程 panic）后继续用内部数据：一条命令 panic 不该让后续命令全瘫痪。
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 只读模式开关（视图层的事，状态存在 Rust 侧）。
 #[tauri::command]
 fn set_read_only(on: bool, state: tauri::State<AppState>) {
@@ -108,13 +113,13 @@ fn set_fullscreen(window: tauri::WebviewWindow, on: bool) -> Result<(), String> 
 
 fn grant(state: &AppState, path: &str) -> Result<String, String> {
     let key = canonical_key(path)?;
-    state.granted.lock().unwrap().insert(key.clone());
+    lock(&state.granted).insert(key.clone());
     Ok(key)
 }
 
 fn require_grant(state: &AppState, path: &str) -> Result<String, String> {
     let key = canonical_key(path)?;
-    if state.granted.lock().unwrap().contains(&key) {
+    if lock(&state.granted).contains(&key) {
         Ok(key)
     } else {
         Err("这个路径不是本次对话框、系统打开或拖入的文件".to_string())
@@ -130,7 +135,7 @@ fn with_doc<R>(
     tab: &str,
     f: impl FnOnce(&mut DocSession) -> R,
 ) -> Result<R, String> {
-    let mut docs = state.docs.lock().unwrap();
+    let mut docs = lock(&state.docs);
     let session = docs
         .get_mut(tab)
         .ok_or_else(|| format!("没有这个标签页：{tab}"))?;
@@ -140,7 +145,7 @@ fn with_doc<R>(
 /// 取走待打开的文件路径（取走后清空）。
 #[tauri::command]
 fn take_pending_paths(state: tauri::State<AppState>) -> Vec<String> {
-    std::mem::take(&mut *state.pending.lock().unwrap())
+    std::mem::take(&mut *lock(&state.pending))
 }
 
 /// 打开一个 markdown 文件到**指定标签页**（新建或替换该标签的文档）。
@@ -152,14 +157,14 @@ fn open_document(
 ) -> Result<DocMeta, String> {
     let path = require_grant(&state, &path)?;
     {
-        let docs = state.docs.lock().unwrap();
+        let docs = lock(&state.docs);
         if let Some((id, _)) = docs.iter().find(|(id, s)| s.path == path && *id != &tab) {
             return Err(format!("already-open:{id}"));
         }
     }
     let session = DocSession::open(&path)?;
     let meta = session.meta();
-    state.docs.lock().unwrap().insert(tab, session);
+    lock(&state.docs).insert(tab, session);
     Ok(meta)
 }
 
@@ -212,14 +217,14 @@ fn claim_recent(index: usize, state: tauri::State<AppState>) -> Result<Option<St
 fn new_document(tab: String, state: tauri::State<AppState>) -> Result<DocMeta, String> {
     let session = DocSession::empty();
     let meta = session.meta();
-    state.docs.lock().unwrap().insert(tab, session);
+    lock(&state.docs).insert(tab, session);
     Ok(meta)
 }
 
 /// 关掉一个标签页（把文档从内存里放掉）。返回是否真的关掉了。
 #[tauri::command]
 fn close_document(tab: String, state: tauri::State<AppState>) -> bool {
-    state.docs.lock().unwrap().remove(&tab).is_some()
+    lock(&state.docs).remove(&tab).is_some()
 }
 
 /// 列出某个文件的本地历史版本（磁盘上的快照）。
@@ -543,7 +548,7 @@ async fn save_document_as(
     let path = file.into_path().map_err(|e| e.to_string())?;
     let key = grant(&state, &path.to_string_lossy())?;
     {
-        let docs = state.docs.lock().unwrap();
+        let docs = lock(&state.docs);
         if let Some((id, _)) = docs.iter().find(|(id, s)| s.path == key && *id != &tab) {
             return Err(format!("这个文件已经在标签 {id} 里打开"));
         }
@@ -687,7 +692,7 @@ fn rename_document(
         return Err("同名文件已存在".to_string());
     }
     {
-        let docs = state.docs.lock().unwrap();
+        let docs = lock(&state.docs);
         if docs
             .iter()
             .any(|(id, s)| *id != tab && s.path == new_key_preview)
@@ -697,7 +702,7 @@ fn rename_document(
     }
     rename_file(&old_key, &dest)?;
     let new_key = grant(&state, &dest.to_string_lossy())?;
-    state.granted.lock().unwrap().remove(&old_key);
+    lock(&state.granted).remove(&old_key);
     with_doc(&state, &tab, |s| {
         s.path = new_key.clone();
         Ok::<(), String>(())
@@ -1447,12 +1452,6 @@ fn outline_document(
     Ok(with_doc(&state, &tab, |s| app::outline::outline_doc(&s.editor))?)
 }
 
-/// 导出**自包含 HTML**（M6.3）：内联 CSS，不依赖外部资源。
-#[tauri::command]
-fn export_html(tab: String, state: tauri::State<AppState>) -> Result<String, String> {
-    with_doc(&state, &tab, |s| app::export::export_html(&s.editor, &s.title()))
-}
-
 /// 存一张图片到文档旁边（M5.2）：粘贴/拖入图片时用。
 ///
 /// 返回落盘的绝对路径 + 写进 markdown 的相对路径。
@@ -1619,7 +1618,7 @@ const MENU: &[MenuGroup] = &[
     (
         "视图",
         &[
-            ("sidebar", "显示 / 隐藏书架", None),
+            ("sidebar", "显示 / 隐藏书架", Some("CmdOrCtrl+Shift+M")),
             ("library", "笔记库", None),
             ("outline", "大纲", Some("CmdOrCtrl+Shift+O")),
             ("", "", None),
@@ -1795,7 +1794,7 @@ pub fn run() {
             for path in &files {
                 let _ = grant(&st, path);
             }
-            st.pending.lock().unwrap().extend(files.clone());
+            lock(&st.pending).extend(files.clone());
             // 通知前端把文件打开：路径进队列还不够——前端只在启动时取一次，
             // 不发事件的话"应用已运行时再双击 .md"什么都不会发生。
             let _ = app.emit("open-request", files[0].clone());
@@ -1859,7 +1858,6 @@ pub fn run() {
             trash_purge,
             search_document,
             outline_document,
-            export_html,
             read_doc_image,
             export_html_file,
             export_png_file,
@@ -1944,7 +1942,7 @@ pub fn run() {
             if files.is_empty() {
                 return;
             }
-            state.pending.lock().unwrap().extend(files.clone());
+            lock(&state.pending).extend(files.clone());
             let _ = app_handle.emit("open-request", files[0].clone());
             if let Some(window) = app_handle.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -1978,6 +1976,37 @@ mod tests {
         assert!(ensure_writable(&st).is_err(), "只读时必须拒绝");
         st.read_only.store(false, Ordering::Relaxed);
         assert!(ensure_writable(&st).is_ok(), "关掉只读后恢复");
+    }
+
+    /// 持锁线程 panic 导致锁中毒后，后续访问仍能拿到内部数据，不二次 panic。
+    #[test]
+    fn 锁中毒后状态仍可访问() {
+        fn poison<T>(m: &Mutex<T>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = lock(m);
+                panic!("模拟持锁线程 panic");
+            }));
+            assert!(m.is_poisoned());
+        }
+
+        let st = AppState {
+            pending: Mutex::new(vec!["a.md".to_string()]),
+            docs: Mutex::new(HashMap::from([("t".to_string(), DocSession::empty())])),
+            granted: Mutex::new(HashSet::from(["k".to_string()])),
+            close_ready: AtomicBool::new(false),
+            read_only: AtomicBool::new(false),
+        };
+        poison(&st.docs);
+        poison(&st.pending);
+        poison(&st.granted);
+
+        assert_eq!(
+            with_doc(&st, "t", |s| s.editor.doc.text().to_string()).unwrap(),
+            ""
+        );
+        let pending = std::mem::take(&mut *lock(&st.pending));
+        assert_eq!(pending, vec!["a.md".to_string()]);
+        assert!(lock(&st.granted).contains("k"));
     }
 
     /// 原生菜单的 id 必须都能在前端找到对应的命令。

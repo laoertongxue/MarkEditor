@@ -39,13 +39,6 @@ fn safe_key(key: &str) -> Result<String, String> {
     Ok(key.to_string())
 }
 
-pub fn draft_key_for_path(path: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(path.as_bytes());
-    format!("{:x}", h.finalize())
-}
-
 pub fn write_draft(key: &str, path: &str, title: &str, text: &str) -> Result<(), String> {
     let key = safe_key(key)?;
     let dir = drafts_root();
@@ -145,11 +138,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 路径键只含十六进制() {
-        let k = draft_key_for_path("/tmp/a.md");
-        assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(safe_key(&k).is_ok());
+    fn 草稿键只接受安全文件名() {
+        assert!(safe_key("untitled-abc123").is_ok());
+        assert!(safe_key("0123456789abcdef").is_ok());
+        assert!(safe_key("").is_err());
         assert!(safe_key("../x").is_err());
+        assert!(safe_key("a/b").is_err());
+        assert!(safe_key("a\\b").is_err());
+        assert!(safe_key(&"a".repeat(201)).is_err());
     }
 
     #[test]

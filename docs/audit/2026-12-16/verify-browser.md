@@ -1,7 +1,7 @@
 # 真浏览器 DOM/E2E 与 clippy 清零（2026-12-17 下午）
 
 针对 `verify-residual.md` / `verify-p3.md` 中最后几项限制：**Rust lib clippy 27 条告警清零并阻断**、**真 Chrome headless 下的 DOM 级测试与自包含 HTML 离线验证**。
-验证（含同日追加）：`npm test` 19 脚本全过；`npm run test:browser` **43 条断言全过**（26 UI/布局 + 3 减弱动效 + 14 导出）；`cargo test --lib` **250 passed**；`cargo rustc --lib -- -D warnings`、`cargo clippy --lib -- -D warnings` 与 `cargo clippy --all-targets -- -D warnings` 均通过；`tsc --noEmit`、`npm run build` 通过；`ci.yml` YAML 可解析。
+验证（含同日追加）：`npm test` 19 脚本全过；`npm run test:browser` **60 条断言全过**（26 UI/焦点 + 17 虚拟滚动 + 3 减弱动效 + 14 导出）；`cargo test --lib` **250 passed**；`cargo rustc --lib -- -D warnings`、`cargo clippy --lib -- -D warnings` 与 `cargo clippy --all-targets -- -D warnings` 均通过；`tsc --noEmit`、`npm run build` 通过；`ci.yml` YAML 可解析。
 
 ## 1. P3-01 收尾：clippy 生产库告警 0
 
@@ -44,3 +44,16 @@
 - **P2-10**：取消是协作式（等下一块/超时），无断点续传。
 - **P2-14/17**：macOS 打印面板保存 PDF 仍是人工项；未在真实 Linux Chromium 构建上跑直出 PDF（现用 Chrome headless print-to-pdf 验证同一自包含 HTML）。
 - **P2-13**：Windows NSIS 真实 runner 未在本机验证。
+
+
+## 5. 追加（同日第三轮）：虚拟滚动真 DOM、焦点判定、拼写分段
+
+- **`virtual.html`（17 条）**：在真实 Chrome DOM 上直接实例化 `Virtualizer`（120 段，`KIND.H2/PARAGRAPH` 混合，`fetchBlocks` 异步返回真实 HTML）：
+  - 初始只挂载视口/overscan 块（≤22，未挂尾部），`onMount` 每个节点都回调、请求按连续段合并（≤8 次）、`spacer` 撑出全文高度（>3000px 而非 520px 视口）。
+  - 滚到中段：首块卸载、中间块挂载且 `viewportBlock()`/`nodeAt()` 指向正确节点；滚到底：挂上第 120 块并卸载顶部/中段，滚动位置留在底部。
+  - `setBlocks` 换文档：旧节点清空、只挂新文档首屏（12 段时 0..11），印证 `gotoTab` 里 `setBlocks` 后重置 scrollTop 的应用流程。
+  - 这覆盖了 P3-02 中「虚拟化 DOM 级测试」的核心路径（真实布局测量/校准/滚动加载）。
+- **焦点判定（2 条，`ui.html`）**：新抽 `editor-context.ts::isTextEntryTarget`（`textEntryFocused()` 复用，编辑器代理 textarea/srcMode 作为 exempt）；浏览器断言 input/textarea/select/contenteditable 为 true、button 与代理为 false。`runCmd` 的文本控件/模态双守卫仍由 `p1-editor-guards` 静态覆盖。
+- **拼写分段（Node `p1-context.test.ts`）**：新抽 `spellChunks(text,max=4000,min=1000)`，`systemSpellRanges` 复用之；断言 ≤4000、优先换行、仅段边界跳过换行、覆盖全文无漏字、无换行长行固定 4000 切。`scheduleSpellSoon` 在滚动/新块挂载后重算仍由静态守卫覆盖（滚动调度本身未做 DOM E2E）。
+- 此时浏览器断言总数 **60**；Rust **250 passed**（数据根注入 4 条真实入口测试见前节）；`cargo clippy --all-targets -- -D warnings` 通过并进 CI。
+- 仍未做：全选（P1-13 跨块 span）DOM E2E、`runCmd` 真实键盘事件流、草稿恢复 IPC 全链路、拼写滚动时序 DOM E2E；Tauri 原生保存对话框/macOS 系统打印面板仍为人工项。

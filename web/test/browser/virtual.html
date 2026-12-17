@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Virtualizer DOM test</title>
+<style>html,body{margin:0;padding:0;height:100%}#host{height:560px;width:900px;display:flex;flex-direction:column}</style></head>
+<body>
+<div id="host"><div id="scroller"><div id="spacer"><div id="content"></div></div></div></div>
+<script type="module">
+import '/src/style.css'
+import { Virtualizer, KIND } from '/src/virtual.ts'
+
+const results = []
+const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+async function settle(v, ms = 240) {
+  await v.whenSettled()
+  await wait(ms)
+  await v.whenSettled()
+  await wait(40)
+}
+
+async function main() {
+  const scroller = document.getElementById('scroller')
+  const spacer = document.getElementById('spacer')
+  const content = document.getElementById('content')
+  // 真实应用里 #scroller 由 flex 布局撑高；测试页给固定 520px 滚动视口。
+  scroller.style.height = '520px'
+  scroller.style.width = '900px'
+  const N = 120
+  const metas = Array.from({ length: N }, (_, i) => {
+    const h2 = i % 9 === 0
+    const chars = h2 ? 12 : 60 + ((i * 53) % 330)
+    return { kind: h2 ? KIND.H2 : KIND.PARAGRAPH, lines: 1, chars, u16_start: i * 400, start_line: i * 3 + 1 }
+  })
+  let fetches = 0
+  let mountedCallbacks = 0
+  const fetchBlocks = async (from, count) => {
+    fetches++
+    await wait(4)
+    return Array.from({ length: count }, (_, k) => {
+      const i = from + k
+      const m = metas[i]
+      if (m.kind === KIND.H2) return `<h2>第 ${i + 1} 节标题</h2>`
+      const text = `第 ${i + 1} 段：` + '中文内容测试，滚动加载。'.repeat(5 + (i % 5))
+      return `<p>${text}</p>`
+    })
+  }
+  const v = new Virtualizer(scroller, spacer, content, fetchBlocks, () => { mountedCallbacks++ })
+  v.setBlocks(metas)
+  await settle(v, 320)
+
+  const mountedIdx = () => [...content.querySelectorAll('.blk')].map((el) => Number(el.dataset.index)).sort((a, b) => a - b)
+  ok('metaCount / viewportBlock', v.metaCount() === N && v.viewportBlock() >= 0 && v.viewportBlock() < N, `${v.metaCount()} / ${v.viewportBlock()}`)
+  let ids = mountedIdx()
+  ok('only viewport(+overscan) blocks mounted initially', ids.length > 0 && ids.length <= 22 && !ids.includes(N - 1), `mounted=${ids.length} first=${ids[0]} last=${ids.at(-1)}`)
+  ok('mounted blocks cover index 0', ids.includes(0) && !!v.nodeAt(0) && content.querySelector('.blk[data-index="0"]')?.textContent.includes('第 1 节标题'))
+  ok('onMount called per mounted node', mountedCallbacks >= ids.length, `${mountedCallbacks}/${ids.length}`)
+  ok('bounded block fetches (batched)', fetches > 0 && fetches <= 8, `fetches=${fetches}`)
+  ok('spacer height reflects full document, not viewport', scroller.scrollHeight > 3000, `scrollHeight=${scroller.scrollHeight}`)
+  const tops = [...content.querySelectorAll('.blk')].map((el) => parseFloat(el.style.top))
+  ok('mounted block tops increasing', tops.every((t, i) => i === 0 || t >= tops[i - 1]), tops.slice(0, 4).join(','))
+
+  // 滚到中间：旧首屏块卸载，中间块挂载
+  const midScroll = Math.floor((scroller.scrollHeight - scroller.clientHeight) / 2)
+  scroller.scrollTop = midScroll
+  scroller.dispatchEvent(new Event('scroll'))
+  await settle(v, 360)
+  ids = mountedIdx()
+  const midBlock = v.viewportBlock()
+  ok('mid scroll mounts mid blocks and unmounts top', !ids.includes(0) && ids.some((i) => i >= 40 && i <= 80) && ids.length <= 24, `scrollTop=${Math.round(scroller.scrollTop)} ids=${ids[0]}..${ids.at(-1)} n=${ids.length}`)
+  ok('viewportBlock near middle after scroll', midBlock > 20 && midBlock < N - 5, `block=${midBlock}`)
+  const midNode = v.nodeAt(midBlock)
+  ok('nodeAt returns mounted DOM + visible-ish', !!midNode && midNode.classList.contains('blk') && midNode.textContent.startsWith(`第 ${midBlock + 1} 段`), midNode?.textContent.slice(0, 20))
+
+  // 滚到底：最后一块可见、顶端块不在 DOM
+  scroller.scrollTop = scroller.scrollHeight
+  scroller.dispatchEvent(new Event('scroll'))
+  await settle(v, 360)
+  ids = mountedIdx()
+  ok('bottom scroll mounts last block', ids.includes(N - 1) && !!content.querySelector(`.blk[data-index="${N - 1}"]`), `ids=${ids[0]}..${ids.at(-1)}`)
+  ok('bottom scroll unmounts middle/top blocks', !ids.includes(0) && ids.length <= 26, `n=${ids.length}`)
+  ok('scroll position stayed at bottom', scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2, `${Math.round(scroller.scrollTop)}+${scroller.clientHeight}/${scroller.scrollHeight}`)
+
+  // 换文档：旧块清掉、重新从新文档首屏开始
+  const before = mountedIdx()
+  // 应用切标签时在 setBlocks 后把 scrollTop 归零/恢复记录位置；这里模拟新标签从顶部开始。
+  scroller.scrollTop = 0
+  v.setBlocks(metas.slice(0, 12))
+  await settle(v, 280)
+  ids = mountedIdx()
+  ok('setBlocks replaces old nodes', v.metaCount() === 12 && !ids.includes(N - 1) && ids.includes(0) && ids.every((i) => i < 12), `before=${before.at(-1)} after=${ids.join(',')}`)
+  ok('new document only needs its blocks', content.querySelector('.blk[data-index="0"]')?.textContent.includes('第 1 节标题'))
+}
+main().then(async () => {
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'virtual', results }) })
+}).catch(async (e) => {
+  results.push({ name: 'harness exception', ok: false, detail: String(e && e.stack || e) })
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'virtual', results }) })
+})
+</script></body></html>

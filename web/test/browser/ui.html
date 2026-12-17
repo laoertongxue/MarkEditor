@@ -6,6 +6,7 @@
 <script type="module">
 import '/src/style.css'
 import { createSettingsPage } from '/src/ui.ts'
+import { isTextEntryTarget } from '/src/editor-context.ts'
 
 const results = []
 const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
@@ -150,6 +151,14 @@ async function main() {
   const dw = Math.round(dock.getBoundingClientRect().width), dockBtnW = Math.round(dockBtn.getBoundingClientRect().width)
   ok('dock spans sidebar minus 32px', dw === 248, `${dw}px (sidebar ${Math.round(aside.getBoundingClientRect().width)})`)
   ok('dock active button 36px + non-transparent accent bg', dockBtnW === 36 && getComputedStyle(dockBtn).backgroundColor !== 'rgba(0, 0, 0, 0)', `${dockBtnW}px ${getComputedStyle(dockBtn).backgroundColor}`)
+
+  // P3-07/P1-16 焦点判定辅助：输入框/文本域/下拉/contenteditable 属于文本输入；按钮和正文代理不算
+  const probe = document.createElement('div')
+  probe.innerHTML = '<input id="f-in"><textarea id="f-ta"></textarea><select id="f-sel"><option>a</option></select><div id="f-ce" contenteditable="true">x</div><button id="f-btn">b</button><div id="f-proxy"></div>'
+  document.body.appendChild(probe)
+  const focusKind = (id) => { const el = document.getElementById(id); el.focus(); return isTextEntryTarget(document.activeElement, [document.getElementById('f-proxy')]) }
+  ok('text-entry focus detects input/textarea/select/contenteditable', focusKind('f-in') && focusKind('f-ta') && focusKind('f-sel') && focusKind('f-ce'))
+  ok('text-entry focus ignores button and exempt editor proxy', focusKind('f-btn') === false && focusKind('f-proxy') === false)
 }
 main().then(async () => {
   await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'ui', results }) })

@@ -70,6 +70,13 @@ try {
     if (!r.ok) failed++
     console.log(`${r.ok ? 'ok' : 'FAIL'}  ui  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
   }
+  // 1a) 真实 DOM 的虚拟滚动器：滚动挂载/卸载、换文档重置（非纯函数）
+  const vd = await runPage('virtual.html')
+  results.pages.virtual = vd.results
+  for (const r of vd.results) {
+    if (!r.ok) failed++
+    console.log(`${r.ok ? 'ok' : 'FAIL'}  virtual  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
+  }
   // 1b) 系统减弱动效（Chrome emulation；若该 runner 不支持模拟则在页内标记 skip）
   const mo = await runPage('motion.html', ['--force-prefers-reduced-motion'])
   for (const r of mo.results) {

@@ -89,7 +89,7 @@ import { elementToPng, elementToPngPages, makeExportStage, printHtml, runExportS
 import { createLibrary, type NoteCard } from './library'
 import { draftKeyFor, draftKeyForPath } from './draft-key'
 import { planCadence } from './save-cadence'
-import { insideInlineCode } from './editor-context'
+import { insideInlineCode, isTextEntryTarget, spellChunks } from './editor-context'
 import { compareSemver, formatCrumb, prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { stageDocumentHtml } from './export-html'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
@@ -2098,19 +2098,11 @@ function spellPieces(): { text: string; pieces: { node: Text; start: number; len
 /** 系统拼写接口单次最多 20000 字：按换行切成 ≤4000 字的小段，偏移还原为全文坐标。 */
 async function systemSpellRanges(text: string): Promise<{ start: number; end: number }[]> {
   const out: { start: number; end: number }[] = []
-  let offset = 0
-  while (offset < text.length) {
-    let end = Math.min(text.length, offset + 4000)
-    if (end < text.length) {
-      const nl = text.lastIndexOf('\n', end)
-      if (nl > offset + 1000) end = nl
-    }
+  for (const { start: offset, end } of spellChunks(text)) {
     const chunk = text.slice(offset, end)
     const r = await invoke<{ system: boolean; ranges: [number, number][] }>('spellcheck_text', { text: chunk })
     if (!r.system) break // 非 macOS 没有系统词典，由本地词表处理
     for (const [start, len] of r.ranges) out.push({ start: offset + start, end: offset + start + len })
-    offset = end
-    while (offset < text.length && text[offset] === '\n') offset++
   }
   return out
 }
@@ -6195,10 +6187,7 @@ function paintShortcutChrome(): void {
 /** 查找框、设置框：编辑快捷键不要抢走。代理框和源码框不算。 */
 /** 当前焦点是否在应用内文本控件（不是正文代理框/源码框）。 */
 function textEntryFocused(): boolean {
-  const ae = document.activeElement as HTMLElement | null
-  if (!ae || ae === proxy.ta || ae === srcMode) return false
-  const tag = ae.tagName
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable
+  return isTextEntryTarget(document.activeElement, [proxy.ta, srcMode])
 }
 
 /** 是否有模态层（三选一对话框、应用内 ask、全屏设置页）挡在正文前。 */

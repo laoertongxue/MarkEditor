@@ -90,7 +90,9 @@ assert.ok(/systemSpellRanges/.test(main) && /scheduleSpellSoon/.test(main), 'spe
 assert.equal(/text\.length >= 20000/.test(main), false, 'spell 20k cap remains')
 assert.ok(/n >= 2000/.test(main), 'spell mark cap should be raised')
 const spellChunk = main.slice(main.indexOf('async function systemSpellRanges'), main.indexOf('function paintSpellRange'))
-assert.ok(/offset \+ start/.test(spellChunk) && /4000/.test(spellChunk), 'spell chunk offsets must be restored')
+assert.ok(/offset \+ start/.test(spellChunk) && /spellChunks\(text\)/.test(spellChunk), 'spell chunk offsets must be restored')
+const ctxTs = read('../src/editor-context.ts')
+assert.ok(/export function spellChunks\(text: string, max = 4000/.test(ctxTs), 'spell chunk splitter must default to 4000')
 
 // P2-15/17：打印与 PDF 共用前端渲染后的打印台 + 内联 CSS/图片；不再走裸 doc_html
 const printFn = main.slice(main.indexOf('async function printDocument'), main.indexOf('async function exportPdfDirect'))

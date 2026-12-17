@@ -4866,15 +4866,26 @@ async function doExport(kind: 'html' | 'pdf' | 'png' | 'docx') {
   const base = (docPath || '未命名').replace(/\.md$/i, '')
   try {
     if (kind === 'html') {
-      const p = await invoke<string | null>('export_html_file', {
-        tab: tid(),
-        defaultName: `${base}.html`,
-      })
-      if (!p) {
-        renderStats('已取消导出')
-        return
+      renderStats('正在导出 HTML…')
+      // 与打印/PDF 共用前端渲染台：KaTeX/Mermaid/高亮/本地图（data URL）与内联 CSS/字体一起落盘。
+      const { stage, cleanup } = await preparePrintStage()
+      try {
+        const title = base.split(/[\\/]/).pop() || '未命名'
+        const { paper, margin } = rememberedPage()
+        const html = await stageDocumentHtml(stage, title, paper, margin)
+        const p = await invoke<string | null>('export_html_file', {
+          tab: tid(),
+          defaultName: `${base}.html`,
+          html,
+        })
+        if (!p) {
+          renderStats('已取消导出')
+          return
+        }
+        renderStats(`已导出 HTML · ${p}`)
+      } finally {
+        cleanup()
       }
-      renderStats(`已导出 HTML · ${p}`)
       return
     }
     if (kind === 'pdf') {
@@ -4983,16 +4994,54 @@ function rememberedPage(): { paper: string; margin: string } {
 }
 
 /** 把当前页加载的全部样式表拼成文本，供打印 iframe / Linux 直出 PDF 复用（KaTeX、高亮、表格都对得上）。 */
-function pageStyleText(): string {
-  let out = ''
-  for (const sheet of [...document.styleSheets]) {
-    try {
-      for (const rule of [...sheet.cssRules]) out += rule.cssText + '\n'
-    } catch {
-      /* 跨源样式表不可读：跳过 */
-    }
+let pageCssPromise: Promise<string> | null = null
+
+/** 把 CSS 里同源字体/图片 url(...) 转成 data URL（HEEx/KaTeX 字体随 HTML 一起走，不依赖外部文件）。 */
+async function inlineCssAssets(css: string): Promise<string> {
+  const urls = new Set<string>()
+  const re = /url\(\s*(['"]?)([^)'"]+)\1\s*\)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(css))) {
+    const raw = (m[2] || '').trim()
+    if (!raw || raw.startsWith('data:') || raw.startsWith('#') || /^https?:/i.test(raw)) continue
+    urls.add(raw)
   }
-  return out
+  const map = new Map<string, string>()
+  await Promise.all(
+    [...urls].map(async (raw) => {
+      try {
+        const abs = new URL(raw, document.baseURI).href
+        const res = await fetch(abs)
+        if (!res.ok) return
+        map.set(raw, await blobToDataUrl(await res.blob()))
+      } catch {
+        /* 单个字体/资产拿不到就保留原 url，不拖垮整篇导出 */
+      }
+    }),
+  )
+  if (!map.size) return css
+  return css.replace(re, (all, _q: string, raw: string) => {
+    const hit = map.get(raw.trim())
+    return hit ? `url("${hit}")` : all
+  })
+}
+
+async function pageStyleText(): Promise<string> {
+  if (!pageCssPromise) {
+    const collect = (): string => {
+      let out = ''
+      for (const sheet of [...document.styleSheets]) {
+        try {
+          for (const rule of [...sheet.cssRules]) out += rule.cssText + '\n'
+        } catch {
+          /* 跨源样式表不可读：跳过 */
+        }
+      }
+      return out
+    }
+    pageCssPromise = inlineCssAssets(collect()).catch(() => collect())
+  }
+  return pageCssPromise
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -5026,7 +5075,7 @@ async function stageDocumentHtml(stage: HTMLElement, title: string, paper: strin
   clone.style.cssText = 'position:static;left:auto;top:auto;width:auto;max-width:760px;margin:0 auto;padding:0;background:#fff;color:#1f2328'
   await inlineStageImages(clone)
   const safe = title.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'))
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${safe}</title><style>${pageStyleText()}</style><style>@page{size:${paper};margin:${margin}} html,body{margin:0;padding:0;background:#fff} #content{position:static!important;transform:none!important;left:auto!important;width:auto!important;height:auto!important} .md-export-stage{position:static!important;left:auto!important;top:auto!important;width:auto!important;max-width:760px;margin:0 auto;padding:0}</style></head><body><div id="content">${clone.outerHTML}</div></body></html>`
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${safe}</title><style>${await pageStyleText()}</style><style>@page{size:${paper};margin:${margin}} html,body{margin:0;padding:0;background:#fff} #content{position:static!important;transform:none!important;left:auto!important;width:auto!important;height:auto!important} .md-export-stage{position:static!important;left:auto!important;top:auto!important;width:auto!important;max-width:760px;margin:0 auto;padding:0}</style></head><body><div id="content">${clone.outerHTML}</div></body></html>`
 }
 
 async function printDocument(): Promise<void> {
@@ -5053,6 +5102,14 @@ async function printDocument(): Promise<void> {
 }
 
 async function exportPdfDirect(): Promise<void> {
+  // macOS 的 WKWebView createPDF 不能按 @page 设纸张/边距：改走系统打印面板（选「存储为 PDF」），
+  // 这样设置里的纸张与边距才真正生效；Windows/Linux 继续直接写文件。
+  const os = await invoke<string>('app_platform').catch(() => '')
+  if (os === 'macos') {
+    await printDocument()
+    renderStats('macOS：在打印面板选「存储为 PDF」· 纸张与边距按设置生效')
+    return
+  }
   const { stage, cleanup } = await preparePrintStage()
   try {
     renderStats('正在生成 PDF…')
@@ -7171,6 +7228,49 @@ function showAutosaveAsk(): void {
   insertBanner(bar)
 }
 
+/** 下载更新：状态提示条 + 进度事件 + 取消按钮；完成后由调用方让用户决定显示文件。 */
+async function downloadUpdateWithProgress(url: string): Promise<string> {
+  const el = document.createElement('div')
+  el.id = 'update-toast'
+  el.setAttribute('role', 'status')
+  el.setAttribute('aria-live', 'polite')
+  const msg = document.createElement('span')
+  msg.textContent = '正在下载更新… 0%'
+  const cancel = document.createElement('button')
+  cancel.type = 'button'
+  cancel.textContent = '取消'
+  el.append(msg, cancel)
+  document.body.appendChild(el)
+  let cancelled = false
+  const { listen } = await import('@tauri-apps/api/event')
+  const unlisten = await listen<[number, number | null]>('update-download-progress', (ev) => {
+    if (cancelled) return
+    const [got, total] = ev.payload || [0, null]
+    if (total && total > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round((got / total) * 100)))
+      msg.textContent = `正在下载更新… ${pct}%（${(got / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB）`
+    } else {
+      msg.textContent = `正在下载更新… ${(got / 1048576).toFixed(1)} MB`
+    }
+  })
+  cancel.onclick = () => {
+    if (cancelled) return
+    cancelled = true
+    cancel.disabled = true
+    msg.textContent = '正在取消更新下载…'
+    void invoke('cancel_update_download')
+  }
+  try {
+    return await invoke<string>('download_update', { url })
+  } catch (e) {
+    if (cancelled) throw new Error('已取消下载更新')
+    throw e
+  } finally {
+    unlisten()
+    el.remove()
+  }
+}
+
 async function checkUpdates(manual: boolean): Promise<void> {
   try {
     const res = await fetch('https://api.github.com/repos/laoertongxue/MarkEditor/releases/latest')
@@ -7194,7 +7294,7 @@ async function checkUpdates(manual: boolean): Promise<void> {
           void openUrl('https://github.com/laoertongxue/MarkEditor/releases')
           return
         }
-        void invoke<string>('download_update', { url })
+        void downloadUpdateWithProgress(url)
           .then((p) => {
             renderStats(`已下载到 ${p}`)
             // 不再自动打开安装包：由用户决定在文件夹里查看/自行启动。
@@ -7203,7 +7303,11 @@ async function checkUpdates(manual: boolean): Promise<void> {
               run: () => void revealItemInDir(p).catch(() => undefined),
             })
           })
-          .catch((e) => reportFailure(`下载失败：${String(e).replace(/^Error:\s*/, '')}`))
+          .catch((e) => {
+            const text = String(e).replace(/^Error:\s*/, '')
+            if (text.includes('已取消下载更新')) renderStats('已取消下载更新（未留下半成品）')
+            else reportFailure(`下载失败：${text}`)
+          })
       },
     })
   } catch (e) {

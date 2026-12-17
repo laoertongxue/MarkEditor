@@ -1126,7 +1126,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   const paperRow = document.createElement('span')
   paperRow.className = 'settings-path-ctl'
   paperRow.append(paperSel, marginSel)
-  gExport.appendChild(rowEl('PDF 纸张与边距', hintEl('打印与 Windows / Linux 直出 PDF 会沿用；macOS 直出 PDF 仍固定 A4/约 14mm，打印则按这里的设置。'), paperRow))
+  gExport.appendChild(rowEl('PDF 纸张与边距', hintEl('打印与导出 PDF 都沿用这里（macOS 导出 PDF 走系统打印面板，选「存储为 PDF」，不再固定 A4）。'), paperRow))
   appPane.appendChild(gExport)
 
   // ---- 分区导航（对齐 Inkora：通用 / 外观 / 编辑器 / 图像 / 文件 / 导出）----
@@ -1881,7 +1881,7 @@ export function createExportPanel(onPick: (kind: 'html' | 'pdf' | 'png' | 'docx'
   box.appendChild(title)
   const desc = document.createElement('div')
   desc.className = 'settings-sub'
-  desc.textContent = '导出 PDF 写成文件并带上当前配色、标题和目录；HTML 样式内联（本地图片需与文稿一起移动，公式为源码文本）。打印走系统对话框。'
+  desc.textContent = '导出 PDF 带当前配色、标题和目录（macOS 经系统打印面板选「存储为 PDF」，Windows/Linux 直接写文件）；HTML 自包含：内联样式/字体与本地图片，公式 KaTeX、图表 SVG。打印走系统对话框。'
   box.appendChild(desc)
   const actions = document.createElement('div')
   actions.className = 'settings-actions'

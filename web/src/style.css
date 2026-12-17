@@ -4009,7 +4009,7 @@ textarea:focus-visible,
   color: var(--fg-faint);
 }
 
-#fail-toast {
+#fail-toast, #update-toast {
   position: fixed;
   left: 50%;
   bottom: 40px;
@@ -4028,7 +4028,7 @@ textarea:focus-visible,
   box-shadow: 0 10px 28px var(--shadow);
 }
 
-#fail-toast button {
+#fail-toast button, #update-toast button {
   border: 0;
   background: transparent;
   color: var(--accent);

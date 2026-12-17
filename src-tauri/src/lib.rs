@@ -738,9 +738,14 @@ async fn export_html_file(
     app: tauri::AppHandle,
     tab: String,
     default_name: String,
+    html: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let html = with_doc(&state, &tab, |s| app::export::export_html(&s.editor, &s.title()))?;
+    // 前端传入已渲染的舞台 HTML（图片 data URL/公式 KaTeX/内联 CSS）；未传时回退 Rust 简化导出。
+    let html = match html.filter(|h| !h.trim().is_empty()) {
+        Some(rendered) => rendered,
+        None => with_doc(&state, &tab, |s| app::export::export_html(&s.editor, &s.title()))?,
+    };
     let Some(file) = app
         .dialog()
         .file()
@@ -1276,6 +1281,9 @@ fn app_arch() -> String {
 /// 自动更新安装包大小上限（200MB）。
 const MAX_UPDATE_BYTES: u64 = 200_000_000;
 
+/// 更新下载取消标记：`download_update` 开始时复位，`cancel_update_download` 置位。
+static UPDATE_CANCEL: AtomicBool = AtomicBool::new(false);
+
 /// 只允许从本仓库的 Release 下载。
 fn update_url_allowed(url: &str) -> bool {
     url.starts_with("https://github.com/laoertongxue/MarkEditor/releases/download/")
@@ -1307,7 +1315,18 @@ fn update_size_exceeded(bytes: u64) -> bool {
 /// 流式写入安装包：同目录 `.part` 临时文件写完再替换目标；超限/读失败/写失败都清掉半成品。
 ///
 /// `max_bytes` 正常传 `MAX_UPDATE_BYTES`，单测用小值模拟超限。
-fn save_update_stream(mut reader: impl Read, dest: &Path, max_bytes: u64) -> Result<u64, String> {
+#[cfg(test)]
+fn save_update_stream(reader: impl Read, dest: &Path, max_bytes: u64) -> Result<u64, String> {
+    save_update_stream_with(reader, dest, max_bytes, |_| true)
+}
+
+/// 同 `save_update_stream`，每写完一块回调进度；回调返回 false = 用户取消（按失败清理半成品）。
+fn save_update_stream_with(
+    mut reader: impl Read,
+    dest: &Path,
+    max_bytes: u64,
+    mut on_progress: impl FnMut(u64) -> bool,
+) -> Result<u64, String> {
     let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1332,6 +1351,9 @@ fn save_update_stream(mut reader: impl Read, dest: &Path, max_bytes: u64) -> Res
                 return Err("安装包太大".into());
             }
             file.write_all(&buf[..n]).map_err(|e| format!("保存安装包失败：{e}"))?;
+            if !on_progress(total) {
+                return Err("下载已取消".into());
+            }
         }
         file.sync_all().map_err(|e| format!("保存安装包失败：{e}"))?;
         Ok(())
@@ -1348,7 +1370,11 @@ fn save_update_stream(mut reader: impl Read, dest: &Path, max_bytes: u64) -> Res
     Ok(total)
 }
 
-fn download_update_blocking(url: &str, dest: &Path) -> Result<String, String> {
+fn download_update_blocking(
+    app: &tauri::AppHandle,
+    url: &str,
+    dest: &Path,
+) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(300))
@@ -1360,16 +1386,36 @@ fn download_update_blocking(url: &str, dest: &Path) -> Result<String, String> {
         .map_err(|e| format!("下载失败：{e}"))?
         .error_for_status()
         .map_err(|e| format!("下载失败：{e}"))?;
-    if resp.content_length().map_or(false, update_size_exceeded) {
+    let total = resp.content_length();
+    if total.map_or(false, update_size_exceeded) {
         return Err("安装包太大".into());
     }
-    save_update_stream(resp, dest, MAX_UPDATE_BYTES)?;
+    let _ = app.emit("update-download-progress", (0u64, total));
+    let mut last_bytes = 0u64;
+    let mut last_emit = std::time::Instant::now();
+    let saved = save_update_stream_with(resp, dest, MAX_UPDATE_BYTES, |bytes| {
+        if UPDATE_CANCEL.load(Ordering::SeqCst) {
+            return false;
+        }
+        if bytes - last_bytes >= 256 * 1024 || last_emit.elapsed() >= std::time::Duration::from_millis(180) {
+            last_bytes = bytes;
+            last_emit = std::time::Instant::now();
+            let _ = app.emit("update-download-progress", (bytes, total));
+        }
+        true
+    })?;
+    let _ = app.emit("update-download-progress", (saved, Some(saved)));
     Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn cancel_update_download() {
+    UPDATE_CANCEL.store(true, Ordering::SeqCst);
 }
 
 /// 只下载本仓库的发布文件到「下载」，只返回路径，由用户决定是否打开/显示。
 #[tauri::command]
-async fn download_update(url: String) -> Result<String, String> {
+async fn download_update(app: tauri::AppHandle, url: String) -> Result<String, String> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map_err(|_| "找不到下载目录".to_string())?;
@@ -1377,7 +1423,8 @@ async fn download_update(url: String) -> Result<String, String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    tauri::async_runtime::spawn_blocking(move || download_update_blocking(&url, &dest))
+    UPDATE_CANCEL.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || download_update_blocking(&app, &url, &dest))
         .await
         .map_err(|e| format!("下载任务失败：{e}"))?
 }
@@ -1874,6 +1921,7 @@ pub fn run() {
             list_folder_notes,
             app_arch,
             download_update,
+            cancel_update_download,
             app_version,
             lookup_text,
             spellcheck_text,
@@ -2300,6 +2348,24 @@ mod tests {
         assert!((l.margin_in - 24.0 / 25.4).abs() < 1e-9);
         let d = parse_pdf_page_spec("<html></html>");
         assert_eq!(d, PdfPageSpec { width_in: 8.27, height_in: 11.69, margin_in: 0.55 });
+    }
+
+    #[test]
+    fn 更新下载_取消回调清理半成品() {
+        let d = update_tmp_dir("cancel");
+        let dest = d.join("update.dmg");
+        let mut seen = 0u64;
+        let err = save_update_stream_with(std::io::Cursor::new(vec![b'x'; 256 * 1024]), &dest, 8_000_000, |n| {
+            seen = n;
+            false
+        })
+        .unwrap_err();
+        assert_eq!(err, "下载已取消");
+        assert!(seen > 0);
+        assert!(!dest.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(leftovers.is_empty(), "取消要清掉 .part：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
 }

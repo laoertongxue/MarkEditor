@@ -88,7 +88,7 @@ assert.equal(/ZEN_KEY/.test(main), false, 'unused ZEN_KEY remains')
 
 // P3-03：文档口径
 assert.ok(readme.includes('## 版本记录') && readme.includes('以下为历史记录'), 'README history section needs framing')
-assert.ok(readme.includes('应用数据回收站') && readme.includes('样式内联的 HTML') && readme.includes('本地标签元数据为准'), 'README claims must match implementation')
+assert.ok(readme.includes('应用数据回收站') && readme.includes('自包含 HTML') && readme.includes('本地标签元数据为准'), 'README claims must match implementation')
 assert.ok(plan.startsWith('> **历史文档（v0.2.5）**'), 'legacy adjustment plan needs historical header')
 
 // P3-02：测试覆盖清单（9 类均有对应测试文件/用例名，DOM 级端到端另记）

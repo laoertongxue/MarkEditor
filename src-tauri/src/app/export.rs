@@ -1,5 +1,5 @@
-//! 导出 HTML（M6.3）：样式内联，图片保留文档里的相对路径（需与文档一起移动）。
-//! 公式在静态 HTML 里是源码文本、Mermaid 是代码块（没有前端脚本渲染）。
+//! 导出 HTML 底层模块：`export_html` 是 Rust 简化导出（样式内联、图片相对路径、公式源码文本），
+//! 现作为 `export_html_file` 未收到前端渲染 HTML 时的回退；常规导出由前端渲染台生成自包含 HTML。
 
 use crate::doc::blocks::BlockIndex;
 use crate::doc::defs::DocDefs;
@@ -79,7 +79,7 @@ hr { border: none; border-top: 1px solid #d0d7de; }
 }
 ";
 
-/// 导出样式内联的 HTML（图片相对路径、公式为源码文本）。
+/// Rust 简化回退导出（前端渲染 HTML 缺失时）：样式内联、图片相对路径、公式源码文本。
 pub fn export_html(editor: &Editor, title: &str) -> String {
     // 用整篇的块索引 + 文档级定义渲染 → 跨块的结构（引用式链接、脚注）才对得上。
     let index = BlockIndex::build(&editor.doc);

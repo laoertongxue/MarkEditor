@@ -44,6 +44,11 @@
   --gold: #b8862b;
   --danger: #b4453a;
   --danger-muted: #a64d4d;
+  --alert-note-bg: #f2f5f3;
+  --alert-tip-bg: #f1f6f2;
+  --alert-important-bg: #f5f2fa;
+  --alert-warning-bg: #faf5ea;
+  --alert-caution-bg: #faf0ee;
   --accent-alt: #7a5f9e;
   --fg-icon-muted: #7a8187;
   --mark-bg: #dff2e8;
@@ -4905,11 +4910,11 @@ button.status-chip[aria-pressed='true']::before {
 .status-saved.is-dirty { cursor: pointer; text-decoration: underline; }
 
 /* --- P2-23：五类 alert 各自浅底，不被末尾通用 background 覆盖 --- */
-#content .markdown-alert-note { background: #f2f5f3; border-left-color: var(--accent); }
-#content .markdown-alert-tip { background: #f1f6f2; border-left-color: var(--accent); }
-#content .markdown-alert-important { background: #f5f2fa; border-left-color: var(--accent-alt); }
-#content .markdown-alert-warning { background: #faf5ea; border-left-color: var(--gold); }
-#content .markdown-alert-caution { background: #faf0ee; border-left-color: var(--danger); }
+#content .markdown-alert-note { background: var(--alert-note-bg); border-left-color: var(--accent); }
+#content .markdown-alert-tip { background: var(--alert-tip-bg); border-left-color: var(--accent); }
+#content .markdown-alert-important { background: var(--alert-important-bg); border-left-color: var(--accent-alt); }
+#content .markdown-alert-warning { background: var(--alert-warning-bg); border-left-color: var(--gold); }
+#content .markdown-alert-caution { background: var(--alert-caution-bg); border-left-color: var(--danger); }
 
 
 /* --- P2-44：macOS 原生标题栏 Overlay + hiddenTitle；内容上移，给红绿灯/拖动留安全区 --- */

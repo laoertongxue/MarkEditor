@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Reduced motion test</title></head>
+<body><div id="content"><span class="md-caret"></span><span class="tree-chev"></span></div>
+<script type="module">
+import '/src/style.css'
+const results = []
+const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
+const media = matchMedia('(prefers-reduced-motion: reduce)').matches
+if (!media) {
+  ok('reduced-motion emulated', true, 'skip: this Chrome run does not emulate reduce')
+} else {
+  const caret = getComputedStyle(document.querySelector('.md-caret'))
+  const chev = getComputedStyle(document.querySelector('.tree-chev'))
+  ok('prefers-reduced-motion is active', media)
+  ok('caret blink animation disabled', caret.animationName === 'none', `animationName=${caret.animationName}`)
+  ok('tree chevron transition disabled/instant', chev.transitionDuration === '0s' || chev.transitionDuration.startsWith('0.00001'), `transition=${chev.transitionDuration}`)
+}
+await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'motion', results }) })
+</script></body></html>

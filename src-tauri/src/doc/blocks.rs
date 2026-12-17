@@ -594,7 +594,7 @@ fn main() {
         let arena = Arena::new();
         let root = parse_document(&arena, GOLD, &super::super::options());
         let mut got: Vec<(String, usize, usize, usize, usize)> = Vec::new();
-        collect_pos(&root, &mut got);
+        collect_pos(root, &mut got);
 
         assert_eq!(got.len(), EXPECT.len(), "节点数不一致：{:?}", got);
         for (g, e) in got.iter().zip(EXPECT.iter()) {
@@ -745,7 +745,7 @@ fn main() {
 
         // 1 + 2：引用被识别，编号按引用出现顺序（先出现的引用拿 1）。
         let mut refs: Vec<(String, u32)> = Vec::new();
-        collect_footnote_refs(&root, &mut refs);
+        collect_footnote_refs(root, &mut refs);
         assert_eq!(
             refs,
             vec![("b".to_string(), 1), ("a".to_string(), 2)],

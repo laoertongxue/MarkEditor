@@ -148,8 +148,10 @@ impl Rng {
     }
 }
 
+type DefSig = (Vec<(String, u32, usize)>, Vec<(String, usize, usize)>);
+
 /// 定义表的"可比签名"（见文件头：只比渲染用到的字段）。
-fn sig(defs: &DocDefs) -> (Vec<(String, u32, usize)>, Vec<(String, usize, usize)>) {
+fn sig(defs: &DocDefs) -> DefSig {
     (
         defs.footnotes
             .iter()

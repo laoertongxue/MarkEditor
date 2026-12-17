@@ -6,7 +6,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::atomic::atomic_write;
-use super::settings::settings_path;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DraftInfo {
@@ -24,9 +23,7 @@ pub struct DraftMeta {
 }
 
 fn drafts_root() -> PathBuf {
-    let settings = settings_path();
-    let data = settings.parent().unwrap_or_else(|| Path::new("."));
-    data.join("drafts")
+    super::settings::data_dir().join("drafts")
 }
 
 fn safe_key(key: &str) -> Result<String, String> {
@@ -182,4 +179,21 @@ mod tests {
         assert!(list.windows(2).all(|w| w[0].mtime_ms >= w[1].mtime_ms), "应按 mtime 倒序");
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn 真实草稿入口跟随数据目录覆盖_写入读取列出删除() {
+        let d = crate::app::settings::use_test_data_dir("drafts_real");
+        write_draft("untitled-real", "", "真实草稿", "正文内容").unwrap();
+        let list = list_untitled();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key, "untitled-real");
+        let (text, meta) = read_draft("untitled-real").unwrap().unwrap();
+        assert_eq!(text, "正文内容");
+        assert_eq!(meta.title, "真实草稿");
+        delete_draft("untitled-real").unwrap();
+        assert!(read_draft("untitled-real").unwrap().is_none());
+        assert!(list_untitled().is_empty());
+        crate::app::settings::clear_test_data_dir();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }

@@ -72,10 +72,10 @@ fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
-/// 调试用：最近一次窗口重索引每一轮的现场（只在测试里编译）。
+// 调试用：最近一次窗口重索引每一轮的现场（只在测试里编译）。
 #[cfg(test)]
 thread_local! {
-    pub(crate) static WIN_DBG: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+    pub(crate) static WIN_DBG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// 从 `from` 起找下一个空行（`"\n\n"`），返回它**之后**的位置；没有就返回文本长度。
@@ -2026,6 +2026,7 @@ fn matches_rebuild(e: &Editor) {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn 清空连续编辑与撤销后索引跟全量重建一致() {
         let cases: &[(&str, &[(u32, u32, &str)])] = &[
             ("A\nB", &[(1, 2, "")]),

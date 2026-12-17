@@ -163,10 +163,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      # clippy 当前有 15 条既有告警（--lib，含测试代码共 21 条），暂不加 -D warnings，
-      # 否则 CI 必红；等告警清零后再改成 -D warnings。
-      - name: clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+      # clippy 全目标（含测试）已清零，阻断回归；中文测试名在 cfg(test) 下 allow(non_snake_case)。
+      - name: clippy（阻断）
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       # rustfmt 对既有代码还没跑过（当前 --check 会报 diff），暂不阻断流水线
       - name: rustfmt（暂不阻断）

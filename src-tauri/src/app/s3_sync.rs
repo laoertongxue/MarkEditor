@@ -19,7 +19,7 @@ use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::settings::{settings_path, SyncConfig};
+use super::settings::SyncConfig;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct SyncResult {
@@ -42,10 +42,7 @@ struct SyncState {
 }
 
 fn state_path() -> PathBuf {
-    settings_path()
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("sync-state.json")
+    super::settings::data_dir().join("sync-state.json")
 }
 
 fn load_state_at(path: &Path) -> SyncState {
@@ -1006,4 +1003,22 @@ mod tests {
         assert!(!after.files.contains_key(r"\\?\C:\root\a.md"));
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn 真实同步状态入口跟随数据目录覆盖_保存迁移() {
+        let d = crate::app::settings::use_test_data_dir("s3_real");
+        let state = SyncState {
+            root: "/root".into(),
+            files: [("/root/a.md".to_string(), "h-a".to_string())].into(),
+            ..Default::default()
+        };
+        save_state(&state).unwrap();
+        assert_eq!(state_path(), d.join("sync-state.json"));
+        rename_path_key("/root/a.md", "/root/b.md").unwrap();
+        let after = load_state();
+        assert_eq!(after.files.get("/root/b.md").map(String::as_str), Some("h-a"));
+        assert!(!after.files.contains_key("/root/a.md"));
+        crate::app::settings::clear_test_data_dir();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }

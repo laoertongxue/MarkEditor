@@ -57,7 +57,7 @@ for (const fn of ['refreshSlashMenu', 'refreshWikilinkMenu']) {
   assert.ok(/KIND\.CODE/.test(s) && /insideInlineCode\(/.test(s), `${fn} must skip code contexts`)
 }
 
-// P2-23：五类 alert 的独立浅底在末尾覆盖后仍生效（而非全被 code-bg 盖掉）
+// P2-23：五类 alert 的独立浅底在末尾覆盖后仍生效（而非全被 code-bg 盖掉；颜色已收进 :root token）
 for (const [kind, bg] of [
   ['note', '#f2f5f3'],
   ['tip', '#f1f6f2'],
@@ -65,8 +65,9 @@ for (const [kind, bg] of [
   ['warning', '#faf5ea'],
   ['caution', '#faf0ee'],
 ] as const) {
-  const re = new RegExp(`#content \\.markdown-alert-${kind}\\s*\\{[^}]*background:\\s*${bg}`, 'i')
-  assert.ok(re.test(css), `${kind} background should be distinct (${bg})`)
+  assert.ok(new RegExp(`--alert-${kind}-bg:\\s*${bg}`).test(css), `${kind} token should keep ${bg}`)
+  const re = new RegExp(`#content \\.markdown-alert-${kind}\\s*\\{[^}]*background:\\s*var\\(--alert-${kind}-bg\\)`, 'i')
+  assert.ok(re.test(css), `${kind} background should use token (${bg})`)
 }
 
 // P2-24：切标签/块重挂后清图片选中态与手柄

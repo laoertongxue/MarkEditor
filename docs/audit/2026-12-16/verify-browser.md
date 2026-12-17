@@ -1,12 +1,12 @@
 # 真浏览器 DOM/E2E 与 clippy 清零（2026-12-17 下午）
 
 针对 `verify-residual.md` / `verify-p3.md` 中最后几项限制：**Rust lib clippy 27 条告警清零并阻断**、**真 Chrome headless 下的 DOM 级测试与自包含 HTML 离线验证**。
-验证：`npm test` 19 脚本全过；`npm run test:browser` **40 条断言全过**（26 UI/布局 + 14 导出）；`cargo test --lib` **246 passed**；`cargo rustc --lib -- -D warnings` 与 `cargo clippy --lib -- -D warnings` 均通过；`tsc --noEmit`、`npm run build` 通过；`ci.yml` YAML 可解析。
+验证（含同日追加）：`npm test` 19 脚本全过；`npm run test:browser` **43 条断言全过**（26 UI/布局 + 3 减弱动效 + 14 导出）；`cargo test --lib` **250 passed**；`cargo rustc --lib -- -D warnings`、`cargo clippy --lib -- -D warnings` 与 `cargo clippy --all-targets -- -D warnings` 均通过；`tsc --noEmit`、`npm run build` 通过；`ci.yml` YAML 可解析。
 
 ## 1. P3-01 收尾：clippy 生产库告警 0
 
 - 27 条 `cargo clippy --lib` 告警全部处理：`cargo clippy --fix --lib -p mo` 自动修 19 条（`map_or`、`Ok(?`、折叠 if、括号等），其余手改为 `sort_by_key(Reverse(..))`、`let after = ...?;`、`enumerate().skip(start)`、文档注释缩进。
-- `.github/workflows/ci.yml` 测试 job 新增阻断步骤 `cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings`（与 `cargo rustc --lib -- -D warnings` 并列）；保留的静态检查 job 的 `--all-targets` clippy 仍非阻断，**还余 22 条测试目标 lint**（中文测试名/测试代码简化等，不是生产库代码）。
+- `.github/workflows/ci.yml` 测试 job 新增阻断步骤 `cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings`（与 `cargo rustc --lib -- -D warnings` 并列）。同日追加：22 条测试目标 lint 也已清零（crate 级 `cfg_attr(test, allow(non_snake_case))` 保留中文测试名可读性，其余修 `field_reassign_with_default`、冗余闭包/借用、type alias 等），静态检查 job 的 clippy 改为阻断 `cargo clippy --all-targets -- -D warnings`。
 - `p3-cleanup.test.ts` 同步断言 CI 含 clippy 严格步骤。
 
 ## 2. P2-16 / P2-17 / P2-15 验证：自包含 HTML 独立打开 + 离线打印
@@ -29,13 +29,18 @@
 - **P3-08 状态栏空槽**：`#status-perf` 为空时 `.status-center` 左 border computed `0px`，填入内容后恢复非 0。
 - **P3-09 dock**：1400px 视口下侧栏 280px、dock 实测 248px（`100% - 32px`）；选中 button 36px 且非同透明背景。
 
-仍保留：未做虚拟滚动/全选/快捷键/草稿恢复/拼写滚动 DOM 测试；未做数据根全量注入重构。P3-11 减弱动效、P3-07 命令面板新命令仍只有静态守卫/浏览器布局间接验证。
+仍保留：未做虚拟滚动/全选/快捷键/草稿恢复/拼写滚动 DOM 测试。P3-07 命令面板新命令仍只有静态守卫/浏览器布局间接验证。
+
+同日追加：
+- **P3-11 减弱动效**：`motion.html` 用 Chrome `--force-prefers-reduced-motion` 验证 `prefers-reduced-motion: reduce` 生效时 `.md-caret` computed `animationName=none`、`.tree-chev` 过渡为 0/0.01ms；不支持模拟的 runner 会在页内标记 skip。
+- **Rust 数据根注入**：`settings::data_dir()` 成为 history/drafts/trash/s3 状态根的统一入口，新增 `use_test_data_dir` 线程局部临时目录注入（notes-meta 原 override 未动）；新增 4 条真实入口临时根测试（`write_draft/read_draft/list_untitled/delete_draft`、`trash_path/list/restore`、`snapshot/list/read/delete`、`save_state/rename_path_key/load_state`），Rust 达 250 passed。
+- **P3-12**：五类 alert 浅底收进 `--alert-*-bg` token 并更新 P2-23 断言；CSS `:root` 之外仅余白/黑/印刷色 `#fff/#000/#1f2328/#f6f8fa`。
 
 ## 4. 剩余清单（截至本轮）
 
 - **P3-02 剩余**：虚拟滚动/全选/快捷键/草稿恢复/拼写滚动 DOM E2E、Rust data-root 全量注入。
 - **P3-05/07/11**：未逐项真机键盘/读屏/系统动效人工走查。
-- **P3-12**：五类 alert 浅底、hl 配色字面量仍在；`--all-targets` clippy 22 条测试目标 lint 保留非阻断。
+- **P3-12**：五类 alert 浅底已 token 化；仅余 `#fff/#000/#1f2328/#f6f8fa` 印刷/基础色字面量与 `:root` 内的 hl 配色 token；`--all-targets` clippy 已清零并阻断。
 - **P2-10**：取消是协作式（等下一块/超时），无断点续传。
 - **P2-14/17**：macOS 打印面板保存 PDF 仍是人工项；未在真实 Linux Chromium 构建上跑直出 PDF（现用 Chrome headless print-to-pdf 验证同一自包含 HTML）。
 - **P2-13**：Windows NSIS 真实 runner 未在本机验证。

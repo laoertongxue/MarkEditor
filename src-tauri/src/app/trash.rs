@@ -28,10 +28,7 @@ fn now_ms() -> u64 {
 }
 
 fn trash_root() -> PathBuf {
-    super::settings::settings_path()
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("trash")
+    super::settings::data_dir().join("trash")
 }
 
 fn entry_dir(id: &str) -> PathBuf {
@@ -343,8 +340,8 @@ mod tests {
         fs::write(&second, "第二份内容").unwrap();
         let now = 1_700_000_000_002u64;
 
-        let e1 = trash_path_with(&root, first.to_str().unwrap(), now, |p, b| atomic_write(p, b)).unwrap();
-        let e2 = trash_path_with(&root, second.to_str().unwrap(), now, |p, b| atomic_write(p, b)).unwrap();
+        let e1 = trash_path_with(&root, first.to_str().unwrap(), now, atomic_write).unwrap();
+        let e2 = trash_path_with(&root, second.to_str().unwrap(), now, atomic_write).unwrap();
 
         assert_ne!(e1.id, e2.id, "同毫秒同名中文文件必须得到不同条目");
         assert!(safe_id(&e1.id) && safe_id(&e2.id));
@@ -436,4 +433,24 @@ mod tests {
         assert_ne!(second, third);
         let _ = fs::remove_dir_all(&d);
     }
+    #[test]
+    fn 真实回收站入口跟随数据目录覆盖_回收列表恢复() {
+        let d = crate::app::settings::use_test_data_dir("trash_real");
+        let docs = d.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let file = docs.join("真实笔记.md");
+        fs::write(&file, "回收内容").unwrap();
+        let entry = trash_path(file.to_str().unwrap()).unwrap();
+        assert!(!file.exists(), "回收后原路径应移走");
+        let listed = list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, entry.id);
+        let restored = restore(&entry.id).unwrap();
+        assert_eq!(fs::read_to_string(&restored).unwrap(), "回收内容");
+        assert!(!listed.is_empty());
+        assert!(list().is_empty(), "恢复后回收站条目应移除");
+        crate::app::settings::clear_test_data_dir();
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }

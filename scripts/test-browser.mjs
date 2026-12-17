@@ -50,12 +50,12 @@ function runChrome(url, extra = [], timeoutMs = 45000) {
   })
 }
 
-async function runPage(page, timeoutMs = 45000) {
+async function runPage(page, extraArgs = [], timeoutMs = 45000) {
   const got = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`browser page ${page} timed out`)), timeoutMs)
     pendingResolve = (data) => { clearTimeout(timer); resolve(data) }
   })
-  const p = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--no-default-browser-check', '--window-size=1400,900',
+  const p = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--no-default-browser-check', '--window-size=1400,900', ...extraArgs,
     `--user-data-dir=${path.join(outDir, 'profile-' + Math.random().toString(36).slice(2))}`,
     `http://127.0.0.1:1420/test/browser/${page}`], { stdio: 'ignore' })
   try { return await got } finally { p.kill('SIGKILL'); pendingResolve = null }
@@ -69,6 +69,12 @@ try {
   for (const r of ui.results) {
     if (!r.ok) failed++
     console.log(`${r.ok ? 'ok' : 'FAIL'}  ui  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
+  }
+  // 1b) 系统减弱动效（Chrome emulation；若该 runner 不支持模拟则在页内标记 skip）
+  const mo = await runPage('motion.html', ['--force-prefers-reduced-motion'])
+  for (const r of mo.results) {
+    if (!r.ok) failed++
+    console.log(`${r.ok ? 'ok' : 'FAIL'}  motion  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
   }
   // 2) 自包含 HTML 导出
   const ex = await runPage('export.html')

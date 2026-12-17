@@ -131,6 +131,38 @@ pub fn settings_path() -> PathBuf {
     }
 }
 
+/// 应用数据目录（settings.json 所在目录）。测试可用 `use_test_data_dir` 注入临时目录，
+/// 让历史/草稿/回收站/同步状态等真实入口不再写到 ~/.config/markeditor。
+pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
+        return dir;
+    }
+    settings_path()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn use_test_data_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("md_data_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TEST_DATA_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+    dir
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_data_dir() {
+    TEST_DATA_DIR.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// 读设置；文件不存在 / 读失败 / JSON 损坏 → 返回**默认值**（不能崩）。
 pub fn load_settings() -> Settings {
     let mut s = load_settings_from(&settings_path());
@@ -273,15 +305,19 @@ mod tests {
     #[test]
     fn 存取往返一致() {
         let p = tmp_settings_path("roundtrip");
-        let mut s = Settings::default();
-        s.font_size = 16.0;
-        s.image_folder = "img".to_string();
-        s.autosave_secs = 30;
-        s.s3.endpoint = "https://api.example.com/presign".to_string();
-        s.s3.bucket = "b".to_string();
-        s.s3.region = "cn-east-1".to_string();
-        s.s3.public_base = "https://cdn.example.com".to_string();
-        s.recent = vec!["a.md".to_string(), "b.md".to_string()];
+        let s = Settings {
+            font_size: 16.0,
+            image_folder: "img".to_string(),
+            autosave_secs: 30,
+            s3: S3Config {
+                endpoint: "https://api.example.com/presign".to_string(),
+                bucket: "b".to_string(),
+                region: "cn-east-1".to_string(),
+                public_base: "https://cdn.example.com".to_string(),
+            },
+            recent: vec!["a.md".to_string(), "b.md".to_string()],
+            ..Default::default()
+        };
 
         save_settings_to(&p, &s).unwrap();
         let back = load_settings_from(&p);
@@ -389,8 +425,7 @@ mod tests {
     fn 最近文件超过20条会被截断() {
         let p = tmp_settings_path("recent");
         let many: Vec<String> = (0..30).map(|i| format!("f{i}.md")).collect();
-        let mut s = Settings::default();
-        s.recent = many;
+        let s = Settings { recent: many, ..Default::default() };
         save_settings_to(&p, &s).unwrap();
 
         let back = load_settings_from(&p);

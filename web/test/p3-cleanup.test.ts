@@ -59,7 +59,7 @@ for (const dead of ['data-theme', '.theme-card', '.code-theme-card', '.menu-code
 assert.ok(/--danger-muted: #a64d4d;/.test(css) && /--accent-alt: #7a5f9e;/.test(css), 'no self-referential tokens')
 assert.ok(/:root\s*\{[^}]*--fg-icon-muted:/.test(css) && /--mark-bg:/.test(css) && /--control-border:/.test(css) && /--shadow-dock:/.test(css) && /--shadow-menu:/.test(css), 'semantic tokens missing')
 const nonRoot = css.replace(/:root\s*\{[\s\S]*?\n\}/, '')
-for (const hex of ['#b83a2e', '#c5cbd0', '#dff2e8', '#7a8187', '#c9862a', '#cf222e', '#3d6df2', '#3b82f6', '#d1242f', '#d0d7de', '#b5762a', '#b44545', '#a64d4d', '#7a5f9e']) assert.equal(nonRoot.includes(hex), false, `hardcoded palette color left: ${hex}`)
+for (const hex of ['#b83a2e', '#c5cbd0', '#dff2e8', '#7a8187', '#c9862a', '#cf222e', '#3d6df2', '#3b82f6', '#d1242f', '#d0d7de', '#b5762a', '#b44545', '#a64d4d', '#7a5f9e', '#f2f5f3', '#f1f6f2', '#f5f2fa', '#faf5ea', '#faf0ee']) assert.equal(nonRoot.includes(hex), false, `hardcoded palette color left: ${hex}`)
 const count = (re: RegExp) => (css.match(re) || []).length
 assert.equal(count(/^#topbar \{$/gm), 1, 'duplicate #topbar rules')
 assert.equal(count(/^#docbar \{$/gm), 1, 'duplicate #docbar rules')
@@ -84,6 +84,7 @@ assert.equal(/\.lock\(\)\.unwrap\(\)/.test(read('../../src-tauri/src/lib.rs')), 
 assert.ok(/fn lock<T>\(/.test(lib) && /lock\(&state\.docs\)/.test(lib), 'poison-safe lock helper should be used')
 assert.ok(/#\[cfg\(test\)\]\s*\n(?:pub\s+)?(?:const MAX_VERSIONS|fn snapshot_in)/.test(historyRs), 'history test-only items should be cfg(test)')
 assert.ok(/cargo rustc --manifest-path src-tauri\/Cargo\.toml --lib -- -D warnings/.test(ci) && /cargo clippy --manifest-path src-tauri\/Cargo\.toml --lib -- -D warnings/.test(ci), 'CI must enforce zero-warning lib build + strict lib clippy')
+assert.ok(/cargo clippy --manifest-path src-tauri\/Cargo\.toml --all-targets -- -D warnings/.test(ci), 'CI static clippy must be blocking for all targets')
 assert.ok(/npm run test:browser/.test(ci), 'CI should run browser DOM E2E on Linux')
 const pkg = JSON.parse(read('../../package.json')) as { scripts: Record<string, string> }
 assert.equal(pkg.scripts['test:browser'], 'node scripts/test-browser.mjs')

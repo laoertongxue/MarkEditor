@@ -65,11 +65,9 @@ fn path_key(path: &str) -> String {
     sha256_hex(path.as_bytes())
 }
 
-/// 版本目录根。测试时可注入临时目录。
+/// 版本目录根（应用数据目录下 history/；测试可注入临时数据目录）。
 fn history_root() -> PathBuf {
-    let settings = super::settings::settings_path();
-    let data = settings.parent().unwrap_or_else(|| Path::new("."));
-    data.join("history")
+    super::settings::data_dir().join("history")
 }
 
 fn doc_dir(root: &Path, path: &str) -> PathBuf {
@@ -188,7 +186,7 @@ fn rename_path_key_in(root: &Path, old: &str, new: &str) -> Result<(), String> {
 
 /// 保存一份快照；内容与最新版本相同则不重复写。
 pub fn snapshot(path: &str, bytes: &[u8], source: &str) -> Result<HistoryVersion, String> {
-    let settings = super::settings::load_settings();
+    let settings = super::settings::load_settings_from(&super::settings::data_dir().join("settings.json"));
     snapshot_in_with(
         &history_root(),
         path,
@@ -508,4 +506,19 @@ mod tests {
         assert!(list_in(&root, old, false).unwrap().iter().any(|x| x.id == v.id));
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn 真实版本入口跟随数据目录覆盖_快照列表读取删除() {
+        let d = crate::app::settings::use_test_data_dir("history_real");
+        let path = "/tmp/vault/真实笔记.md";
+        let v = snapshot(path, "第一版".as_bytes(), "save").unwrap();
+        let versions = list(path).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].id, v.id);
+        assert_eq!(read(path, &v.id).unwrap(), "第一版");
+        delete(path, &v.id).unwrap();
+        assert!(list(path).unwrap().is_empty());
+        crate::app::settings::clear_test_data_dir();
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }

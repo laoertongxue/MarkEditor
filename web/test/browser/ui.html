@@ -6,7 +6,7 @@
 <script type="module">
 import '/src/style.css'
 import { createSettingsPage } from '/src/ui.ts'
-import { isTextEntryTarget } from '/src/editor-context.ts'
+import { clearSpanMarks, isTextEntryTarget } from '/src/editor-context.ts'
 
 const results = []
 const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
@@ -159,6 +159,14 @@ async function main() {
   const focusKind = (id) => { const el = document.getElementById(id); el.focus(); return isTextEntryTarget(document.activeElement, [document.getElementById('f-proxy')]) }
   ok('text-entry focus detects input/textarea/select/contenteditable', focusKind('f-in') && focusKind('f-ta') && focusKind('f-sel') && focusKind('f-ce'))
   ok('text-entry focus ignores button and exempt editor proxy', focusKind('f-btn') === false && focusKind('f-proxy') === false)
+
+  // P1-13：全选/重新选择前清掉 overlay 上旧跨块选区条，但不误删别的东西
+  const ov = document.createElement('div')
+  ov.id = 'test-overlay'
+  ov.innerHTML = '<div class="md-sel"></div><div class="md-sel"></div><div class="keep-me"></div>'
+  document.body.appendChild(ov)
+  clearSpanMarks(ov)
+  ok('clearSpanMarks removes only old span marks', ov.querySelectorAll('.md-sel').length === 0 && ov.querySelectorAll('.keep-me').length === 1)
 }
 main().then(async () => {
   await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'ui', results }) })

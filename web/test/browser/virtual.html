@@ -50,7 +50,7 @@ async function main() {
   const mountedIdx = () => [...content.querySelectorAll('.blk')].map((el) => Number(el.dataset.index)).sort((a, b) => a - b)
   ok('metaCount / viewportBlock', v.metaCount() === N && v.viewportBlock() >= 0 && v.viewportBlock() < N, `${v.metaCount()} / ${v.viewportBlock()}`)
   let ids = mountedIdx()
-  ok('only viewport(+overscan) blocks mounted initially', ids.length > 0 && ids.length <= 22 && !ids.includes(N - 1), `mounted=${ids.length} first=${ids[0]} last=${ids.at(-1)}`)
+  ok('only viewport(+overscan) blocks mounted initially', ids.length > 0 && ids.length <= 32 && ids.length < N / 2 && !ids.includes(N - 1), `mounted=${ids.length} first=${ids[0]} last=${ids.at(-1)}`)
   ok('mounted blocks cover index 0', ids.includes(0) && !!v.nodeAt(0) && content.querySelector('.blk[data-index="0"]')?.textContent.includes('第 1 节标题'))
   ok('onMount called per mounted node', mountedCallbacks >= ids.length, `${mountedCallbacks}/${ids.length}`)
   ok('bounded block fetches (batched)', fetches > 0 && fetches <= 8, `fetches=${fetches}`)
@@ -65,7 +65,7 @@ async function main() {
   await settle(v, 360)
   ids = mountedIdx()
   const midBlock = v.viewportBlock()
-  ok('mid scroll mounts mid blocks and unmounts top', !ids.includes(0) && ids.some((i) => i >= 40 && i <= 80) && ids.length <= 24, `scrollTop=${Math.round(scroller.scrollTop)} ids=${ids[0]}..${ids.at(-1)} n=${ids.length}`)
+  ok('mid scroll mounts mid blocks and unmounts top', !ids.includes(0) && ids.some((i) => i >= 40 && i <= 80) && ids.length <= 34, `scrollTop=${Math.round(scroller.scrollTop)} ids=${ids[0]}..${ids.at(-1)} n=${ids.length}`)
   ok('viewportBlock near middle after scroll', midBlock > 20 && midBlock < N - 5, `block=${midBlock}`)
   const midNode = v.nodeAt(midBlock)
   ok('nodeAt returns mounted DOM + visible-ish', !!midNode && midNode.classList.contains('blk') && midNode.textContent.startsWith(`第 ${midBlock + 1} 段`), midNode?.textContent.slice(0, 20))
@@ -76,7 +76,7 @@ async function main() {
   await settle(v, 360)
   ids = mountedIdx()
   ok('bottom scroll mounts last block', ids.includes(N - 1) && !!content.querySelector(`.blk[data-index="${N - 1}"]`), `ids=${ids[0]}..${ids.at(-1)}`)
-  ok('bottom scroll unmounts middle/top blocks', !ids.includes(0) && ids.length <= 26, `n=${ids.length}`)
+  ok('bottom scroll unmounts middle/top blocks', !ids.includes(0) && ids.length <= 36 && ids.length < N / 2, `n=${ids.length}`)
   ok('scroll position stayed at bottom', scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2, `${Math.round(scroller.scrollTop)}+${scroller.clientHeight}/${scroller.scrollHeight}`)
 
   // 换文档：旧块清掉、重新从新文档首屏开始

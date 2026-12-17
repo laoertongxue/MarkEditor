@@ -89,7 +89,7 @@ import { elementToPng, elementToPngPages, makeExportStage, printHtml, runExportS
 import { createLibrary, type NoteCard } from './library'
 import { draftKeyFor, draftKeyForPath } from './draft-key'
 import { planCadence } from './save-cadence'
-import { insideInlineCode, isTextEntryTarget, spellChunks } from './editor-context'
+import { clearSpanMarks, insideInlineCode, isTextEntryTarget, spellChunks, spanOrdered, type SpanSel } from './editor-context'
 import { compareSemver, formatCrumb, prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { stageDocumentHtml } from './export-html'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
@@ -1420,7 +1420,7 @@ function compactFirstPaint(s: string): string {
 let selectionChars = 0
 
 function selectionCountText(): string {
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   if (ord && (ord.b0 !== ord.b1 || ord.r0 !== ord.r1)) {
     return selectionChars > 0 ? `已选 ${selectionChars} 字` : ''
   }
@@ -3299,8 +3299,7 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   scheduleMathBar()
 }
 
-/** 跨块选择：锚点和焦点都是块内原始偏移。同一块里的选择仍交给 textarea。 */
-type SpanSel = { aBlock: number; aRaw: number; fBlock: number; fRaw: number }
+/** 跨块选择状态；同块里的选择交给 textarea。类型与排序见 editor-context.ts。 */
 let spanSel: SpanSel | null = null
 let dragPlain = ''
 let spanPaint = 0
@@ -3311,22 +3310,13 @@ let dragBlock = -1
 let dragRaw = 0
 
 function clearSpanPaint() {
-  overlay.querySelectorAll('.md-sel').forEach((n) => n.remove())
+  clearSpanMarks(overlay)
 }
 
 function clearSpan() {
   spanSel = null
   spanPaint++
   clearSpanPaint()
-}
-
-function spanOrdered(): { b0: number; r0: number; b1: number; r1: number } | null {
-  if (!spanSel) return null
-  const { aBlock, aRaw, fBlock, fRaw } = spanSel
-  if (aBlock < fBlock || (aBlock === fBlock && aRaw <= fRaw)) {
-    return { b0: aBlock, r0: aRaw, b1: fBlock, r1: fRaw }
-  }
-  return { b0: fBlock, r0: fRaw, b1: aBlock, r1: aRaw }
 }
 
 function queueNav(job: () => Promise<void>) {
@@ -3400,7 +3390,7 @@ async function drawSpan() {
   clearSpanPaint()
   dragPlain = ''
   selectionChars = 0
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) {
     await paintSpanOrd(ord, gen)
     return
@@ -3535,7 +3525,7 @@ async function crossHorizontal(dir: -1 | 1, shift: boolean) {
 }
 
 async function collapseSpan(key: string) {
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   clearSpan()
   if (!ord) return
   const toEnd = key === 'ArrowRight' || key === 'ArrowDown'
@@ -3548,7 +3538,7 @@ async function collapseSpan(key: string) {
 }
 
 async function replaceSpan(text: string) {
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   if (!ord || (ord.b0 === ord.b1 && ord.r0 === ord.r1)) {
     clearSpan()
     return
@@ -6096,7 +6086,7 @@ async function gatherCopy(): Promise<Copied> {
     const slice = stripPlaceholderZwsp(a === b ? srcMode.value : srcMode.value.slice(Math.min(a, b), Math.max(a, b)))
     return { plain: slice, html: `<pre>${escapeHtml(slice)}</pre>`, markdown: slice }
   }
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) return gatherSpan(ord)
   if (wholeDoc) {
     const html = await invoke<string>('doc_html', { tab: tid() })
@@ -6219,7 +6209,7 @@ function hasEditorSelection(): boolean {
   if (document.activeElement === srcMode) {
     return (srcMode.selectionStart ?? 0) !== (srcMode.selectionEnd ?? 0)
   }
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) return true
   if (wholeDoc) return true
   const a = proxy.ta.selectionStart ?? 0
@@ -6292,7 +6282,7 @@ async function runInline(cmd: InlineCommand): Promise<void> {
     })
     return
   }
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1) && ord.b0 !== ord.b1) {
     await runInlineSpan(cmd, ord)
     return
@@ -6387,7 +6377,7 @@ async function cutSelection(): Promise<void> {
 }
 
 async function replaceEditorText(text: string): Promise<void> {
-  const ord = spanOrdered()
+  const ord = spanOrdered(spanSel)
   if (ord && !(ord.b0 === ord.b1 && ord.r0 === ord.r1)) {
     await replaceSpan(text)
     await lastEdit

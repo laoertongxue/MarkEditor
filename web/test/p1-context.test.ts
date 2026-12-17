@@ -1,6 +1,6 @@
 // P2-20 组件：行内代码上下文判断。
 import assert from 'node:assert/strict'
-import { insideInlineCode, spellChunks } from '../src/editor-context.ts'
+import { clearSpanMarks, insideInlineCode, spellChunks, spanOrdered } from '../src/editor-context.ts'
 
 assert.equal(insideInlineCode('arr[[0', 5), false)
 assert.equal(insideInlineCode('`arr[[0`', 6), true)
@@ -26,5 +26,17 @@ const skipped = chunks.slice(1).reduce((n, c, i) => n + (c.start - chunks[i].end
 assert.equal(chunks.reduce((n, c) => n + (c.end - c.start), 0) + skipped, big.length)
 assert.equal(skipped, chunks.length - 1, 'each boundary skips exactly its newline')
 for (let i = 0; i + 1 < chunks.length; i++) assert.equal(big[chunks[i].end], '\n', 'chunk boundary should land on newline here')
+
+// P1-13：跨块选区排序（正向/反向/同块反选/空）
+assert.equal(spanOrdered(null), null)
+assert.deepEqual(spanOrdered({ aBlock: 2, aRaw: 5, fBlock: 7, fRaw: 3 }), { b0: 2, r0: 5, b1: 7, r1: 3 })
+assert.deepEqual(spanOrdered({ aBlock: 7, aRaw: 3, fBlock: 2, fRaw: 5 }), { b0: 2, r0: 5, b1: 7, r1: 3 })
+assert.deepEqual(spanOrdered({ aBlock: 4, aRaw: 9, fBlock: 4, fRaw: 2 }), { b0: 4, r0: 2, b1: 4, r1: 9 })
+assert.deepEqual(spanOrdered({ aBlock: 4, aRaw: 2, fBlock: 4, fRaw: 2 }), { b0: 4, r0: 2, b1: 4, r1: 2 })
+// clearSpanMarks 在 Node 里用最小伪 DOM 验证只删 .md-sel
+const removed = []
+const fakeRoot = { querySelectorAll: (sel) => sel === '.md-sel' ? [{ remove: () => removed.push('a') }, { remove: () => removed.push('b') }] : [] }
+clearSpanMarks(fakeRoot)
+assert.deepEqual(removed, ['a', 'b'])
 
 console.log('editor-context ok')

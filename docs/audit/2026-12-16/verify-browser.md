@@ -1,7 +1,7 @@
 # 真浏览器 DOM/E2E 与 clippy 清零（2026-12-17 下午）
 
 针对 `verify-residual.md` / `verify-p3.md` 中最后几项限制：**Rust lib clippy 27 条告警清零并阻断**、**真 Chrome headless 下的 DOM 级测试与自包含 HTML 离线验证**。
-验证（含同日追加）：`npm test` 19 脚本全过；`npm run test:browser` **60 条断言全过**（26 UI/焦点 + 17 虚拟滚动 + 3 减弱动效 + 14 导出）；`cargo test --lib` **250 passed**；`cargo rustc --lib -- -D warnings`、`cargo clippy --lib -- -D warnings` 与 `cargo clippy --all-targets -- -D warnings` 均通过；`tsc --noEmit`、`npm run build` 通过；`ci.yml` YAML 可解析。
+验证（含同日追加）：`npm test` 19 脚本全过；`npm run test:browser` **61 条断言全过**（27 UI/焦点/选区 + 17 虚拟滚动 + 3 减弱动效 + 14 导出）；`cargo test --lib` **250 passed**；`cargo rustc --lib -- -D warnings`、`cargo clippy --lib -- -D warnings` 与 `cargo clippy --all-targets -- -D warnings` 均通过；`tsc --noEmit`、`npm run build` 通过；`ci.yml` YAML 可解析。
 
 ## 1. P3-01 收尾：clippy 生产库告警 0
 
@@ -57,3 +57,13 @@
 - **拼写分段（Node `p1-context.test.ts`）**：新抽 `spellChunks(text,max=4000,min=1000)`，`systemSpellRanges` 复用之；断言 ≤4000、优先换行、仅段边界跳过换行、覆盖全文无漏字、无换行长行固定 4000 切。`scheduleSpellSoon` 在滚动/新块挂载后重算仍由静态守卫覆盖（滚动调度本身未做 DOM E2E）。
 - 此时浏览器断言总数 **60**；Rust **250 passed**（数据根注入 4 条真实入口测试见前节）；`cargo clippy --all-targets -- -D warnings` 通过并进 CI。
 - 仍未做：全选（P1-13 跨块 span）DOM E2E、`runCmd` 真实键盘事件流、草稿恢复 IPC 全链路、拼写滚动时序 DOM E2E；Tauri 原生保存对话框/macOS 系统打印面板仍为人工项。
+
+
+## 6. 追加（同日第四轮）：跨块选区排序/清标记与 CI 说明
+
+- `editor-context.ts` 抽出 `spanOrdered(sel)`（跨块正向/反向、同块反选、空）与 `clearSpanMarks(root)`；`main.ts` 的跨块选择状态改用它们，`clearSpanPaint()` 调 `clearSpanMarks`，`selectAll()` 仍在开头 `clearSpan()`（静态守卫）。
+- Node（`p1-context.test.ts`）：5 组 `spanOrdered` 断言 + 伪 DOM 断言 `clearSpanMarks` 只删 `.md-sel`；浏览器（`ui.html`）：真实 DOM overlay 含两个 `.md-sel` + `.keep-me`，调用后只删除选区条、保留其它节点。
+- 浏览器断言 60 → **61**；连续 3 次运行无失败（修正了虚拟滚动器挂载数量阈值对字体加载时序的偶发敏感：120 段文档初始 24 块仍属视口+overscan 虚拟化，阈值改为 ≤32 且 < 文档一半）。
+- **CI 说明**：`dc78247` 的 GitHub CI 在 ubuntu-latest 的「安装 Linux 依赖（apt-get update）」步骤失败（`packages.microsoft.com/ubuntu/26.04/prod ... 403 Forbidden`），是 runner 外部仓库故障；同一 run 中 macOS/Windows 测试与静态检查成功，ubuntu 的 `npm test` 与浏览器 E2E 已跑过并全部通过，Rust 编译/测试步骤因 apt 失败被跳过。已对失败 job 发起 rerun（结果未在本记录时确定）。
+- 原生 Tauri「导出 HTML」保存对话框仍未完成自动点击（本次尝试时桌面焦点不在应用，已中止并清理临时状态，不把未保存文件算作验证）；macOS 系统打印面板仍为人工项。
+- 仍未做：`runCmd` 真实键盘事件流、草稿恢复 IPC 全链路、拼写滚动调度时序 DOM E2E；P3-05/07 逐项人工键盘/读屏走查。

@@ -38,3 +38,21 @@ export function spellChunks(text: string, max = 4000, min = 1000): { start: numb
   }
   return out
 }
+
+/** 跨块选择：锚点/焦点都是块内原始偏移。 */
+export type SpanSel = { aBlock: number; aRaw: number; fBlock: number; fRaw: number }
+
+/** 把锚点/焦点整理成从前往后的区间；反向拖选（从下往上）与同块反选都归一。 */
+export function spanOrdered(sel: SpanSel | null): { b0: number; r0: number; b1: number; r1: number } | null {
+  if (!sel) return null
+  const { aBlock, aRaw, fBlock, fRaw } = sel
+  if (aBlock < fBlock || (aBlock === fBlock && aRaw <= fRaw)) {
+    return { b0: aBlock, r0: aRaw, b1: fBlock, r1: fRaw }
+  }
+  return { b0: fBlock, r0: fRaw, b1: aBlock, r1: aRaw }
+}
+
+/** 清掉 overlay 上所有跨块选区条（全选/切文档/新选择前调用）。 */
+export function clearSpanMarks(root: ParentNode): void {
+  root.querySelectorAll('.md-sel').forEach((n) => n.remove())
+}

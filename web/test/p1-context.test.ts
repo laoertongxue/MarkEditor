@@ -1,6 +1,6 @@
 // P2-20 组件：行内代码上下文判断。
 import assert from 'node:assert/strict'
-import { clearSpanMarks, insideInlineCode, spellChunks, spanOrdered } from '../src/editor-context.ts'
+import { clearSpanMarks, createDebouncer, insideInlineCode, spellChunks, spanOrdered } from '../src/editor-context.ts'
 
 assert.equal(insideInlineCode('arr[[0', 5), false)
 assert.equal(insideInlineCode('`arr[[0`', 6), true)
@@ -38,5 +38,21 @@ const removed = []
 const fakeRoot = { querySelectorAll: (sel) => sel === '.md-sel' ? [{ remove: () => removed.push('a') }, { remove: () => removed.push('b') }] : [] }
 clearSpanMarks(fakeRoot)
 assert.deepEqual(removed, ['a', 'b'])
+
+// P2-25：拼写滚动防抖：连续 trigger 只跑一次、可取消、完成后可再次触发
+let fired = 0
+const deb = createDebouncer(25, () => fired++)
+deb.trigger(); deb.trigger(); deb.trigger()
+assert.equal(deb.pending, true)
+await new Promise((r) => setTimeout(r, 50))
+assert.equal(fired, 1, 'coalesced triggers should run once')
+assert.equal(deb.pending, false)
+deb.trigger(); deb.cancel()
+assert.equal(deb.pending, false)
+await new Promise((r) => setTimeout(r, 45))
+assert.equal(fired, 1, 'cancelled trigger must not run')
+deb.trigger(5)
+await new Promise((r) => setTimeout(r, 25))
+assert.equal(fired, 2, 'debouncer can fire again after cancel/run')
 
 console.log('editor-context ok')

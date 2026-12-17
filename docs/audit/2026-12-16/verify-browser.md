@@ -67,3 +67,12 @@
 - **CI 说明**：`dc78247` 的 GitHub CI 在 ubuntu-latest 的「安装 Linux 依赖（apt-get update）」步骤失败（`packages.microsoft.com/ubuntu/26.04/prod ... 403 Forbidden`），是 runner 外部仓库故障；同一 run 中 macOS/Windows 测试与静态检查成功，ubuntu 的 `npm test` 与浏览器 E2E 已跑过并全部通过，Rust 编译/测试步骤因 apt 失败被跳过。已对失败 job 发起 rerun（结果未在本记录时确定）。
 - 原生 Tauri「导出 HTML」保存对话框仍未完成自动点击（本次尝试时桌面焦点不在应用，已中止并清理临时状态，不把未保存文件算作验证）；macOS 系统打印面板仍为人工项。
 - 仍未做：`runCmd` 真实键盘事件流、草稿恢复 IPC 全链路、拼写滚动调度时序 DOM E2E；P3-05/07 逐项人工键盘/读屏走查。
+
+
+## 7. 追加（下一日晨）：草稿命令层临时根测试、拼写防抖器
+
+- **草稿恢复 IPC 命令层**（Rust `tests::草稿命令层_写入读取列出删除走临时数据根`）：在 `use_test_data_dir` 临时根上直接调用 lib.rs 的 `write_draft` / `read_draft` / `list_untitled_drafts` / `delete_draft` 命令函数，验证写入 → 列表（key/title）→ 读取（text/path/title/newer=true）→ 删除（read None、列表空），不会再碰真实 `~/.config/markeditor/drafts`。Rust **251 passed**。
+  - 仍未覆盖：前端 `openUntitledDraft` 的 tab 复用/`draftKeyOverride`/`saveTab` 清理链路的 IPC+UI 全流程（其纯规则 `draft-key`/`shell-flow` 与静态守卫已有）。
+- **拼写滚动防抖器**：`editor-context.ts` 新增 `createDebouncer(delay,run)`，`main.ts::scheduleSpellSoon` 复用之（`spellDebouncer.trigger(ms)`）；`p1-context.test.ts` 用真实定时器断言连续 trigger 只跑一次、cancel 不执行、结束后可再次触发。滚动/新挂载块调用 `scheduleSpellSoon(420)` 与重算前清旧标记仍由静态守卫覆盖。
+- 本轮全量验证：`npm test` 19 脚本、浏览器 **61** 断言、`cargo test --lib` **251 passed**、`cargo clippy --all-targets -- -D warnings`、`cargo rustc --lib -- -D warnings`、`tsc --noEmit`、`npm run build` 全部通过。`9acd939` 的 CI 已 **success**。
+- 仍未做：`runCmd` 真实键盘事件流 DOM E2E；主入口滚动事件 → `scheduleSpellSoon` 的 DOM 时序；Tauri 原生保存对话框/macOS 打印面板；Windows NSIS/Linux 真机构建实机。

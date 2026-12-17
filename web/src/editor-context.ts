@@ -56,3 +56,27 @@ export function spanOrdered(sel: SpanSel | null): { b0: number; r0: number; b1: 
 export function clearSpanMarks(root: ParentNode): void {
   root.querySelectorAll('.md-sel').forEach((n) => n.remove())
 }
+
+
+/** 防抖器（拼写滚动重算等）：连续 trigger 只跑最后一次；可取消；不留悬挂定时器。 */
+export function createDebouncer(delayMs: number, run: () => void) {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  return {
+    trigger(ms = delayMs): void {
+      if (timer !== null) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = null
+        run()
+      }, ms)
+    },
+    cancel(): void {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    },
+    get pending(): boolean {
+      return timer !== null
+    },
+  }
+}

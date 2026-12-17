@@ -89,7 +89,7 @@ import { elementToPng, elementToPngPages, makeExportStage, printHtml, runExportS
 import { createLibrary, type NoteCard } from './library'
 import { draftKeyFor, draftKeyForPath } from './draft-key'
 import { planCadence } from './save-cadence'
-import { clearSpanMarks, insideInlineCode, isTextEntryTarget, spellChunks, spanOrdered, type SpanSel } from './editor-context'
+import { clearSpanMarks, createDebouncer, insideInlineCode, isTextEntryTarget, spellChunks, spanOrdered, type SpanSel } from './editor-context'
 import { compareSemver, formatCrumb, prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { stageDocumentHtml } from './export-html'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
@@ -2035,12 +2035,11 @@ function showDraftBanner(t: Tab, text: string): void {
 
 let spellGen = 0
 
-let spellDebounce = 0
 /** 滚动/重挂后当前屏文字变了：防抖重算（旧标记先清，避免脱离块后漂移）。 */
+const spellDebouncer = createDebouncer(380, () => scheduleSpell())
 function scheduleSpellSoon(ms = 380): void {
   if (!prefs.spellcheck || srcModeOn) return
-  clearTimeout(spellDebounce)
-  spellDebounce = window.setTimeout(() => scheduleSpell(), ms)
+  spellDebouncer.trigger(ms)
 }
 
 function scheduleSpell() {

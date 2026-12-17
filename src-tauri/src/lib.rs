@@ -2370,4 +2370,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn 草稿命令层_写入读取列出删除走临时数据根() {
+        let d = app::settings::use_test_data_dir("draft_cmd");
+        write_draft(
+            "untitled-cmd1".into(),
+            String::new(),
+            "命令层草稿".into(),
+            "正文命令层".into(),
+        )
+        .unwrap();
+        let list = list_untitled_drafts();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key, "untitled-cmd1");
+        assert_eq!(list[0].title, "命令层草稿");
+        let got = read_draft("untitled-cmd1".into()).unwrap().unwrap();
+        assert_eq!(got.text, "正文命令层");
+        assert_eq!(got.path, "");
+        assert_eq!(got.title, "命令层草稿");
+        assert!(got.newer, "未绑定路径的草稿应提示恢复");
+        delete_draft("untitled-cmd1".into()).unwrap();
+        assert!(read_draft("untitled-cmd1".into()).unwrap().is_none());
+        assert!(list_untitled_drafts().is_empty());
+        app::settings::clear_test_data_dir();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }

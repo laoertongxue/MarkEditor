@@ -31,3 +31,19 @@ export function prepareSettingsForSave<
 >(next: T, prev: P): T {
   return { ...next, recent: prev.recent }
 }
+
+
+/** 语义化版本比较：仅接受 x.y.z（可带 -pre）；无法解析返回 0。返回 -1/0/1。 */
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string): number[] | null => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim())
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
+  }
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa || !pb) return 0
+  for (let i = 0; i < 3; i++) {
+    if (pa[i]! !== pb[i]!) return pa[i]! > pb[i]! ? 1 : -1
+  }
+  return 0
+}

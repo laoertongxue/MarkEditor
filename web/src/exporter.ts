@@ -1,7 +1,7 @@
 /**
  * M6.3 导出：HTML / PDF / PNG。
  *
- * - HTML：Rust 侧已经把整篇渲染成**自包含**的 HTML（内联 CSS）→ 直接落盘。
+ * - HTML：Rust 侧导出样式内联的 HTML（图片保留相对路径、公式为源码文本）→ 直接落盘。
  * - PDF：把那段 HTML 放进隐藏 iframe，调 `print()` → 用户选"Microsoft Print to PDF"。
  *   （浏览器不提供"直接存 PDF"的 API，Typora 也是走系统打印。）
  * - PNG：html2canvas 把**渲染视图**画到 canvas 上 → toBlob → 落盘。

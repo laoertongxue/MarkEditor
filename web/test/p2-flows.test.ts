@@ -61,4 +61,27 @@ assert.ok(/pending\.length > 1/.test(main), 'startup should open remaining pendi
 assert.equal(/移入系统回收站/.test(main), false, 'trash prompt still says system recycle bin')
 assert.ok(/应用数据回收站/.test(main), 'trash prompt should explain app data trash')
 
+// P2-05 前端：设置页标签先 staged，完成才 apply；有校验错误不静默丢弃；列表读 meta/文件解析由 Rust 测试
+const ui = read('../src/ui.ts')
+assert.ok(/addTag\(/.test(ui) && /removeTag\(/.test(ui), 'settings tags should use validated helpers')
+assert.ok(/docTagDirty/.test(ui) && /changedTags/.test(ui), 'tags should be staged until finish')
+assert.equal(/onSetDocTags|onWriteFrontMatter/.test(ui), false, 'tag edits must not apply immediately')
+assert.ok(/async function applyDocTags/.test(main) && /applyDocTags\(docTags\.path/.test(main), 'finish should apply staged tags once')
+assert.ok(/settings-tag-error/.test(ui), 'tag validation errors must be shown')
+assert.equal(/onSetDocTags|onWriteFrontMatter/.test(main), false, 'removed immediate tag handlers')
+// README 不再说「星标随文件」；标签 front matter 说明保留
+const readme = read('../../README.md')
+assert.ok(/标签.*front matter|front matter.*标签/.test(readme), 'README should explain tags/front matter')
+
+// P2-07 前端：NoteScan 结构、截断/跳过提示、wiki 也取 notes
+assert.ok(/type NoteScan = \{[^}]*notes: NoteCard\[\][^}]*truncated: boolean/.test(main), 'NoteScan type missing')
+assert.ok(/invoke<NoteScan>\('list_notes'\)/.test(main) && /invoke<NoteScan>\('list_folder_notes'/.test(main), 'list commands must use NoteScan')
+assert.ok(/scan\?\.notes|scan\.notes/.test(main) && /\.truncated/.test(main) && /\.skipped_dirs/.test(main), 'frontend must read scan fields')
+assert.ok(/library\.setNotice\(/.test(main), 'library should show truncation/skip notice')
+assert.ok(/const scan = await invoke<NoteScan>\('list_notes'\)/.test(main), 'wiki notes must unwrap scan.notes')
+
+// P2-10 前端：semver 比较 + 下载后由用户决定打开，不自动启动
+assert.ok(/compareSemver\(latest, cur\) <= 0/.test(main), 'checkUpdates must use semver')
+assert.ok(/更新已下载到/.test(main) && /在文件夹中显示/.test(main), 'download should prompt user instead of auto-open')
+
 console.log('p2-flows ok')

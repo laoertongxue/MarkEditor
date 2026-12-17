@@ -195,6 +195,30 @@ export function estimateHeight(
 }
 
 /**
+ * 从首屏实测的段落块反推 charsPerLine（每行多少字）。
+ * 只做一次、样本够多、且与初始混排样例偏差 ≥8% 才接受；结果限制在初始值的 0.5–2 倍防跑飞。
+ */
+export function deriveCharsPerLine(
+  samples: { chars: number; h: number }[],
+  m: EstimateMetrics,
+  fallback: number,
+): number | null {
+  let chars = 0
+  let lines = 0
+  for (const s of samples) {
+    const l = (s.h - m.gap) / m.lineH
+    if (l < 1 || s.chars <= 0) continue
+    chars += s.chars
+    lines += l
+  }
+  if (lines < 6 || chars <= 0) return null
+  const cpl = chars / lines
+  if (!Number.isFinite(cpl) || cpl <= 0) return null
+  if (Math.abs(cpl - fallback) / fallback < 0.08) return null
+  return Math.min(fallback * 2, Math.max(fallback * 0.5, cpl))
+}
+
+/**
  * comrak 把任务列表的勾选框渲染成 `disabled`（不让用户点）。
  * 我们要在点击时改**源码**，所以把 disabled 摘掉；真正的勾选状态由源码决定。
  */
@@ -511,20 +535,15 @@ export class Virtualizer {
     // 只在**靠近文档开头**时标定：重估所有未测量的块会让整个布局挪动，
     // 文档中间做这件事 = 用户的滚动位置被挪走几千像素。
     if (this.scroller.scrollTop > this.scroller.clientHeight * 3) return false
-    let chars = 0
-    let lines = 0
+    const samples: { chars: number; h: number }[] = []
     for (const m of measured) {
       const meta = this.meta[m.i]
-      if (!meta || meta.kind !== KIND.PARAGRAPH) continue
-      const l = (m.h - this.metrics.gap) / this.metrics.lineH
-      if (l < 1) continue
-      chars += meta.chars
-      lines += l
+      if (meta && meta.kind === KIND.PARAGRAPH) samples.push({ chars: meta.chars, h: m.h })
     }
-    if (lines < 6) return false // 样本太少，别乱改
-    const cpl = chars / lines
-    if (cpl <= 0) return false
+    const cpl = deriveCharsPerLine(samples, this.metrics, this.charsPerLine)
+    // 样本不够/偏差很小也记一次，避免每次滚动都重试。
     this.calibrated = true
+    if (cpl == null) return false
     this.charsPerLine = cpl
     // 没测过的块按新系数重估（测过的用真实高度，不动）。从低到高，尾部平移能叠成一次。
     for (let i = 0; i < this.meta.length; i++) {
@@ -617,9 +636,9 @@ export class Virtualizer {
         this.addHeightDelta(m.i, dh)
       }
     }
-    // 不再用测量高度反推 charsPerLine：DOM 高度里含 margin/内联标记，
-    // 反推值会把 cpl 拉到 17 这种离谱值，导致整篇高度估错。
-    // this.recalibrate(measured)
+    // 首屏实测后反推本文字体的每行字数（纯中文/英文长文不再沿用混排样例的偏差）。
+    // 只做一次、只在文档开头、受 ±2× 保护；之后仍以已测高度为准。
+    this.recalibrate(ordered)
     const newScroll = this.yAt(anchor) + anchorDelta
     if (newScroll !== this.scroller.scrollTop) this.scroller.scrollTop = newScroll
     for (const [i, el] of this.nodes) {

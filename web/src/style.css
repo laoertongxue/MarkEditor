@@ -5206,3 +5206,10 @@ button.status-chip[aria-pressed='true']::before {
 #content .markdown-alert-important { background: #f5f2fa; border-left-color: #7a5f9e; }
 #content .markdown-alert-warning { background: #faf5ea; border-left-color: var(--gold); }
 #content .markdown-alert-caution { background: #faf0ee; border-left-color: var(--danger); }
+
+
+/* --- P2-44：macOS 原生标题栏 Overlay + hiddenTitle；内容上移，给红绿灯/拖动留安全区 --- */
+html[data-platform='macos'] #shelf-head { padding-top: 40px; }
+html[data-platform='macos'] #topbar { height: 50px; }
+
+html[data-platform='macos'] .settings-page-head { padding-top: 42px; }

@@ -46,7 +46,9 @@ import {
   tableColWidths,
   tableDataIndex,
   tableDeleteRow,
+  tableDeleteRowAt,
   tableInsertCol,
+  tableInsertColAt,
   tableMerge,
   tableSetColWidth,
   reorderLines,
@@ -88,7 +90,7 @@ import { createLibrary, type NoteCard } from './library'
 import { draftKeyFor, draftKeyForPath } from './draft-key'
 import { planCadence } from './save-cadence'
 import { insideInlineCode } from './editor-context'
-import { prepareSettingsForSave, resolveStartupSource } from './shell-flow'
+import { compareSemver, prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
 import {
   createCommandPalette,
@@ -120,6 +122,13 @@ type DocMeta = {
   byte_len: number
   block_count: number
   blocks: BlockMeta[]
+}
+
+type NoteScan = {
+  notes: NoteCard[]
+  truncated: boolean
+  total_markdown: number
+  skipped_dirs: string[]
 }
 
 /** Rust 侧 `app::files::SaveOut`：落盘路径 + 是否刮掉了 Enter 占位 ZWSP。 */
@@ -741,7 +750,10 @@ async function main() {
   settings = await invoke<Settings>('load_settings')
   applySettings()
   void invoke<string>('app_platform')
-    .then((os) => applyRevealPhrase(os))
+    .then((os) => {
+      document.documentElement.dataset.platform = os
+      applyRevealPhrase(os)
+    })
     .catch(() => undefined)
 
   const pending = await invoke<string[]>('take_pending_paths')
@@ -815,6 +827,7 @@ async function main() {
         // "按键→上屏"的 P95 会从 3 ms 顶到 50 ms 以上（实测踩过）。
         const heavy = !!el.querySelector('.md-math, .md-math-display, .md-mermaid')
         if (heavy || el.offsetHeight !== h0) v.remeasure(i)
+        if (prefs.spellcheck) scheduleSpellSoon(420)
       })()
     },
   )
@@ -943,6 +956,7 @@ async function main() {
         scrollTick = 0
         outlinePanel.setCurrent(activeBlock >= 0 ? activeBlock : v.viewportBlock())
         if (activeBlock < 0) updateDirtyUI()
+        if (prefs.spellcheck) scheduleSpellSoon(420)
       })
     },
     { passive: true },
@@ -2033,6 +2047,14 @@ function showDraftBanner(t: Tab, text: string): void {
 
 let spellGen = 0
 
+let spellDebounce = 0
+/** 滚动/重挂后当前屏文字变了：防抖重算（旧标记先清，避免脱离块后漂移）。 */
+function scheduleSpellSoon(ms = 380): void {
+  if (!prefs.spellcheck || srcModeOn) return
+  clearTimeout(spellDebounce)
+  spellDebounce = window.setTimeout(() => scheduleSpell(), ms)
+}
+
 function scheduleSpell() {
   if (!prefs.spellcheck || srcModeOn || proxy.ime.isComposing) {
     clearSpellMarks()
@@ -2044,17 +2066,13 @@ function scheduleSpell() {
     return
   }
   const gen = ++spellGen
+  clearSpellMarks()
   void (async () => {
     let ranges: { start: number; end: number }[] = []
     try {
-      const out = await invoke<{ system: boolean; ranges: [number, number][] }>('spellcheck_text', {
-        text: bag.text,
-      })
+      const sys = await systemSpellRanges(bag.text)
       if (gen !== spellGen) return
-      const sys = out.system
-        ? out.ranges.map(([start, len]) => ({ start, end: start + len }))
-        : englishMisses(bag.text)
-      ranges = [...sys, ...zhMisses(bag.text)]
+      ranges = [...sys, ...englishMisses(bag.text), ...zhMisses(bag.text)]
     } catch {
       if (gen !== spellGen) return
       ranges = [...englishMisses(bag.text), ...zhMisses(bag.text)]
@@ -2063,7 +2081,7 @@ function scheduleSpell() {
     clearSpellMarks()
     let n = 0
     for (const miss of ranges) {
-      if (n >= 400) break
+      if (n >= 2000) break
       n += paintSpellRange(bag.pieces, miss.start, miss.end)
     }
   })()
@@ -2074,22 +2092,39 @@ function spellPieces(): { text: string; pieces: { node: Text; start: number; len
   let text = ''
   const blks = [...content.querySelectorAll<HTMLElement>('.blk')]
   for (const blk of blks) {
-    if (text.length >= 20000) break
     const walker = document.createTreeWalker(blk, NodeFilter.SHOW_TEXT)
     let node: Node | null
     while ((node = walker.nextNode())) {
-      if (text.length >= 20000) break
       const parent = (node as Text).parentElement
       if (!parent || parent.closest('code, pre, .katex, .md-math')) continue
       const raw = node.textContent || ''
       if (!raw.trim()) continue
-      const slice = raw.slice(0, 20000 - text.length)
       if (text) text += '\n'
-      pieces.push({ node: node as Text, start: text.length, len: slice.length })
-      text += slice
+      pieces.push({ node: node as Text, start: text.length, len: raw.length })
+      text += raw
     }
   }
   return { text, pieces }
+}
+
+/** 系统拼写接口单次最多 20000 字：按换行切成 ≤4000 字的小段，偏移还原为全文坐标。 */
+async function systemSpellRanges(text: string): Promise<{ start: number; end: number }[]> {
+  const out: { start: number; end: number }[] = []
+  let offset = 0
+  while (offset < text.length) {
+    let end = Math.min(text.length, offset + 4000)
+    if (end < text.length) {
+      const nl = text.lastIndexOf('\n', end)
+      if (nl > offset + 1000) end = nl
+    }
+    const chunk = text.slice(offset, end)
+    const r = await invoke<{ system: boolean; ranges: [number, number][] }>('spellcheck_text', { text: chunk })
+    if (!r.system) break // 非 macOS 没有系统词典，由本地词表处理
+    for (const [start, len] of r.ranges) out.push({ start: offset + start, end: offset + start + len })
+    offset = end
+    while (offset < text.length && text[offset] === '\n') offset++
+  }
+  return out
 }
 
 function paintSpellRange(
@@ -4685,15 +4720,20 @@ async function refreshLibrary() {
     return
   }
   try {
-    const notes =
+    const scan =
       folder === vault && vault
-        ? await invoke<NoteCard[]>('list_notes')
-        : await invoke<NoteCard[]>('list_folder_notes', { folder })
+        ? await invoke<NoteScan>('list_notes')
+        : await invoke<NoteScan>('list_folder_notes', { folder })
     if (gen !== refreshLibraryGen) return
-    library.setNotes(notes)
+    library.setNotes(scan?.notes ?? [])
+    const bits: string[] = []
+    if (scan?.truncated) bits.push(`共 ${scan.total_markdown} 篇，书架只显示前 ${scan.notes.length} 篇`)
+    if (scan?.skipped_dirs?.length) bits.push(`已跳过 ${scan.skipped_dirs.length} 个无法读取的目录`)
+    library.setNotice(bits.join('；'))
   } catch (e) {
     if (gen !== refreshLibraryGen) return
     library.setNotes([])
+    library.setNotice(`读笔记库失败：${String(e).replace(/^Error:\s*/, '')}`)
     renderStats(`笔记库：${String(e).replace(/^Error:\s*/, '')}`)
   }
   if (gen !== refreshLibraryGen) return
@@ -4725,6 +4765,25 @@ async function createLibraryNote() {
   const path = await invoke<string>('create_note')
   await openDoc(path, true)
   await refreshLibrary()
+}
+
+/** 设置页「完成」后统一落地标签：改当前文档内存文本（可撤销）+ 立即更新 notes-meta。 */
+async function applyDocTags(path: string, tags: string[]): Promise<void> {
+  if (!docPath || path !== docPath) return
+  const t = cur()
+  if (!t) return
+  const text = await invoke<string>('get_document_text', { tab: t.id })
+  const next = tagsToFrontMatter(text, tags)
+  if (next !== text) await applyDocumentText(t, next)
+  const note = library.findByPath(docPath) ?? {
+    path: docPath,
+    title: docPath.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '未命名',
+    preview: '',
+    modified_ms: 0,
+    tags: [],
+    starred: false,
+  }
+  await updateNote(note, { tags })
 }
 
 async function updateNote(note: NoteCard, patch: { tags?: string[]; starred?: boolean }) {
@@ -4949,16 +5008,69 @@ function rememberedPage(): { paper: string; margin: string } {
   return { paper, margin }
 }
 
+/** 把当前页加载的全部样式表拼成文本，供打印 iframe / Linux 直出 PDF 复用（KaTeX、高亮、表格都对得上）。 */
+function pageStyleText(): string {
+  let out = ''
+  for (const sheet of [...document.styleSheets]) {
+    try {
+      for (const rule of [...sheet.cssRules]) out += rule.cssText + '\n'
+    } catch {
+      /* 跨源样式表不可读：跳过 */
+    }
+  }
+  return out
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader()
+    r.onload = () => resolve(String(r.result))
+    r.onerror = () => reject(r.error)
+    r.readAsDataURL(blob)
+  })
+}
+
+/** 导出/打印克隆体里的本地图片当前是 blob:（只在 WebView 内有效）：转成 data URL。 */
+async function inlineStageImages(stage: HTMLElement): Promise<void> {
+  await Promise.all(
+    [...stage.querySelectorAll<HTMLImageElement>('img')].map(async (img) => {
+      const src = img.getAttribute('src') || ''
+      if (!src.startsWith('blob:')) return
+      try {
+        const blob = await (await fetch(src)).blob()
+        img.setAttribute('src', await blobToDataUrl(blob))
+      } catch {
+        /* 保留原 src，不因单张图失败拖垮整篇导出 */
+      }
+    }),
+  )
+}
+
+/** 把打印台克隆成可独立打开的正文 HTML（内联 app CSS；去掉离屏定位与 760 固定宽）。 */
+async function stageDocumentHtml(stage: HTMLElement, title: string, paper: string, margin: string): Promise<string> {
+  const clone = stage.cloneNode(true) as HTMLElement
+  clone.style.cssText = 'position:static;left:auto;top:auto;width:auto;max-width:760px;margin:0 auto;padding:0;background:#fff;color:#1f2328'
+  await inlineStageImages(clone)
+  const safe = title.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'))
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${safe}</title><style>${pageStyleText()}</style><style>@page{size:${paper};margin:${margin}} html,body{margin:0;padding:0;background:#fff} #content{position:static!important;transform:none!important;left:auto!important;width:auto!important;height:auto!important} .md-export-stage{position:static!important;left:auto!important;top:auto!important;width:auto!important;max-width:760px;margin:0 auto;padding:0}</style></head><body><div id="content">${clone.outerHTML}</div></body></html>`
+}
+
 async function printDocument(): Promise<void> {
+  let cleanup: (() => void) | null = null
   try {
     renderStats('正在准备打印…')
     const { paper, margin } = rememberedPage()
-    let html = await invoke<string>('doc_html', { tab: tid() })
-    const page = `<style>@page{size:${paper};margin:${margin}}</style>`
-    html = html.includes('</head>') ? html.replace('</head>', `${page}</head>`) : page + html
+    // 打印走前端已渲染的打印台：本地图转 data URL、公式 KaTeX、高亮与表格样式都在。
+    const prep = await preparePrintStage()
+    cleanup = prep.cleanup
+    const title = (docPath || '未命名').split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '未命名'
+    const html = await stageDocumentHtml(prep.stage, title, paper, margin)
     printHtml(html)
+    // 打印对话框是异步的：稍后再拆掉离屏打印台（不能立刻 cleanup）。
+    setTimeout(() => cleanup?.(), 2500)
     renderStats(`已打开打印对话框 · ${paper} · 边距 ${margin}`)
   } catch (e) {
+    cleanup?.()
     reportFailure(`打印失败：${String(e).replace(/^Error:\s*/, '')}`, {
       label: '再试一次',
       run: () => void printDocument(),
@@ -4976,16 +5088,17 @@ async function exportPdfDirect(): Promise<void> {
     const p = await invoke<string | null>('export_pdf_file', {
       tab: tid(),
       defaultName: `${base}.pdf`,
-      html: pdfHtml(stage, title, paper, margin),
+      html: await stageDocumentHtml(stage, title, paper, margin),
     })
     if (!p) {
       renderStats('已取消导出')
       return
     }
-    renderStats(`已导出 PDF · ${p}`)
+    renderStats(`已导出 PDF · ${p.split(/[\\/]/).pop()}`)
+    rememberRecent(docPath)
   } catch (e) {
     reportFailure(`导出 PDF 失败：${String(e).replace(/^Error:\s*/, '')}`, {
-      label: '再试一次',
+      label: '重试',
       run: () => void exportPdfDirect(),
     })
   } finally {
@@ -4993,22 +5106,6 @@ async function exportPdfDirect(): Promise<void> {
   }
 }
 
-function pdfHtml(stage: HTMLElement, title: string, paper: string, margin: string): string {
-  const cs = getComputedStyle(document.documentElement)
-  const paperColor = cs.getPropertyValue('--paper').trim() || '#fff'
-  const ink = cs.getPropertyValue('--ink').trim() || '#1f2328'
-  const font = cs.getPropertyValue('--md-body-font').trim() || 'serif'
-  const size = cs.getPropertyValue('--md-font-size').trim() || '16.5px'
-  const safe = title.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'))
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${safe}</title><style>@page{size:${paper};margin:${margin}}body{margin:0;background:${paperColor};color:${ink};font:${size}/1.7 ${font}}header{font-size:12px;margin:0 0 16px;opacity:.7}img,svg,table{max-width:100%}</style></head><body>${stage.innerHTML}</body></html>`
-}
-
-/**
- * 整篇 PNG 导出：临时把**全部**块摆到一个导出台上（普通流），画完就扔。
- *
- * 直接截 `#content` 是不行的：虚拟滚动的块是绝对定位的，容器自身高度为 0
- * → 截出来是空画布（html2canvas 的 toBlob 返回 null）。
- */
 async function exportDocumentPngPages(): Promise<Uint8Array[]> {
   const htmls = await invoke<string[]>('get_blocks_html', {
     tab: tid(),
@@ -5038,7 +5135,7 @@ async function exportDocumentPng(): Promise<Uint8Array> {
 const uploadPanel = createUploadPanel()
 
 const settingsPanel = createSettingsPage({
-  onSave: (s) => void saveSettings(s),
+  onSave: (s, docTags) => void saveSettings(s, docTags),
   getPrefs: () => prefs,
   onPrefsChange: (p) => {
     prefs = { ...p }
@@ -5077,34 +5174,6 @@ const settingsPanel = createSettingsPage({
     const note = library.findByPath(docPath)
     const title = docPath.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '当前笔记'
     return { path: docPath, title: note?.title || title, tags: note?.tags ? [...note.tags] : [] }
-  },
-  onWriteFrontMatter: async (tags) => {
-    const t = cur()
-    if (!t) return
-    const text = await invoke<string>('get_document_text', { tab: t.id })
-    await applyDocumentText(t, tagsToFrontMatter(text, tags))
-    renderStats('已写入文件开头，可以撤销')
-  },
-  onSetDocTags: async (tags) => {
-    if (!docPath) {
-      renderStats('请先保存文档再添加标签')
-      return
-    }
-    const t = cur()
-    if (t) {
-      const text = await invoke<string>('get_document_text', { tab: t.id })
-      await applyDocumentText(t, tagsToFrontMatter(text, tags))
-    }
-    const note = library.findByPath(docPath) ?? {
-      path: docPath,
-      title: docPath.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '未命名',
-      preview: '',
-      modified_ms: 0,
-      tags: [],
-      starred: false,
-    }
-    await updateNote(note, { tags })
-    settingsPanel.refreshDocTags()
   },
   onGetReading: () => cur()?.reading ?? readingDefaults(),
   onSetReading: (r) => {
@@ -5561,16 +5630,17 @@ async function syncRoot(allowDelete = false): Promise<void> {
   }
 }
 
-async function saveSettings(s: Settings) {
+async function saveSettings(s: Settings, docTags: { path: string; tags: string[] } | null = null) {
   settings = prepareSettingsForSave(s, settings)
   applySettings()
   await invoke('save_settings', { settings })
+  if (docTags) await applyDocTags(docTags.path, docTags.tags)
   settingsPanel.close()
   await refreshLibrary()
   updateCrumb()
   if (prefs.showSidebar && prefs.sidebarTab === 'backlinks') void refreshBacklinks()
   requestAnimationFrame(() => v?.update())
-  renderStats('设置已保存')
+  renderStats(docTags ? '设置已保存；标签改动已写入文档，保存后随文件带走（可撤销）' : '设置已保存')
   updateDocInfo()
 }
 
@@ -5769,7 +5839,8 @@ async function ensureWikiNotes(): Promise<WikiItem[]> {
   const now = Date.now()
   if (wikiNotesCache.length > 0 && now - wikiNotesAt < 8000) return wikiNotesCache
   try {
-    const notes = await invoke<NoteCard[]>('list_notes')
+    const scan = await invoke<NoteScan>('list_notes')
+    const notes = scan?.notes ?? []
     wikiNotesCache = notes.map((n) => ({
       title: n.title || n.path.split(/[\\/]/).pop()?.replace(/\.md$/i, '') || n.path,
       path: n.path,
@@ -7127,7 +7198,7 @@ async function checkUpdates(manual: boolean): Promise<void> {
     }
     const latest = (data.tag_name || '').replace(/^v/, '')
     const cur = await invoke<string>('app_version')
-    if (!latest || latest === cur) {
+    if (!latest || compareSemver(latest, cur) <= 0) {
       if (manual) renderStats('已是最新版本')
       return
     }
@@ -7141,7 +7212,14 @@ async function checkUpdates(manual: boolean): Promise<void> {
           return
         }
         void invoke<string>('download_update', { url })
-          .then((p) => renderStats(`已下载到 ${p}`))
+          .then((p) => {
+            renderStats(`已下载到 ${p}`)
+            // 不再自动打开安装包：由用户决定在文件夹里查看/自行启动。
+            reportFailure(`更新已下载到：${p}`, {
+              label: '在文件夹中显示',
+              run: () => void revealItemInDir(p).catch(() => undefined),
+            })
+          })
           .catch((e) => reportFailure(`下载失败：${String(e).replace(/^Error:\s*/, '')}`))
       },
     })
@@ -7477,6 +7555,10 @@ function showEditorContextMenu(x: number, y: number, target: HTMLElement): void 
     items.push({ sep: true })
   }
   if (blk?.querySelector('table') && Number.isFinite(index)) {
+    // 用右键点到的真实单元格行列定位；不再依赖可能陈旧/属于别的块的 caretRaw。
+    const cell = target.closest?.('td,th') as HTMLTableCellElement | null
+    const clickedRow = cell?.parentElement instanceof HTMLTableRowElement ? cell.parentElement.rowIndex : -1
+    const clickedCol = cell?.cellIndex ?? -1
     items.push({ label: '左对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'left')) })
     items.push({ label: '居中', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'center')) })
     items.push({ label: '右对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'right')) })
@@ -7486,12 +7568,14 @@ function showEditorContextMenu(x: number, y: number, target: HTMLElement): void 
     })
     items.push({
       label: '右侧加一列',
-      onPick: () => void mutateBlock(index, (src) => tableInsertCol(src, index === activeBlock ? caretRaw : 0)),
+      onPick: () => void mutateBlock(index, (src) => tableInsertColAt(src, clickedCol >= 0 ? clickedCol : 0)),
     })
-    items.push({
-      label: '删除此行',
-      onPick: () => void mutateBlock(index, (src) => tableDeleteRow(src, index === activeBlock ? caretRaw : 0)),
-    })
+    if (clickedRow > 0) {
+      items.push({
+        label: '删除此行',
+        onPick: () => void mutateBlock(index, (src) => tableDeleteRowAt(src, clickedRow)),
+      })
+    }
     if (cellRange && cellRange.index === index && (cellRange.r0 !== cellRange.r1 || cellRange.c0 !== cellRange.c1)) {
       const range = cellRange
       items.push({

@@ -5,6 +5,8 @@
  * 这样它可以脱离应用单独测（纯 DOM 操作）。
  */
 
+import { addTag, removeTag } from './tags'
+
 /** 标签页的展示信息。 */
 export type TabInfo = {
   id: string
@@ -440,7 +442,7 @@ export type ReadingView = {
 
 /** 设置面板的回调。 */
 export type SettingsPanelHandlers = {
-  onSave: (s: Settings) => void
+  onSave: (s: Settings, docTags: { path: string; tags: string[] } | null) => void
   getPrefs: () => SettingsPrefs
   onPrefsChange: (p: SettingsPrefs) => void
   /** 取消 / Esc / 关闭：丢掉这次修改，回到打开前。 */
@@ -460,8 +462,6 @@ export type SettingsPanelHandlers = {
   onOpenTrash: () => void
   /** 当前已打开且有路径的笔记标签；无路径时返回 null。 */
   onGetDocTags: () => { path: string; title: string; tags: string[] } | null
-  onSetDocTags: (tags: string[]) => void | Promise<void>
-  onWriteFrontMatter: (tags: string[]) => void | Promise<void>
   onGetReading: () => ReadingView
   onSetReading: (r: ReadingView) => void
 }
@@ -676,7 +676,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   gDocTags.id = 'settings-doc-tags'
   const docTagsHint = document.createElement('p')
   docTagsHint.className = 'settings-hint-block'
-  docTagsHint.textContent = '改标签会写进这篇的开头，文件带走时还在。可以撤销。'
+  docTagsHint.textContent = '标签在点「完成」时写入当前文档开头（可撤销）；取消或关闭不会修改文件与标签。'
   gDocTags.appendChild(docTagsHint)
   const docTagsRow = document.createElement('div')
   docTagsRow.className = 'settings-doc-tags'
@@ -687,8 +687,19 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   gDocTags.appendChild(docTagsEmpty)
   appPane.appendChild(gDocTags)
 
-  function paintDocTags(): void {
-    const cur = h.onGetDocTags()
+  type DocTagState = { path: string; title: string; tags: string[] }
+  let docTagState: DocTagState | null = null
+  let docTagDirty = false
+  let docTagError = ''
+
+  function paintDocTags(forceReload = false): void {
+    if (forceReload || !docTagState) {
+      const cur = h.onGetDocTags()
+      docTagState = cur ? { path: cur.path, title: cur.title, tags: [...cur.tags] } : null
+      docTagDirty = false
+      docTagError = ''
+    }
+    const cur = docTagState
     docTagsRow.replaceChildren()
     if (!cur) {
       docTagsEmpty.hidden = false
@@ -709,7 +720,13 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       chip.className = 'settings-tag-chip'
       chip.textContent = `#${tag}`
       chip.title = '移除标签'
-      chip.onclick = () => void h.onSetDocTags(cur.tags.filter((t) => t !== tag))
+      chip.onclick = () => {
+        cur.tags = removeTag(cur.tags, tag)
+        docTagDirty = true
+        docTagError = ''
+        markDirty()
+        paintDocTags()
+      }
       chips.appendChild(chip)
     }
     const input = document.createElement('input')
@@ -718,28 +735,37 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
     input.setAttribute('aria-label', '添加标签')
     input.onkeydown = (e) => {
       if (e.key !== 'Enter') return
-      const tag = input.value.trim().replace(/^#/, '')
-      if (!tag) return
       e.preventDefault()
-      if (cur.tags.includes(tag)) {
-        input.value = ''
+      const res = addTag(cur.tags, input.value)
+      if (res.error) {
+        docTagError = res.error
+        paintDocTags()
+        requestAnimationFrame(() => docTagsRow.querySelector<HTMLInputElement>('.settings-tag-input')?.focus())
         return
       }
-      void h.onSetDocTags([...cur.tags, tag])
+      if (res.tags.length !== cur.tags.length) {
+        cur.tags = res.tags
+        docTagDirty = true
+        docTagError = ''
+        markDirty()
+      }
       input.value = ''
+      paintDocTags()
+      requestAnimationFrame(() => docTagsRow.querySelector<HTMLInputElement>('.settings-tag-input')?.focus())
     }
     chips.appendChild(input)
     docTagsRow.appendChild(chips)
-    const writeFm = document.createElement('button')
-    writeFm.type = 'button'
-    writeFm.className = 'settings-inline-action'
-    writeFm.textContent = '写入文件开头'
-    writeFm.onclick = () => {
-      void askInApp('把这些标签写进文件开头？可以撤销。这段会留在文件里，导出时也会跟着出去。', '写入').then((ok) => {
-        if (ok) void h.onWriteFrontMatter(cur.tags)
-      })
+    if (docTagError) {
+      const err = document.createElement('p')
+      err.className = 'settings-tag-error'
+      err.setAttribute('role', 'alert')
+      err.textContent = docTagError
+      docTagsRow.appendChild(err)
     }
-    docTagsRow.appendChild(writeFm)
+    const note = document.createElement('p')
+    note.className = 'settings-note'
+    note.textContent = '标签随 Markdown 文首 front matter 带走；星标只是本机笔记库的标记。'
+    docTagsRow.appendChild(note)
   }
 
   // ---- 外观 / 工作区 ----
@@ -1073,7 +1099,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   const paperRow = document.createElement('span')
   paperRow.className = 'settings-path-ctl'
   paperRow.append(paperSel, marginSel)
-  gExport.appendChild(rowEl('PDF 纸张与边距', hintEl('打印和导出 PDF 会沿用这里，不用每次重选。'), paperRow))
+  gExport.appendChild(rowEl('PDF 纸张与边距', hintEl('打印与 Windows / Linux 直出 PDF 会沿用；macOS 直出 PDF 仍固定 A4/约 14mm，打印则按这里的设置。'), paperRow))
   appPane.appendChild(gExport)
 
   // ---- 分区导航（对齐 Inkora：通用 / 外观 / 编辑器 / 图像 / 文件 / 导出）----
@@ -1479,7 +1505,9 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
   function finish(): void {
     settingsDirty = false
     updateDirty()
-    h.onSave(collect())
+    const changedTags =
+      docTagState && docTagDirty ? { path: docTagState.path, tags: [...docTagState.tags] } : null
+    h.onSave(collect(), changedTags)
   }
 
   function abandon(): void {
@@ -1534,6 +1562,9 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       paintPrefs()
       paintS3State()
       paintSyncState()
+      docTagState = null
+      docTagDirty = false
+      docTagError = ''
       paintDocTags()
       setCategory(activeCategory)
       settingsDirty = false
@@ -1558,7 +1589,7 @@ export function createSettingsPage(h: SettingsPanelHandlers) {
       abandon()
     },
     refreshDocTags(): void {
-      paintDocTags()
+      if (!docTagDirty) paintDocTags(true)
     },
     get visible(): boolean {
       return !el.hidden
@@ -1822,7 +1853,7 @@ export function createExportPanel(onPick: (kind: 'html' | 'pdf' | 'png' | 'docx'
   box.appendChild(title)
   const desc = document.createElement('div')
   desc.className = 'settings-sub'
-  desc.textContent = '导出 PDF 会写成文件，并带上当前配色、标题和目录。打印仍走系统对话框。'
+  desc.textContent = '导出 PDF 写成文件并带上当前配色、标题和目录；HTML 样式内联（本地图片需与文稿一起移动，公式为源码文本）。打印走系统对话框。'
   box.appendChild(desc)
   const actions = document.createElement('div')
   actions.className = 'settings-actions'

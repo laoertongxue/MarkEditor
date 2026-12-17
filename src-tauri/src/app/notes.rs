@@ -1,7 +1,7 @@
 //! 笔记库：一个文件夹里的 Markdown 就是全部笔记。
 //!
 //! 正文仍是文件本身（Model B）。标签和星标写在旁边的 `notes-meta.json`，
-//! 不改用户的源码字节。
+//! 不改用户的源码字节；某篇没有 meta 条目时，只读回退到文首 front matter 的 tags。
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -174,22 +174,41 @@ fn copy_path_key_at(path: &Path, old: &str, new: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 扫描结果：书架卡片 + 是否因 2000 篇上限截断 + 所有发现的 Markdown 数 + 跳过的目录。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NoteScan {
+    pub notes: Vec<NoteCard>,
+    pub truncated: bool,
+    pub total_markdown: usize,
+    pub skipped_dirs: Vec<String>,
+}
+
 /// 扫描笔记目录。只读每个文件开头，用来取标题和摘要。
 ///
 /// 同时清理 notes-meta 里不在当前库或文件已不存在的无主条目（删除/移出库/换库/改名后
 /// 旧条目会残留，同名新文件会继承旧星标标签）。清理落盘失败不影响列表。
-pub fn list(root: &str) -> Result<Vec<NoteCard>, String> {
-    list_inner(root, true)
+pub fn scan(root: &str) -> Result<NoteScan, String> {
+    scan_with_limit(root, true, MAX_NOTES)
 }
 
 /// 扫描任意文件夹（打开笔记库外文档时的书架）：只读，不清理 notes-meta。
 ///
 /// 这个目录可能只是临时查看的普通文件夹，按它清理会把真正笔记库的标签/星标删光。
-pub fn list_folder(root: &str) -> Result<Vec<NoteCard>, String> {
-    list_inner(root, false)
+pub fn scan_folder(root: &str) -> Result<NoteScan, String> {
+    scan_with_limit(root, false, MAX_NOTES)
 }
 
-fn list_inner(root: &str, prune: bool) -> Result<Vec<NoteCard>, String> {
+/// 只要卡片；`find_backlinks` 等老调用继续用它。
+pub fn list(root: &str) -> Result<Vec<NoteCard>, String> {
+    scan(root).map(|s| s.notes)
+}
+
+/// 只要卡片；库外文件夹不清理 notes-meta。
+pub fn list_folder(root: &str) -> Result<Vec<NoteCard>, String> {
+    scan_folder(root).map(|s| s.notes)
+}
+
+fn scan_with_limit(root: &str, prune: bool, limit: usize) -> Result<NoteScan, String> {
     let root_key = canonical_key(root)?;
     let root_path = PathBuf::from(&root_key);
     if !root_path.is_dir() {
@@ -198,7 +217,7 @@ fn list_inner(root: &str, prune: bool) -> Result<Vec<NoteCard>, String> {
     let raw_meta = load_meta();
     let meta = if prune {
         let raw_count = raw_meta.len();
-        let pruned = prune_meta(raw_meta, &root_key, |key| Path::new(key).is_file());
+        let pruned = prune_meta(raw_meta, &root_key, keep_meta_for);
         if pruned.len() != raw_count {
             // 清理无主条目只是顺手维护，写不进去不能拖垮书架列表。
             let _ = save_meta(&pruned);
@@ -207,27 +226,43 @@ fn list_inner(root: &str, prune: bool) -> Result<Vec<NoteCard>, String> {
     } else {
         raw_meta
     };
-    let mut out = Vec::new();
-    walk(&root_path, &root_key, &meta, 0, &mut out)?;
-    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(a.title.cmp(&b.title)));
-    Ok(out)
+    let mut done = NoteScan::default();
+    walk(&root_path, &root_key, &meta, limit, &mut done);
+    done.notes.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(a.title.cmp(&b.title)));
+    done.skipped_dirs.sort();
+    Ok(done)
+}
+
+/// 无主条目才清理；权限等“读不到但文件可能还在”的错误保守保留，别把标签星标清掉。
+fn keep_meta_for(key: &str) -> bool {
+    match std::fs::metadata(key) {
+        Ok(m) => m.is_file(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 fn walk(
     dir: &Path,
     root_key: &str,
     meta: &BTreeMap<String, NoteMeta>,
-    depth: usize,
-    out: &mut Vec<NoteCard>,
-) -> Result<(), String> {
-    if depth > 8 || out.len() >= MAX_NOTES {
-        return Ok(());
-    }
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("读不了 {}：{e}", dir.display()))?;
-    for entry in entries.flatten() {
-        if out.len() >= MAX_NOTES {
-            break;
+    limit: usize,
+    out: &mut NoteScan,
+) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            let rel = dir.strip_prefix(Path::new(root_key)).unwrap_or(dir);
+            let label = if rel.as_os_str().is_empty() {
+                dir.to_string_lossy().into_owned()
+            } else {
+                rel.to_string_lossy().replace('\\', "/")
+            };
+            out.skipped_dirs.push(label);
+            return;
         }
+    };
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') || name == "node_modules" {
@@ -239,7 +274,7 @@ fn walk(
             if name.ends_with(".assets") {
                 continue;
             }
-            walk(&path, root_key, meta, depth + 1, out)?;
+            walk(&path, root_key, meta, limit, out);
             continue;
         }
         if !kind.is_file() {
@@ -254,9 +289,13 @@ fn walk(
         if !under_root(root_key, &key) {
             continue;
         }
-        out.push(card(&path, &key, meta.get(&key)));
+        out.total_markdown += 1;
+        if out.notes.len() >= limit {
+            out.truncated = true;
+            continue;
+        }
+        out.notes.push(card(&path, &key, meta.get(&key)));
     }
-    Ok(())
 }
 
 fn card(path: &Path, key: &str, meta: Option<&NoteMeta>) -> NoteCard {
@@ -272,9 +311,10 @@ fn card(path: &Path, key: &str, meta: Option<&NoteMeta>) -> NoteCard {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "未命名".to_string());
     let (title, preview) = title_preview(&head, &file_name);
+    // notes-meta 有条目（哪怕 tags 是显式的 []）就是本机真源；没有条目才只读回退到文件 front matter。
     let (tags, starred) = match meta {
         Some(m) => (normalize_tags(&m.tags), m.starred),
-        None => (Vec::new(), false),
+        None => (front_matter_tags(&head).unwrap_or_default(), false),
     };
     NoteCard {
         path: key.to_string(),
@@ -356,6 +396,208 @@ fn normalize_tags(tags: &[String]) -> Vec<String> {
     out
 }
 
+/// 从 Markdown 文首 YAML front matter 读 `tags`（只读，不写文件）。
+///
+/// 仅认首行 `---` 且后面有闭合 `---`/`...` 的块；没有 `tags` 键返回 None。
+/// 支持块列表与行内数组，去掉 YAML 双/单引号和常见转义；坏输入返回 None 或尽力解析。
+pub fn front_matter_tags(text: &str) -> Option<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut body = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        let t = line.trim_end();
+        if t == "---" || t == "..." {
+            closed = true;
+            break;
+        }
+        body.push(line);
+    }
+    if !closed {
+        return None;
+    }
+    let mut i = 0;
+    while i < body.len() {
+        let line = body[i];
+        i += 1;
+        if line.starts_with([' ', '\t']) || line.trim_start().starts_with('-') {
+            continue;
+        }
+        let Some((key, rest)) = line.split_once(':') else { continue };
+        if !key.trim_end().eq_ignore_ascii_case("tags") {
+            continue;
+        }
+        let rest = strip_yaml_comment(rest.trim()).trim();
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let inner = flow_array_inner(after_open)?;
+            let tags: Vec<String> = split_flow_items(inner)
+                .into_iter()
+                .map(|item| unquote_yaml(strip_yaml_comment(item).trim()))
+                .filter(|t| !t.is_empty())
+                .collect();
+            return Some(normalize_tags(&tags));
+        }
+        if rest.is_empty() {
+            let mut tags = Vec::new();
+            while i < body.len() {
+                let item_line = body[i];
+                let t = item_line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                if !item_line.starts_with([' ', '\t']) && !t.starts_with('-') {
+                    break;
+                }
+                let Some(item) = t.strip_prefix('-') else { break };
+                let item = unquote_yaml(strip_yaml_comment(item).trim());
+                if !item.is_empty() {
+                    tags.push(item);
+                }
+                i += 1;
+            }
+            return Some(normalize_tags(&tags));
+        }
+        let tag = unquote_yaml(strip_yaml_comment(rest).trim());
+        let tags = if tag.is_empty() { Vec::new() } else { vec![tag] };
+        return Some(normalize_tags(&tags));
+    }
+    None
+}
+
+/// 去掉 YAML 行尾注释：`#` 在行首或前面是空白、且不在引号里才算。
+fn strip_yaml_comment(s: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    let mut iter = s.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        if escaped {
+            escaped = false;
+            prev_ws = false;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escaped = true,
+            Some('"') if ch == '"' => quote = None,
+            Some('\'') if ch == '\'' => {
+                if matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '#' if prev_ws => return &s[..i],
+                _ => {}
+            },
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    s
+}
+
+/// `s` 是 `[` 后面的部分；找到配对的 `]` 返回里面的内容（引号里的 `]` 不算）。
+fn flow_array_inner(s: &str) -> Option<&str> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut iter = s.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escaped = true,
+            Some('"') if ch == '"' => quote = None,
+            Some('\'') if ch == '\'' => {
+                if matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '[' => return None,
+                ']' => return Some(&s[..i]),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// 按逗号切行内数组，引号与转义里的逗号不切。
+fn split_flow_items(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut iter = s.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escaped = true,
+            Some('"') if ch == '"' => quote = None,
+            Some('\'') if ch == '\'' => {
+                if matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                ',' => {
+                    out.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// 去掉 YAML 标量两端引号；双引号处理 `\"`/`\\`/`\n`/`\t`/`\r`，单引号处理 `''`。
+fn unquote_yaml(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let mut out = String::new();
+        let mut chars = s[1..s.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        }
+        return out;
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    s.to_string()
+}
+
 pub fn set_meta(root: &str, path: &str, tags: Vec<String>, starred: bool) -> Result<NoteCard, String> {
     let root_key = canonical_key(root)?;
     let key = canonical_key(path)?;
@@ -364,17 +606,14 @@ pub fn set_meta(root: &str, path: &str, tags: Vec<String>, starred: bool) -> Res
     }
     let mut all = load_meta();
     let tags = normalize_tags(&tags);
-    if tags.is_empty() && !starred {
-        all.remove(&key);
-    } else {
-        all.insert(
-            key.clone(),
-            NoteMeta {
-                tags: tags.clone(),
-                starred,
-            },
-        );
-    }
+    // 空标签也保留条目：meta 优先于文件 front matter，删光标签后不能回退读出旧文件标签。
+    all.insert(
+        key.clone(),
+        NoteMeta {
+            tags: tags.clone(),
+            starred,
+        },
+    );
     save_meta(&all)?;
     Ok(card(Path::new(&key), &key, all.get(&key)))
 }
@@ -792,6 +1031,254 @@ mod tests {
         assert_eq!(load_meta_at(&meta_file), after, "列库外文件夹把笔记库 meta 清了");
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&other_dir);
+        let _ = std::fs::remove_file(&meta_file);
+    }
+
+    fn card_for<'a>(cards: &'a [NoteCard], path: &str) -> &'a NoteCard {
+        cards
+            .iter()
+            .find(|c| c.path == path)
+            .unwrap_or_else(|| panic!("找不到卡片：{path}"))
+    }
+
+    #[test]
+    fn front_matter_解析块列表与行内数组() {
+        let block = "---\ntitle: 周记\ntags:\n  - 工作\n  - \"a: b\"\n---\n\n# 正文\n";
+        assert_eq!(
+            front_matter_tags(block),
+            Some(vec!["工作".to_string(), "a: b".to_string()])
+        );
+        let inline = "---\nTags: [工作, \"a, b\", 'c: d', \"x]y\", , \"q # r\"] # 注释\n---\n";
+        assert_eq!(
+            front_matter_tags(inline),
+            Some(vec![
+                "工作".to_string(),
+                "a, b".to_string(),
+                "c: d".to_string(),
+                "x]y".to_string(),
+                "q # r".to_string()
+            ])
+        );
+        assert_eq!(
+            front_matter_tags("---\ntags: 单标签\n...\n正文\n"),
+            Some(vec!["单标签".to_string()])
+        );
+    }
+
+    #[test]
+    fn front_matter_引号转义注释空项与清洗() {
+        let text = "---\ntags:\n  - \"a\\\"b\"\n  - \"c\\\\d\"\n  - 'it''s'\n  - \n  - # 注释\n  - \"x\" # 行尾\n---\n";
+        assert_eq!(
+            front_matter_tags(text),
+            Some(vec![
+                "a\"b".to_string(),
+                "c\\d".to_string(),
+                "it's".to_string(),
+                "x".to_string()
+            ])
+        );
+        assert_eq!(front_matter_tags("---\ntags: []\n---\n"), Some(vec![]));
+        assert_eq!(front_matter_tags("---\ntags: [ ] # 空\n---\n"), Some(vec![]));
+        assert_eq!(front_matter_tags("---\ntags:\n---\n"), Some(vec![]));
+
+        // 清洗：去 # 前缀、ASCII 忽略大小写去重、超 24 字丢弃、最多 12 个。
+        let long = "长".repeat(25);
+        let many = format!(
+            "---\ntags: [#工作, 工作, WORK, work, \"{long}\", {}]\n---\n",
+            (1..14).map(|n| format!("t{n}")).collect::<Vec<_>>().join(", ")
+        );
+        assert_eq!(
+            front_matter_tags(&many),
+            Some(vec![
+                "工作".to_string(),
+                "WORK".to_string(),
+                "t1".to_string(),
+                "t2".to_string(),
+                "t3".to_string(),
+                "t4".to_string(),
+                "t5".to_string(),
+                "t6".to_string(),
+                "t7".to_string(),
+                "t8".to_string(),
+                "t9".to_string(),
+                "t10".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn front_matter_边界_crlf_无front_matter_水平线与坏输入() {
+        let crlf = "\u{feff}---\r\ntags:\r\n  - 工作\r\n  - \"a: b\"\r\n---\r\n\r\n# 正文\r\n";
+        assert_eq!(
+            front_matter_tags(crlf),
+            Some(vec!["工作".to_string(), "a: b".to_string()])
+        );
+
+        // 无 front matter / 正文里的 tags 行不算。
+        assert_eq!(front_matter_tags("# 标题\n\n正文\n"), None);
+        assert_eq!(front_matter_tags("# 标题\n\ntags: [a]\n"), None);
+        // 首行不是 ---：前面有空行或缩进都不算。
+        assert_eq!(front_matter_tags("\n---\ntags: [a]\n---\n"), None);
+        assert_eq!(front_matter_tags(" ---\ntags: [a]\n---\n"), None);
+        // 水平线开头（--- 没有闭合）不能误判；正文中的水平线之后也不算。
+        assert_eq!(front_matter_tags("---\n\n正文\n"), None);
+        assert_eq!(front_matter_tags("---\n\n正文\n\n---\n\n结尾\n"), None);
+        assert_eq!(front_matter_tags("---\ntitle: 无标签\n---\n正文\n"), None);
+        assert_eq!(front_matter_tags("---\n---\n正文\n"), None);
+        // 缺闭合或坏数组不 panic，返回 None。
+        assert_eq!(front_matter_tags("---\ntags: [a]\n正文"), None);
+        assert_eq!(front_matter_tags("---\ntags:\n  - a\n"), None);
+        assert_eq!(front_matter_tags("---\ntags: [a, b\n---\n正文"), None);
+        assert_eq!(front_matter_tags("---\ntags: [\"未闭合]\n---\n"), None);
+    }
+
+    #[test]
+    fn 标签_meta条目优先_空meta盖住文件_无条目才读front_matter() {
+        let meta_file = use_test_meta("fm_card");
+        let d = std::env::temp_dir().join(format!("md_notes_fm_card_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let root = d.to_str().unwrap();
+        let put = |name: &str, body: &str| -> String {
+            let path = d.join(name);
+            std::fs::write(&path, body).unwrap();
+            canonical_key(path.to_str().unwrap()).unwrap()
+        };
+        let meta_wins = put("meta.md", "---\ntags: [文件]\n---\n# 甲\n");
+        let meta_empty = put("empty.md", "---\ntags: [文件旧]\n---\n# 乙\n");
+        let file_only = put("file.md", "---\ntags:\n  - 文件\n---\n# 丙\n");
+        let file_empty = put("file_empty.md", "---\ntags: []\n---\n# 丁\n");
+        let no_tags_file = put("plain.md", "---\ntitle: 无标签\n---\n# 戊\n");
+        let plain_meta = put("plain_meta.md", "---\ntitle: 无标签\n---\n# 己\n");
+        let no_meta_plain = put("no_meta_plain.md", "只有正文\n");
+
+        let mut meta = BTreeMap::new();
+        meta.insert(meta_wins.clone(), note_meta(&["本机"], true));
+        meta.insert(meta_empty.clone(), note_meta(&[], false));
+        meta.insert(plain_meta.clone(), note_meta(&["旧meta"], false));
+        save_meta_at(&meta_file, &meta).unwrap();
+
+        let cards = list(root).unwrap();
+        assert_eq!(
+            card_for(&cards, &meta_wins).tags,
+            vec!["本机".to_string()],
+            "meta 条目优先于文件 front matter"
+        );
+        assert!(card_for(&cards, &meta_wins).starred, "星标只来自 meta");
+        assert!(
+            card_for(&cards, &meta_empty).tags.is_empty(),
+            "meta 显式空 tags 要盖住文件标签"
+        );
+        assert!(!card_for(&cards, &meta_empty).starred);
+        assert_eq!(
+            card_for(&cards, &file_only).tags,
+            vec!["文件".to_string()],
+            "无 meta 条目才回退文件"
+        );
+        assert!(!card_for(&cards, &file_only).starred, "文件标签不带星标");
+        assert!(card_for(&cards, &file_empty).tags.is_empty(), "文件 tags: [] 也是显式空");
+        assert_eq!(
+            card_for(&cards, &plain_meta).tags,
+            vec!["旧meta".to_string()],
+            "非 tags front matter 不挡 meta"
+        );
+        assert!(card_for(&cards, &no_tags_file).tags.is_empty(), "文件没有 tags 键时不猜");
+        assert!(card_for(&cards, &no_meta_plain).tags.is_empty());
+
+        // 删光标签后 set_meta 保留空条目，刷新列表不会再回退读到文件里旧的 front matter 标签。
+        let card = set_meta(root, &file_only, vec![], false).unwrap();
+        assert!(card.tags.is_empty());
+        let after = load_meta_at(&meta_file);
+        assert!(after.contains_key(&file_only), "空标签也要留 meta 条目");
+        assert!(after[&file_only].tags.is_empty());
+        let cards = list(root).unwrap();
+        assert!(card_for(&cards, &file_only).tags.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&meta_file);
+    }
+
+    #[test]
+    fn scan_达上限仍继续计数并标记截断() {
+        let meta_file = use_test_meta("scan_limit");
+        let d = std::env::temp_dir().join(format!("md_notes_scan_limit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.md"), "# 甲\n").unwrap();
+        std::fs::write(d.join("b.md"), "# 乙\n").unwrap();
+        std::fs::write(d.join("sub").join("c.md"), "# 丙\n").unwrap();
+        std::fs::write(d.join("skip.txt"), "no").unwrap();
+        let root = d.to_str().unwrap();
+
+        let full = scan(root).unwrap();
+        assert_eq!(full.notes.len(), 3);
+        assert_eq!(full.total_markdown, 3);
+        assert!(!full.truncated);
+        assert!(full.skipped_dirs.is_empty());
+
+        let cut = scan_with_limit(root, true, 2).unwrap();
+        assert!(cut.truncated, "超过 limit 必须标记截断");
+        assert_eq!(cut.total_markdown, 3, "截断后其余 md 仍要计数");
+        assert_eq!(cut.notes.len(), 2, "卡片数不超过 limit");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&meta_file);
+    }
+
+    #[test]
+    fn scan_空目录与不存在目录行为() {
+        let meta_file = use_test_meta("scan_empty");
+        let d = std::env::temp_dir().join(format!("md_notes_scan_empty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let s = scan(d.to_str().unwrap()).unwrap();
+        assert!(s.notes.is_empty());
+        assert_eq!(s.total_markdown, 0);
+        assert!(!s.truncated);
+        assert!(s.skipped_dirs.is_empty());
+
+        let missing = d.join("不存在");
+        assert!(scan(missing.to_str().unwrap()).is_err());
+        assert!(scan_folder(missing.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&meta_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_不可读子目录跳过并记录且不误删meta() {
+        use std::os::unix::fs::PermissionsExt;
+        let meta_file = use_test_meta("scan_perm");
+        let d = std::env::temp_dir().join(format!("md_notes_scan_perm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("locked")).unwrap();
+        std::fs::write(d.join("ok.md"), "# 甲\n").unwrap();
+        std::fs::write(d.join("locked").join("hidden.md"), "# 藏\n").unwrap();
+        let root = d.to_str().unwrap();
+        let locked_key =
+            canonical_key(d.join("locked").join("hidden.md").to_str().unwrap()).unwrap();
+        let mut meta = BTreeMap::new();
+        meta.insert(locked_key.clone(), note_meta(&["保留"], true));
+        save_meta_at(&meta_file, &meta).unwrap();
+
+        let locked = d.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let result = scan(root);
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+
+        let s = result.unwrap();
+        assert_eq!(s.notes.len(), 1, "另一个目录的笔记仍要列出");
+        assert_eq!(s.notes[0].title, "甲");
+        assert_eq!(s.total_markdown, 1);
+        if readable {
+            eprintln!("当前环境能读 chmod 000 目录（可能是 root），跳过 skipped_dirs/prune 断言");
+        } else {
+            assert_eq!(s.skipped_dirs, vec!["locked".to_string()], "skipped_dirs 记相对路径");
+            assert!(
+                load_meta_at(&meta_file).contains_key(&locked_key),
+                "读不到的目录里的 meta 条目不能当无主清理"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_file(&meta_file);
     }
 }

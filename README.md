@@ -85,7 +85,7 @@
 **文件与导出**
 
 - 拖放 `.md`、双击关联、设为默认打开程序；macOS Finder「打开方式」通过 Apple Event 接入；单实例热启动
-- 导出：自包含 HTML / 分页 PNG / Word / PDF 文件（另有「打印…」）。PDF 带当前配色、页眉和目录，纸张与边距在设置里记住
+- 导出：样式内联的 HTML / 分页 PNG / Word / PDF 文件（另有「打印…」）。HTML 的本地图片需和文稿一起移动，公式为源码文本；PDF 带当前配色、页眉和目录（纸张与边距在打印及 Windows/Linux 直出 PDF 生效，macOS 直出固定 A4/约 14mm）
 - Word 导出覆盖标题、段落、列表、代码块、表格、公式（含上下标）、链接、本地图片和常用行内样式；脚注、警告框、Mermaid 等复杂对象以简化文本输出
 - 图片粘贴 / 拖入自动存到文档旁的 `.assets/`；可选 **S3 预签名 URL** 上传（密钥不落本地）
 - S3 文件同步需要直接填 Access Key / Secret Key：Windows / macOS 存入系统钥匙串；Linux 先试 Secret Service，失败才写入本机设置文件

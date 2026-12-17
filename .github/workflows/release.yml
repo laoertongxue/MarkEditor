@@ -95,15 +95,22 @@ jobs:
         run: npx tauri build --bundles dmg
 
       # MSI 是通用安装包；NSIS 是带安装选项（快捷方式/关联/右键菜单）的自定义安装器。
-      # NSIS 依赖的 nsis_tauri_utils.dll 有概率被 Defender 误报，失败时不让整个 Release 挂掉。
+      # nsis_tauri_utils.dll 会被 Defender 误报隔离，所以必须走 scripts/build-nsis.ps1：
+      # 去掉插件调用后用 makensis 重新编译；失败就红，不再 continue-on-error 静默缺产物。
       - name: 打包（Windows MSI）
         if: runner.os == 'Windows'
         run: npx tauri build --bundles msi
 
-      - name: 打包（Windows NSIS 自定义安装器，可选）
+      - name: 打包（Windows NSIS 自定义安装器）
         if: runner.os == 'Windows'
-        continue-on-error: true
-        run: npx tauri build --bundles nsis
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/build-nsis.ps1
+          $exe = Get-ChildItem 'src-tauri\target\release\bundle\nsis\*.exe' | Where-Object { $_.Name -notmatch 'uninstall' } | Select-Object -First 1
+          if ($null -eq $exe) { throw 'NSIS 自定义安装器没有产出 .exe' }
+          if ($exe.Length -lt 1MB) { throw "NSIS 安装器体积异常：$($exe.Length)" }
+          Write-Host "NSIS ok: $($exe.FullName) ($([math]::Round($exe.Length / 1MB, 2)) MiB)"
 
       # MSI 出来后再用 signtool 签名：tauri.conf.json 里的 bundle.windows.certificateThumbprint
       # 走的是「证书装在系统证书库里」的路子，CI 里用 PFX 更省事。

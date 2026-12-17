@@ -2,6 +2,7 @@ pub mod app;
 pub mod doc;
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -310,18 +311,18 @@ fn find_backlinks(target: String) -> Result<Vec<app::notes::BacklinkHit>, String
     app::notes::find_backlinks(&root, &target)
 }
 
-/// 笔记库：列出选中目录里的 Markdown。这些路径是用户自己选的目录，记入本会话授权。
+/// 笔记库：扫描选中目录里的 Markdown，返回卡片与截断/跳过报告。路径记入本会话授权。
 #[tauri::command]
-fn list_notes(state: tauri::State<AppState>) -> Result<Vec<app::notes::NoteCard>, String> {
+fn list_notes(state: tauri::State<AppState>) -> Result<app::notes::NoteScan, String> {
     let root = app::settings::load_settings().notes_root;
     if root.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(app::notes::NoteScan::default());
     }
-    let cards = app::notes::list(&root)?;
-    for card in &cards {
+    let scan = app::notes::scan(&root)?;
+    for card in &scan.notes {
         let _ = grant(&state, &card.path);
     }
-    Ok(cards)
+    Ok(scan)
 }
 
 /// 给笔记库里的一篇记标签和星标。不改 Markdown 正文。
@@ -770,6 +771,56 @@ async fn export_png_file(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// PDF 页面参数（英寸）：解析前端 `stageDocumentHtml` 写进 HTML 的 `@page{size:…;margin:…}`。
+/// Windows WebView2 直出用；macOS 的 WKWebView createPDF 仍固定 A4（见 README）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PdfPageSpec {
+    width_in: f64,
+    height_in: f64,
+    margin_in: f64,
+}
+
+#[allow(dead_code)]
+fn parse_pdf_page_spec(html: &str) -> PdfPageSpec {
+    let mut spec = PdfPageSpec {
+        width_in: 8.27,
+        height_in: 11.69,
+        margin_in: 0.55,
+    };
+    let Some(open) = html.find("@page") else { return spec };
+    let rest = &html[open..];
+    let Some(b0) = rest.find('{') else { return spec };
+    let Some(b1) = rest[b0..].find('}') else { return spec };
+    let inner = &rest[b0 + 1..b0 + b1];
+    for part in inner.split(';') {
+        let Some((k, v)) = part.split_once(':') else { continue };
+        let val = v.trim();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "size" => {
+                if val.to_ascii_lowercase().contains("letter") {
+                    spec.width_in = 8.5;
+                    spec.height_in = 11.0;
+                } else if val.to_ascii_lowercase().contains("a4") {
+                    spec.width_in = 8.27;
+                    spec.height_in = 11.69;
+                }
+            }
+            "margin" => {
+                let first = val.split_whitespace().next().unwrap_or("");
+                if let Some(n) = first.strip_suffix("mm").and_then(|x| x.trim().parse::<f64>().ok()) {
+                    spec.margin_in = n / 25.4;
+                } else if let Some(n) = first.strip_suffix("cm").and_then(|x| x.trim().parse::<f64>().ok()) {
+                    spec.margin_in = n * 10.0 / 25.4;
+                } else if let Some(n) = first.strip_suffix("in").and_then(|x| x.trim().parse::<f64>().ok()) {
+                    spec.margin_in = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    spec
+}
+
 /// 直接导出 PDF：用 WebView2 的 `PrintToPdf` 写到用户选的路径。取消则不写文件。
 ///
 /// 前端会先把整篇文档摆到一个 `#print-root` 里、切到打印布局，再调这个命令。
@@ -785,7 +836,7 @@ async fn export_pdf_file(
     html: String,
 ) -> Result<Option<String>, String> {
     let _ = with_doc(&state, &tab, |s| s.path.clone())?;
-    let _ = html;
+    let page = parse_pdf_page_spec(&html);
     let Some(file) = app
         .dialog()
         .file()
@@ -821,13 +872,13 @@ async fn export_pdf_file(
                     let env: ICoreWebView2Environment6 =
                         webview.environment().cast().map_err(|e| e.to_string())?;
                     let settings = env.CreatePrintSettings().map_err(|e| e.to_string())?;
-                    // A4（英寸），四周 0.55in ≈ 14mm；打印底色，不要页眉页脚。
-                    settings.SetPageWidth(8.27).map_err(|e| e.to_string())?;
-                    settings.SetPageHeight(11.69).map_err(|e| e.to_string())?;
-                    settings.SetMarginTop(0.55).map_err(|e| e.to_string())?;
-                    settings.SetMarginBottom(0.55).map_err(|e| e.to_string())?;
-                    settings.SetMarginLeft(0.55).map_err(|e| e.to_string())?;
-                    settings.SetMarginRight(0.55).map_err(|e| e.to_string())?;
+                    // 按前端 @page 设置纸张/边距（A4/Letter、12–24mm）；打印底色，不要页眉页脚。
+                    settings.SetPageWidth(page.width_in).map_err(|e| e.to_string())?;
+                    settings.SetPageHeight(page.height_in).map_err(|e| e.to_string())?;
+                    settings.SetMarginTop(page.margin_in).map_err(|e| e.to_string())?;
+                    settings.SetMarginBottom(page.margin_in).map_err(|e| e.to_string())?;
+                    settings.SetMarginLeft(page.margin_in).map_err(|e| e.to_string())?;
+                    settings.SetMarginRight(page.margin_in).map_err(|e| e.to_string())?;
                     settings.SetScaleFactor(1.0).map_err(|e| e.to_string())?;
                     settings
                         .SetShouldPrintBackgrounds(true)
@@ -1198,18 +1249,18 @@ fn search_notes(query: String, limit: Option<usize>) -> Vec<app::search::VaultHi
     )
 }
 
-/// 当前稿子所在文件夹里的 Markdown。没打开文件时用笔记库目录。
+/// 当前稿子所在文件夹里的 Markdown（含截断/跳过报告）。没打开文件时用笔记库目录。
 #[tauri::command]
-fn list_folder_notes(state: tauri::State<AppState>, folder: String) -> Result<Vec<app::notes::NoteCard>, String> {
+fn list_folder_notes(state: tauri::State<AppState>, folder: String) -> Result<app::notes::NoteScan, String> {
     if folder.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(app::notes::NoteScan::default());
     }
     // 库外文档所在目录只是临时书架，不能按它清理笔记库的 notes-meta。
-    let cards = app::notes::list_folder(&folder)?;
-    for card in &cards {
+    let scan = app::notes::scan_folder(&folder)?;
+    for card in &scan.notes {
         let _ = grant(&state, &card.path);
     }
-    Ok(cards)
+    Ok(scan)
 }
 
 #[tauri::command]
@@ -1217,45 +1268,113 @@ fn app_arch() -> String {
     std::env::consts::ARCH.to_string()
 }
 
-/// 只下载本仓库的发布文件到「下载」，并打开安装包。
-#[tauri::command]
-fn download_update(url: String) -> Result<String, String> {
-    let ok = url.starts_with("https://github.com/laoertongxue/MarkEditor/releases/download/")
-        || url.starts_with("https://release-assets.github.com/");
-    if !ok {
-        return Err("只下载这个仓库的发布文件".into());
-    }
+/// 自动更新安装包大小上限（200MB）。
+const MAX_UPDATE_BYTES: u64 = 200_000_000;
+
+/// 只允许从本仓库的 Release 下载。
+fn update_url_allowed(url: &str) -> bool {
+    url.starts_with("https://github.com/laoertongxue/MarkEditor/releases/download/")
+        || url.starts_with("https://release-assets.github.com/")
+}
+
+/// 从 URL 最后一段取文件名（去掉查询串），拒绝空名与路径穿越。
+fn update_file_name(url: &str) -> Result<String, String> {
     let name = url.split('/').next_back().unwrap_or("update.bin");
     let name = name.split('?').next().unwrap_or(name);
     if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
         return Err("文件名无效".into());
     }
+    Ok(name.to_string())
+}
+
+/// 校验 URL 并算出「下载」目录里的目标路径。
+fn update_download_target(home: &Path, url: &str) -> Result<PathBuf, String> {
+    if !update_url_allowed(url) {
+        return Err("只下载这个仓库的发布文件".into());
+    }
+    Ok(home.join("Downloads").join(update_file_name(url)?))
+}
+
+fn update_size_exceeded(bytes: u64) -> bool {
+    bytes > MAX_UPDATE_BYTES
+}
+
+/// 流式写入安装包：同目录 `.part` 临时文件写完再替换目标；超限/读失败/写失败都清掉半成品。
+///
+/// `max_bytes` 正常传 `MAX_UPDATE_BYTES`，单测用小值模拟超限。
+fn save_update_stream(mut reader: impl Read, dest: &Path, max_bytes: u64) -> Result<u64, String> {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dest.with_file_name(format!("{name}.{}.{}.part", std::process::id(), nanos));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("保存安装包失败：{e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    let write = (|| -> Result<(), String> {
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("下载失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max_bytes {
+                return Err("安装包太大".into());
+            }
+            file.write_all(&buf[..n]).map_err(|e| format!("保存安装包失败：{e}"))?;
+        }
+        file.sync_all().map_err(|e| format!("保存安装包失败：{e}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("保存安装包失败：{e}"));
+    }
+    Ok(total)
+}
+
+fn download_update_blocking(url: &str, dest: &Path) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("下载失败：{e}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("下载失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("下载失败：{e}"))?;
+    if resp.content_length().map_or(false, update_size_exceeded) {
+        return Err("安装包太大".into());
+    }
+    save_update_stream(resp, dest, MAX_UPDATE_BYTES)?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// 只下载本仓库的发布文件到「下载」，只返回路径，由用户决定是否打开/显示。
+#[tauri::command]
+async fn download_update(url: String) -> Result<String, String> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map_err(|_| "找不到下载目录".to_string())?;
-    let dest = std::path::Path::new(&home).join("Downloads").join(name);
+    let dest = update_download_target(Path::new(&home), &url)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let bytes = reqwest::blocking::get(&url)
-        .map_err(|e| format!("下载失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载失败：{e}"))?
-        .bytes()
-        .map_err(|e| format!("下载失败：{e}"))?;
-    if bytes.len() > 200_000_000 {
-        return Err("安装包太大".into());
-    }
-    app::atomic::atomic_write(&dest, &bytes)?;
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&dest).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &dest.to_string_lossy()])
-        .spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(&dest).spawn();
-    Ok(dest.to_string_lossy().into_owned())
+    tauri::async_runtime::spawn_blocking(move || download_update_blocking(&url, &dest))
+        .await
+        .map_err(|e| format!("下载任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -1780,6 +1899,13 @@ pub fn run() {
                 }
             }
         })
+        .setup(|app| {
+            // 窗口标题按系统语言显示「墨」/「Mo」（配置里的初始标题仅作占位）。
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_title(app_display_name());
+            }
+            Ok(())
+        })
         .on_page_load(|webview, payload| {
             // 页面重新加载（前端崩了、被刷新）→ 先当"没就绪"，
             // 否则前端没了、标志还在，窗口就再也关不掉。
@@ -2045,4 +2171,105 @@ mod tests {
         assert!(!same_file(&a, &d.join("missing.md")));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn 更新下载_只认本仓库地址并保留文件名() {
+        let home = Path::new("/tmp/fake-home");
+        let good = "https://github.com/laoertongxue/MarkEditor/releases/download/v1.2.3/MarkEditor_1.2.3_aarch64.dmg?token=x";
+        assert!(update_url_allowed(good));
+        assert_eq!(
+            update_download_target(home, good).unwrap(),
+            home.join("Downloads").join("MarkEditor_1.2.3_aarch64.dmg")
+        );
+        let direct = "https://release-assets.github.com/abc/App.Setup.exe";
+        assert!(update_url_allowed(direct));
+        assert_eq!(
+            update_download_target(home, direct).unwrap(),
+            home.join("Downloads").join("App.Setup.exe")
+        );
+        assert_eq!(update_file_name("https://x/pkg.tar.gz").unwrap(), "pkg.tar.gz");
+        assert!(update_file_name("https://x/").is_err());
+        assert!(update_file_name("https://x/..").is_err());
+        assert!(update_file_name("https://x/a..b.dmg").is_err());
+        assert!(update_download_target(home, "https://example.com/MarkEditor.dmg").is_err());
+        assert!(update_download_target(
+            home,
+            "http://github.com/laoertongxue/MarkEditor/releases/download/v1/a.dmg"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn 更新安装包_大小上限判断() {
+        assert_eq!(MAX_UPDATE_BYTES, 200_000_000);
+        assert!(!update_size_exceeded(0));
+        assert!(!update_size_exceeded(MAX_UPDATE_BYTES - 1));
+        assert!(!update_size_exceeded(MAX_UPDATE_BYTES), "恰好 200MB 允许");
+        assert!(update_size_exceeded(MAX_UPDATE_BYTES + 1), "超过 200MB 拒绝");
+    }
+
+    fn update_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("md_update_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn 更新下载流式写入_成功且超限或中断清理半成品() {
+        let d = update_tmp_dir("stream");
+        let names = |dir: &Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+
+        let dest = d.join("update.dmg");
+        let written =
+            save_update_stream(std::io::Cursor::new(b"hello".to_vec()), &dest, 8).unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        assert_eq!(names(&d), vec!["update.dmg".to_string()], "成功后不留 .part");
+
+        // 超限：不能覆盖已有的同名旧文件，并清掉写了一半的临时文件。
+        std::fs::write(&dest, b"OLD").unwrap();
+        let err = save_update_stream(std::io::Cursor::new(b"123456789".to_vec()), &dest, 8)
+            .unwrap_err();
+        assert_eq!(err, "安装包太大");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"OLD");
+        assert_eq!(names(&d), vec!["update.dmg".to_string()], "超限要清理半成品");
+
+        // 读失败（模拟下载中断）：同样清理半成品，旧文件不动。
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset",
+                ))
+            }
+        }
+        let err = save_update_stream(Broken, &dest, 8).unwrap_err();
+        assert!(err.contains("下载失败"), "err={err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"OLD");
+        assert_eq!(names(&d), vec!["update.dmg".to_string()], "中断要清理半成品");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn pdf页面参数解析() {
+        let a = parse_pdf_page_spec("<!doctype html><style>@page{size:A4;margin:16mm}</style>");
+        assert!((a.width_in - 8.27).abs() < 1e-9);
+        assert!((a.height_in - 11.69).abs() < 1e-9);
+        assert!((a.margin_in - 16.0 / 25.4).abs() < 1e-9);
+        let l = parse_pdf_page_spec("<style>@page { size: Letter; margin: 24mm }</style>");
+        assert!((l.width_in - 8.5).abs() < 1e-9);
+        assert!((l.height_in - 11.0).abs() < 1e-9);
+        assert!((l.margin_in - 24.0 / 25.4).abs() < 1e-9);
+        let d = parse_pdf_page_spec("<html></html>");
+        assert_eq!(d, PdfPageSpec { width_in: 8.27, height_in: 11.69, margin_in: 0.55 });
+    }
+
 }

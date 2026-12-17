@@ -1,5 +1,7 @@
 /** 书架：一棵笔记树（分类 / 文件夹 / 标签 / 回收站）。正文仍由编辑器打开。 */
 
+import { hasTag, mergeTagList } from './tags'
+
 export type NoteCard = {
   path: string
   title: string
@@ -63,12 +65,13 @@ export function createLibrary(h: Handlers) {
   let active = ''
   let filter: LibraryFilter = { kind: 'all' }
   const collapsed = new Set<string>()
+  let notice = ''
 
   const filtered = (): NoteCard[] => {
     const current = filter
     if (current.kind === 'starred') return notes.filter((n) => n.starred)
     if (current.kind === 'untagged') return notes.filter((n) => n.tags.length === 0)
-    if (current.kind === 'tag') return notes.filter((n) => n.tags.includes(current.tag))
+    if (current.kind === 'tag') return notes.filter((n) => hasTag(n.tags, current.tag))
     return notes
   }
 
@@ -126,7 +129,7 @@ export function createLibrary(h: Handlers) {
     const prevScroll = el.scrollTop
     el.replaceChildren()
     const current = filter
-    const tags = [...new Set(notes.flatMap((n) => n.tags))].sort((a, b) => a.localeCompare(b, 'zh'))
+    const tags = mergeTagList(notes.map((n) => n.tags))
 
     if (!root) {
       const empty = document.createElement('div')
@@ -147,6 +150,14 @@ export function createLibrary(h: Handlers) {
     cap.className = 'tree-cap'
     cap.textContent = '笔记'
     el.appendChild(cap)
+
+    if (notice) {
+      const n = document.createElement('p')
+      n.className = 'lib-notice'
+      n.setAttribute('role', 'status')
+      n.textContent = notice
+      el.appendChild(n)
+    }
 
     const addCat = (
       kind: 'all' | 'untagged' | 'starred',
@@ -221,7 +232,7 @@ export function createLibrary(h: Handlers) {
           'tree-row tree-tag' + (on ? ' on open' : ''),
           ICON.chevron + ICON.tag,
           `#${tag}`,
-          String(notes.filter((n) => n.tags.includes(tag)).length),
+          String(notes.filter((n) => hasTag(n.tags, tag)).length),
         )
         b.dataset.focusKey = `tag:${tag}`
         b.setAttribute('aria-expanded', on ? 'true' : 'false')
@@ -316,14 +327,20 @@ export function createLibrary(h: Handlers) {
         // 换目录/换库后不沿用旧筛选和折叠（否则可能显示空白/误折叠）。
         filter = { kind: 'all' }
         collapsed.clear()
+        notice = ''
       }
       root = path
+      paint()
+    },
+    setNotice(text: string) {
+      if (text === notice) return
+      notice = text
       paint()
     },
     setNotes(next: NoteCard[]) {
       notes = next
       // 上次选中的标签在新库里不存在时回到全部笔记，避免空白无解释。
-      if (filter.kind === 'tag' && !next.some((n) => n.tags.includes((filter as { tag: string }).tag))) {
+      if (filter.kind === 'tag' && !next.some((n) => hasTag(n.tags, (filter as { tag: string }).tag))) {
         filter = { kind: 'all' }
       }
       paint()

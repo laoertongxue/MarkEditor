@@ -70,3 +70,34 @@
 - 未做完整 GUI 验证：P2-01 重命名/另存迁移、P2-11 多文件/拖放、P2-19 键盘 Space 勾选、P2-26 快速输入关窗、P2-29 库外稿星标提示、P2-31/32 搜索/空态、P2-38/41/42/46 键盘/读屏；这些有单测/守卫但未逐项真机走查。
 - Windows CI：`fe52ef6` 修复了源码守卫的 CRLF 问题，但本轮改动后尚未等新 CI 结果；Rust 新逻辑的 Windows 分支（大小写改名、`\\?\` 状态键）未在 Windows 真机验证。
 - 风险：`rename_document`/`save_document_as` 的命令级迁移为尽力而为（迁移失败不影响改名，旧数据仍留旧键）；`#shelf-new` 在有库时改为库内新建，属行为变更；`updateNote` 现在对库外稿报错提示，不再静默失败；`openPath` 新标签不再询问旧脏稿（符合 P2-11，但与旧“先存再开”行为不同）。
+
+---
+
+# P2 第二批（2026-12-17 下午）
+
+完成剩余 P2：**05 / 07 / 10 / 13 / 14(部分) / 15 / 16(部分) / 17 / 22 / 25 / 28 / 44**。
+测试：web **17 个脚本**全过；`tsc --noEmit` / `npm run build` 通过；`cargo test --lib` **239 passed**（P2 第一批 228 → +11）。真机截图：`verify/p2b-normal.jpg`（macOS Overlay 无重复标题、品牌下移避让红绿灯）、`verify/p2b-settings.jpg`（设置页标题避让红绿灯、标签改为暂存）；`docs/screenshot.png` 更新为 P2b 主界面。
+
+## 第二批逐条
+
+- **P2-05 标签真源与设置事务**：
+  - Rust：`notes.rs::front_matter_tags` 解析文首 front matter（块列表/行内数组/单标量、引号转义、注释、BOM/CRLF、tags: []）；`card()` 优先 notes-meta 条目（含空 tags），仅无 meta 条目时回退 front matter；`set_meta` 保留空条目，避免删光标签后回读旧文件标签；`starred` 仍只存本机 notes-meta。新增 5 个解析/优先级测试。
+  - 前端：新增 `web/src/tags.ts`（24 字/12 个/大小写不敏感去重/`addTag` 返回明确错误），`library.ts` 合并标签分类大小写不敏感；设置页标签改为**暂存**，点「完成」才统一 `applyDocTags`（改当前文档内存文本可撤销 + 写 notes-meta），取消/关闭不改文件/标签；移除「写入文件开头」双入口与立即写入回调；超长/重复/第 13 个显示 `role=alert` 错误不静默丢弃。测试 `p2-tags.test.ts` + `p2-flows` 守卫。
+- **P2-07 扫描报告**：`notes.rs` 新增 `NoteScan { notes, truncated, total_markdown, skipped_dirs }` 与 `scan/scan_folder`；`read_dir` 错误跳过目录记入 `skipped_dirs` 不再让整库失败；到 2000 条后仍继续计数其余 md；移除 8 层深度上限；`list_notes`/`list_folder_notes` 命令改返回 `NoteScan`（前端已全部改为取 `.notes`）。前端 `library.setNotice` 在书架显示「共 N 篇，只显示前 2000 篇」「已跳过 K 个无法读取的目录」；wiki 补全同样取 `.notes`。Rust 3 个 scan 测试（含 chmod 000 不可读子目录、meta 不误清）。
+- **P2-10 自动更新**：Rust `download_update` 改 async + `spawn_blocking`；Client 15s 连接 / 300s 总超时；Content-Length 预检 200MB；64KB 流式写 `.part` 临时文件，边写边限大小，失败/超限/中断清理半成品且不破坏旧文件；成功后 fsync + rename；**不再自动打开安装包**，只返回路径。前端 `compareSemver` 仅 `latest > cur` 提示；下载完成用 `reportFailure` 给出「在文件夹中显示」由用户决定。测试：Rust 3 个下载/大小/文件名测试 + `compareSemver` 断言。*限制：未做下载进度与中途取消（网络请求在 spawn_blocking 内不可取消）。*
+- **P2-13 Release NSIS**：`.github/workflows/release.yml` 的 Windows NSIS 步骤改为调用 `scripts/build-nsis.ps1`（去插件化后 makensis 重编译），去掉 `continue-on-error` 并断言 `.exe` 存在且 >1MB；缺失即 CI 红。*未在 Windows runner 实跑（本地无 Windows）。*
+- **P2-15 打印**：`printDocument` 改走 `preparePrintStage()`（前端已渲染 KaTeX/本地图 data URL/任务列表等），`stageDocumentHtml` 收集当前全部 app CSS + `@page` 生成独立 HTML；不再用 Rust `doc_html` 裸 HTML/iframe 相对路径；延迟 2.5s cleanup 等系统打印框。*未实际弹系统打印框验证样张。*
+- **P2-17 Linux 直出 PDF**：`exportPdfDirect` 复用 `stageDocumentHtml`（含 app CSS、内联本地图片 data URL、KaTeX DOM/高亮/表格样式），修复最致命的 blob 图片不可见与无 CSS 问题；`@page` 仍写纸张边距。*未在 Linux 构建实测；KaTeX 字体文件未内联进独立 HTML，符号可能回退字体。*
+- **P2-14 PDF 纸张/边距**：Windows `export_pdf_file` 解析 `@page{size;margin}`（A4/Letter、mm/cm/in）并传入 `PrintSettings`（`parse_pdf_page_spec` + 单测）；macOS `createPDFWithConfiguration` 仍固定 A4/约 14mm，已把设置里说明改为「打印与 Windows/Linux 直出 PDF 沿用；macOS 直出固定 A4/约 14mm，打印按设置」，并在 README 写明。*macOS 仍非完全按设置（明示限制）。*
+- **P2-16 HTML 导出**：Rust `export.rs` 补 `.hl-*` 高亮 CSS（导出/打印/直出 PDF 的代码块着色）；README/设置/导出面板/注释全部去掉「自包含」误称，改为「样式内联；本地图片需与文稿一起移动；公式为源码文本」。*仍未内嵌本地图片、未预渲染公式/KaTeX——属明示限制而非完全自包含。*
+- **P2-22 cpl 自动标定**：新增纯函数 `deriveCharsPerLine`（≥6 行段落样本、与初始混排样例偏差 ≥8% 才接受、限制 0.5–2× 防跑飞）；`applyMeasured` 首屏实测后调用 `recalibrate` 一次（仅文档开头），重估未测块并锚点补偿。测试 `p2-estimate.test.ts`（纯中文/纯英文/阈值/样本不足）。
+- **P2-25 拼写长文**：`spellPieces` 去掉 20000 字上限；新增 `systemSpellRanges` 按换行切 ≤4000 字小段调用系统接口并还原全文偏移（Rust 单次 20k 限制不再截断）；标记上限 400→2000；`scheduleSpellSoon` 在滚动/新块挂载后防抖重算，重算前先清旧标记避免脱离块漂移。*仍只检查当前已挂载块（滚动时逐屏补查），不是全文一次性。*
+- **P2-28 表格右键**：新增 `tableInsertColAt(src,col)`/`tableDeleteRowAt(src,row)`（按点击单元格的 DOM `cellIndex`/`rowIndex`，表头行禁删），不再用 `caretRaw ? caretRaw : 0`；无有效单元格时插列用 col 0、不提供删行；单测覆盖无外框表按点击行列操作。
+- **P2-44 原生标题栏/本地化**：macOS `tauri.conf.json` 设 `titleBarStyle: Overlay` + `hiddenTitle: true`，真实窗口不再出现原生「墨」与书架品牌重复（见 `p2b-normal.jpg`）；`#topbar`/`#shelf-head` 加 `data-tauri-drag-region`；`html[data-platform='macos']` 给书架头 40px 安全区、`#topbar` 50px、设置页头 42px 避让红绿灯（`p2b-settings.jpg`）；Rust setup 用 `app_display_name()` 调 `set_title`，窗口标题随语言显示「墨/Mo」。*Windows/Linux 的 Overlay 行为未实机（配置仅 macOS 生效），窗口拖动/双击未逐项手测。*
+
+## 仍未处理
+
+- **P3 12 条**未动（清理旧主题 CSS/死字段/3 条 warning/测试缺口/文档与旧 README 段/状态栏空槽/面包屑/dock 形态/reduced-motion 等）。
+- P2 中明示限制：P2-10 下载进度/取消；P2-14 macOS 直出固定 A4；P2-16 HTML 非完全自包含；P2-25 只查已挂载块；P2-17 Linux 未实测。
+- 未做完整 GUI 验证：P2-05 完成/取消标签事务、P2-07 截断/不可读目录实机、P2-10 实际联网更新下载、P2-13 Windows CI、P2-15 打印样张、P2-17 Linux 样张、P2-25 拼写滚动、P2-28 右键表格实机；均以单测/静态守卫/代码路径为主。
+- 本轮 Windows CI 未等；上一批 `462dd69` 的 CI 状态请以 GitHub 为准。

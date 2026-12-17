@@ -84,6 +84,40 @@ export function tableDeleteRow(src: string, at: number): string {
   return lines.join('\n')
 }
 
+/** 按 DOM 列序号（0-based）在右侧插一列；不依赖已经过期/残留的光标偏移。 */
+export function tableInsertColAt(src: string, col: number): string {
+  const lines = src.split('\n')
+  // 用一个位于第 col 列的空内容起点调用现成逻辑，保证与 tableInsertCol 完全一致。
+  const tableLine = lines.find((l) => l.includes('|') && !isSep(l))
+  const nextLine = lines.find((l) => isSep(l))
+  const targetLine = tableLine ?? nextLine
+  if (!targetLine) return src
+  const cells = rowCellRanges(targetLine)
+  const idx = Math.max(0, Math.min(cells.length - 1, col))
+  const fakeAt = cells[idx]?.start ?? 0
+  return tableInsertCol(src, fakeAt)
+}
+
+/** 按 DOM 行序号（0 = 表头）删除整行；表头不允许删（与旧 tableDeleteRow 一致）。 */
+export function tableDeleteRowAt(src: string, rowIndex: number): string {
+  if (rowIndex <= 0) return src
+  const lines = src.split('\n')
+  let seen = -1
+  let pos = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (line.includes('|') && !isSep(line) && !line.includes('mo-cols')) {
+      seen++
+      if (seen === rowIndex) {
+        // 复用 tableDeleteRow：给它一个落在该行的偏移。
+        return tableDeleteRow(src, pos + 1)
+      }
+    }
+    pos += line.length + 1
+  }
+  return src
+}
+
 export function tableAlign(src: string, align: 'left' | 'center' | 'right'): string {
   return src
     .split('\n')

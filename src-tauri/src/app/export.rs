@@ -1,7 +1,5 @@
-//! 导出**自包含 HTML**（M6.3）：内联 CSS，不依赖外部资源。
-//!
-//! 导出件要能单独打开、能打印 → CSS 全内联；图片仍用文档里的相对路径
-//! （导出到文档旁边时才看得到图，这是有意的：自包含指的是样式，不含二进制）。
+//! 导出 HTML（M6.3）：样式内联，图片保留文档里的相对路径（需与文档一起移动）。
+//! 公式在静态 HTML 里是源码文本、Mermaid 是代码块（没有前端脚本渲染）。
 
 use crate::doc::blocks::BlockIndex;
 use crate::doc::defs::DocDefs;
@@ -61,6 +59,18 @@ hr { border: none; border-top: 1px solid #d0d7de; }
 .markdown-alert-important { border-left-color: #8250df; }
 .markdown-alert-warning { border-left-color: #9a6700; }
 .markdown-alert-caution { border-left-color: #cf222e; }
+.hl-keyword { color: #2a7a55; }
+.hl-string { color: #5f7a45; }
+.hl-comment { color: #9aa0a6; font-style: italic; }
+.hl-number, .hl-constant { color: #3a7c8c; }
+.hl-function { color: #1f6f5c; }
+.hl-type, .hl-tag { color: #2a7a55; }
+.hl-variable { color: #3d4144; }
+.hl-macro, .hl-preproc { color: #8a6a3a; }
+.hl-attr { color: #3a7c8c; }
+.hl-namespace, .hl-operator { color: #5b6065; }
+.hl-punct { color: #8b9094; }
+.hl-invalid { color: #b4453a; }
 @media print {
   body { max-width: none; padding: 0; color: #000; background: #fff; }
   pre, blockquote, table, tr, h1, h2, h3, h4, h5, h6 { break-inside: avoid; page-break-inside: avoid; }
@@ -69,7 +79,7 @@ hr { border: none; border-top: 1px solid #d0d7de; }
 }
 ";
 
-/// 导出自包含 HTML（内联 CSS，不依赖外部资源）。
+/// 导出样式内联的 HTML（图片相对路径、公式为源码文本）。
 pub fn export_html(editor: &Editor, title: &str) -> String {
     // 用整篇的块索引 + 文档级定义渲染 → 跨块的结构（引用式链接、脚注）才对得上。
     let index = BlockIndex::build(&editor.doc);

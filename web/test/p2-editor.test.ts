@@ -1,7 +1,7 @@
 // P2-18/19/20/23/24/26/27 守卫 + P2-21 无外框 GFM 表格行为测试
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { isTable, tableAddRow, tableCellOffset, tableInsertCol, tableMerge } from '../src/markup-edit.ts'
+import { isTable, tableAddRow, tableCellOffset, tableDeleteRowAt, tableInsertCol, tableInsertColAt, tableMerge } from '../src/markup-edit.ts'
 
 const plain = 'a | b | c\n--- | --- | ---\n1 | 2 | 3\n4 | 5 | 6'
 assert.equal(isTable(plain), true)
@@ -26,11 +26,20 @@ for (const cell of ['a', 'b', 'c']) assert.ok(ins.split('\n')[0]!.includes(cell)
 const bordered = '| a | b |\n| --- | --- |\n| 1 | 2 |'
 assert.equal(tableAddRow(bordered).split('\n').at(-1), '|  |  |')
 assert.equal(tableInsertCol(bordered, 0).split('\n')[0]!.split('|').length, 5)
+// P2-28：按点击行列操作（不依赖陈旧 caret）
+const insAt = tableInsertColAt(plain, 1)
+assert.equal(insAt.split('\n')[0]!.split('|').length, 4)
+assert.ok(insAt.split('\n')[0]!.indexOf('a') < insAt.split('\n')[0]!.indexOf('b'))
+assert.equal(tableDeleteRowAt(plain, 2), 'a | b | c\n--- | --- | ---\n1 | 2 | 3')
+assert.equal(tableDeleteRowAt(plain, 0), plain, 'header row must not be deleted')
 
 const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 const main = read('../src/main.ts')
 const css = read('../src/style.css')
 const exporter = read('../src/exporter.ts')
+
+assert.ok(/tableInsertColAt\(src, clickedCol/.test(main) && /tableDeleteRowAt\(src, clickedRow/.test(main), 'table menu must use clicked row/col')
+assert.equal(/tableInsertCol\(src, index === activeBlock \? caretRaw/.test(main), false, 'stale caret table insert remains')
 
 // P2-18：导出舞台块带 data-index，首块 40px 规则在导出中生效
 assert.ok(/dataset\.index\s*=\s*String\(/.test(exporter.slice(exporter.indexOf('makeExportStage'), exporter.indexOf('elementToPngPages'))), 'export stage needs data-index')
@@ -74,5 +83,33 @@ assert.ok(/revAtSave|t\.rev\s*!==/.test(main), 'saveTab must compare rev before 
 // P2-27：多处启动重排合并成一次 settleLayout
 assert.ok(/layoutSettled|settleLayout/.test(main), 'startup relayouts should be merged')
 assert.ok((main.match(/v\.relayout\(\)/g) || []).length <= 4, 'too many raw v.relayout() calls')
+
+// P2-25：拼写长文分段 + 滚动/重挂后重算（不再固定 20k/20000 截断）
+assert.ok(/systemSpellRanges/.test(main) && /scheduleSpellSoon/.test(main), 'spell chunking/recompute missing')
+assert.equal(/text\.length >= 20000/.test(main), false, 'spell 20k cap remains')
+assert.ok(/n >= 2000/.test(main), 'spell mark cap should be raised')
+const spellChunk = main.slice(main.indexOf('async function systemSpellRanges'), main.indexOf('function paintSpellRange'))
+assert.ok(/offset \+ start/.test(spellChunk) && /4000/.test(spellChunk), 'spell chunk offsets must be restored')
+
+// P2-15/17：打印与 PDF 共用前端渲染后的打印台 + 内联 CSS/图片；不再走裸 doc_html
+const printFn = main.slice(main.indexOf('async function printDocument'), main.indexOf('async function exportPdfDirect'))
+assert.ok(/preparePrintStage\(\)/.test(printFn) && /stageDocumentHtml\(/.test(printFn), 'print should use rendered stage')
+assert.equal(/doc_html/.test(printFn), false, 'print must not use bare Rust doc_html')
+const pdfFn = main.slice(main.indexOf('async function exportPdfDirect'), main.indexOf('async function exportDocumentPngPages'))
+assert.ok(/stageDocumentHtml\(stage/.test(pdfFn), 'PDF should use stageDocumentHtml')
+assert.ok(/inlineStageImages/.test(main) && /blobToDataUrl/.test(main), 'PDF/print should inline blob images')
+assert.ok(/pageStyleText/.test(main), 'export should collect app CSS')
+const exportRs = read('../../src-tauri/src/app/export.rs')
+assert.ok(/\.hl-keyword/.test(exportRs), 'HTML export CSS should include highlight classes')
+assert.ok(/stageDocumentHtml/.test(main) && /@page\{size:\$\{paper\};margin:\$\{margin\}\}/.test(main), 'print/pdf @page must use paper/margin')
+assert.ok(/parse_pdf_page_spec/.test(read('../../src-tauri/src/lib.rs')), 'Windows PDF must parse @page settings')
+
+// P2-44：macOS Overlay 隐藏原生标题（不再重复「墨」）；平台标记与安全区；窗口标题本地化
+const conf = read('../../src-tauri/tauri.conf.json')
+assert.ok(/"titleBarStyle":\s*"Overlay"/.test(conf) && /"hiddenTitle":\s*true/.test(conf), 'macOS overlay titlebar config missing')
+assert.ok(/dataset\.platform = os/.test(main), 'platform dataset missing')
+assert.ok(/data-platform='macos'\] #shelf-head/.test(css) && /padding-top:\s*40px/.test(css), 'macOS traffic-light safe area missing')
+assert.ok(/data-tauri-drag-region/.test(read('../index.html')), 'drag region missing')
+assert.ok(/set_title\(app_display_name\(\)\)/.test(read('../../src-tauri/src/lib.rs')), 'localized window title missing')
 
 console.log('p2-editor ok')

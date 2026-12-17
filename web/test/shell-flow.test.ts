@@ -1,6 +1,6 @@
 // P1-07 / P1-09 回归：启动来源必须把最近条目交给 claim_recent；保存设置不能用旧 notes_root 覆盖新选择。
 import assert from 'node:assert/strict'
-import { prepareSettingsForSave, resolveStartupSource } from '../src/shell-flow.ts'
+import { compareSemver, prepareSettingsForSave, resolveStartupSource } from '../src/shell-flow.ts'
 
 // 启动来源：外部参数优先
 assert.deepEqual(resolveStartupSource(['/x.md'], '/session.md', 'last', ['/recent.md']), {
@@ -30,5 +30,14 @@ assert.deepEqual(merged.recent, ['/a.md'])
 assert.equal(merged.autosave_secs, 10)
 // 修改设置但不碰笔记库时保持原值
 assert.equal(prepareSettingsForSave({ ...next, notes_root: '/vault-a' }, prev).notes_root, '/vault-a')
+
+// P2-10：版本比较用 semver（新版本才提示，不因字符串不等而反向劝降级）
+assert.equal(compareSemver('0.3.1', '0.3.0'), 1)
+assert.equal(compareSemver('v0.3.1', '0.3.0'), 1)
+assert.equal(compareSemver('0.3.0', '0.3.0'), 0)
+assert.equal(compareSemver('0.2.9', '0.3.0'), -1)
+assert.equal(compareSemver('1.0.0', '0.9.9'), 1)
+assert.equal(compareSemver('bad', '0.3.0'), 0)
+assert.equal(compareSemver('0.3.1-beta', '0.3.1'), 0)
 
 console.log('shell-flow ok')

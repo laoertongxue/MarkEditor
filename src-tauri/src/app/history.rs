@@ -108,7 +108,7 @@ fn safe_id(id: &str) -> bool {
 }
 
 fn prune(dir: &Path, idx: &mut Index, keep: usize, days: u32) -> Result<(), String> {
-    idx.versions.sort_by(|a, b| b.ts.cmp(&a.ts));
+    idx.versions.sort_by_key(|b| std::cmp::Reverse(b.ts));
     if days > 0 {
         let cutoff = now_ms().saturating_sub(days as u64 * 86_400_000);
         // 按天只清「还留着」的版本：回收站里的版本不占名额、也不该被保留天数删掉，
@@ -173,7 +173,7 @@ fn rename_path_key_in(root: &Path, old: &str, new: &str) -> Result<(), String> {
             merged.versions.push(v);
         }
     }
-    merged.versions.sort_by(|a, b| b.ts.cmp(&a.ts));
+    merged.versions.sort_by_key(|b| std::cmp::Reverse(b.ts));
     for v in &merged.versions {
         let from = version_file(&src, &v.id);
         let to = version_file(&dst, &v.id);
@@ -216,7 +216,7 @@ fn snapshot_in_with(
     fs::create_dir_all(&dir).map_err(|e| format!("创建版本目录失败：{e}"))?;
     let mut idx = load_index(&dir, path);
     let hash = sha256_hex(bytes);
-    idx.versions.sort_by(|a, b| b.ts.cmp(&a.ts));
+    idx.versions.sort_by_key(|b| std::cmp::Reverse(b.ts));
     if idx.versions.first().map(|v| v.hash.as_str()) == Some(hash.as_str()) {
         let v = &idx.versions[0];
         return Ok(HistoryVersion {

@@ -82,7 +82,7 @@ fn blocks_xml(
         if trimmed.starts_with("```") {
             let lang = trimmed.trim_start_matches('`').trim();
             let mut code = String::new();
-            while let Some(l) = lines.next() {
+            for l in lines.by_ref() {
                 if l.trim_end_matches('\r').starts_with("```") {
                     break;
                 }
@@ -124,7 +124,7 @@ fn blocks_xml(
         }
         if trimmed.trim() == "$$" {
             let mut math = String::new();
-            while let Some(l) = lines.next() {
+            for l in lines.by_ref() {
                 let t = l.trim_end_matches('\r');
                 if t.trim() == "$$" {
                     break;

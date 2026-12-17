@@ -83,7 +83,10 @@ assert.equal(/fn export_html\b|generate_handler!\[[^\]]*export_html/.test(lib.sl
 assert.equal(/\.lock\(\)\.unwrap\(\)/.test(read('../../src-tauri/src/lib.rs')), false, 'poison-unsafe doc mutex lock remains')
 assert.ok(/fn lock<T>\(/.test(lib) && /lock\(&state\.docs\)/.test(lib), 'poison-safe lock helper should be used')
 assert.ok(/#\[cfg\(test\)\]\s*\n(?:pub\s+)?(?:const MAX_VERSIONS|fn snapshot_in)/.test(historyRs), 'history test-only items should be cfg(test)')
-assert.ok(/cargo rustc --manifest-path src-tauri\/Cargo\.toml --lib -- -D warnings/.test(ci), 'CI must enforce zero-warning lib build')
+assert.ok(/cargo rustc --manifest-path src-tauri\/Cargo\.toml --lib -- -D warnings/.test(ci) && /cargo clippy --manifest-path src-tauri\/Cargo\.toml --lib -- -D warnings/.test(ci), 'CI must enforce zero-warning lib build + strict lib clippy')
+assert.ok(/npm run test:browser/.test(ci), 'CI should run browser DOM E2E on Linux')
+const pkg = JSON.parse(read('../../package.json')) as { scripts: Record<string, string> }
+assert.equal(pkg.scripts['test:browser'], 'node scripts/test-browser.mjs')
 assert.equal(/ZEN_KEY/.test(main), false, 'unused ZEN_KEY remains')
 
 // P3-03：文档口径

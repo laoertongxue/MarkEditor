@@ -207,7 +207,7 @@ pub fn list() -> Vec<TrashEntry> {
         .filter_map(|e| read_entry(&e.path()))
         .filter(|e| entry_dir(&e.id).join("content").exists())
         .collect();
-    out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+    out.sort_by_key(|b| std::cmp::Reverse(b.deleted_at));
     out
 }
 

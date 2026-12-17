@@ -267,12 +267,12 @@ impl Document {
         #[cfg(debug_assertions)]
         {
             let bytes = self.text.as_bytes();
-            return self.line_starts.windows(2).all(|w| w[0] < w[1])
+            self.line_starts.windows(2).all(|w| w[0] < w[1])
                 && self.line_starts.iter().all(|s| *s <= self.text.len())
                 && self.line_starts
                     .iter()
                     .skip(1)
-                    .all(|&s| s > 0 && bytes.get(s - 1) == Some(&b'\n'));
+                    .all(|&s| s > 0 && bytes.get(s - 1) == Some(&b'\n'))
         }
         #[cfg(not(debug_assertions))]
         {

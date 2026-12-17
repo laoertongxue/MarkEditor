@@ -122,7 +122,7 @@ fn untitled_in(dir: &Path) -> Vec<DraftInfo> {
             mtime_ms: meta.mtime_ms,
         });
     }
-    out.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+    out.sort_by_key(|b| std::cmp::Reverse(b.mtime_ms));
     out
 }
 

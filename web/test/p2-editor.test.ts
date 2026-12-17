@@ -97,11 +97,12 @@ assert.ok(/preparePrintStage\(\)/.test(printFn) && /stageDocumentHtml\(/.test(pr
 assert.equal(/doc_html/.test(printFn), false, 'print must not use bare Rust doc_html')
 const pdfFn = main.slice(main.indexOf('async function exportPdfDirect'), main.indexOf('async function exportDocumentPngPages'))
 assert.ok(/stageDocumentHtml\(stage/.test(pdfFn), 'PDF should use stageDocumentHtml')
-assert.ok(/inlineStageImages/.test(main) && /blobToDataUrl/.test(main), 'PDF/print should inline blob images')
-assert.ok(/pageStyleText/.test(main), 'export should collect app CSS')
+const exportTs = read('../src/export-html.ts')
+assert.ok(/inlineStageImages/.test(exportTs) && /blobToDataUrl/.test(exportTs), 'PDF/print should inline blob images')
+assert.ok(/pageStyleText/.test(exportTs), 'export should collect app CSS')
 const exportRs = read('../../src-tauri/src/app/export.rs')
 assert.ok(/\.hl-keyword/.test(exportRs), 'HTML export CSS should include highlight classes')
-assert.ok(/stageDocumentHtml/.test(main) && /@page\{size:\$\{paper\};margin:\$\{margin\}\}/.test(main), 'print/pdf @page must use paper/margin')
+assert.ok(/import \{ stageDocumentHtml \} from '\.\/export-html'/.test(main) && /@page\{size:\$\{paper\};margin:\$\{margin\}\}/.test(exportTs), 'print/pdf @page must use paper/margin')
 assert.ok(/parse_pdf_page_spec/.test(read('../../src-tauri/src/lib.rs')), 'Windows PDF must parse @page settings')
 
 // P2-44：macOS Overlay 隐藏原生标题（不再重复「墨」）；平台标记与安全区；窗口标题本地化

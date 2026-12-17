@@ -330,11 +330,7 @@ fn html_block_start(content: &str, can_interrupt: bool) -> Option<HtmlEnd> {
     // type 6：`<tag` / `</tag`，tag 必须是块级标签；后面只能是空白 / `>` / 行尾
     let after_name = if let Some(r) = lower.strip_prefix("</") {
         r
-    } else if let Some(r) = lower.strip_prefix('<') {
-        r
-    } else {
-        return None;
-    };
+    } else { lower.strip_prefix('<')? };
     for tag in HTML_BLOCK_TAGS {
         if let Some(after) = after_name.strip_prefix(tag) {
             if after.is_empty() || after.starts_with([' ', '\t', '>']) {

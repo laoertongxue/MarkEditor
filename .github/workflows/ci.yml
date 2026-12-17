@@ -48,6 +48,11 @@ jobs:
       - name: 前端单元测试
         run: npm test
 
+      # 真 Chrome headless + Vite：设置页 DOM/旧值回显/标签暂存、任务/状态栏/dock 布局、自包含 HTML 导出与离线打印。
+      - name: 浏览器 DOM E2E（Chrome headless）
+        if: runner.os == 'Linux'
+        run: npm run test:browser
+
       # Linux 上 tauri/wry 链接需要 webkit2gtk，缺了会链接失败
       - name: 安装 Linux 依赖
         if: runner.os == 'Linux'
@@ -57,6 +62,9 @@ jobs:
 
       - name: Rust 编译零告警（lib）
         run: cargo rustc --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
+
+      - name: Rust clippy 严格（lib）
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
 
       - name: Rust 单元测试
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib

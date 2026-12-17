@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>UI DOM tests</title></head>
+<body>
+<div id="app"><button id="trigger" type="button">打开设置</button></div>
+<script type="module">
+import '/src/style.css'
+import { createSettingsPage } from '/src/ui.ts'
+
+const results = []
+const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+
+async function main() {
+  const modes = { focus: false, typewriter: false, zen: false }
+  const doc = { path: '/tmp/a.md', title: '演示', tags: ['旧'] }
+  let saved = null
+  let abandonCount = 0
+  let immediateApply = 0
+  const prefs = () => ({
+    mode: 'detailed', colWidth: 744, spellcheck: true, autoUpload: false, showOutline: true, showSidebar: true,
+    sidebarTab: 'files', sidebarWidth: 280, exportFormat: 'html', startup: 'last', recordRecent: true,
+    showStatusbar: true, foldMarks: true,
+  })
+  const settings = {
+    font_size: 16.5, image_folder: '', autosave_secs: 10, history_limit: 100, history_days: 0,
+    s3: { endpoint: '', bucket: '', region: '', public_base: '' },
+    sync: { enabled: false, auto: false, endpoint: '', bucket: '', region: '', prefix: '', root: '', access_key: '', secret_key: '', has_secret: false, secret_in_file: false, delete_ack: false },
+    recent: [], notes_root: '',
+  }
+  let page = null
+  page = createSettingsPage({
+    onSave: (s, tags) => { saved = { s, tags }; page.close() },
+    getPrefs: prefs,
+    onPrefsChange: () => {},
+    onAbandon: () => { abandonCount++ },
+    onEditorAction: (id) => { modes[id] = !modes[id] },
+    getEditorModes: () => ({ ...modes }),
+    onOpenExport: () => {}, onQuickExport: () => {},
+    onTestS3: async () => 'ok', onTestSync: async () => 'ok',
+    onPickSyncRoot: async () => null, onPickNotesRoot: async () => null, onOpenTrash: () => {},
+    onGetDocTags: () => ({ ...doc, tags: [...doc.tags] }),
+    onGetReading: () => ({ fontSize: 16.5, colWidth: 777, fontFamily: '', lineHeight: 1.7, paraGap: 36 }),
+    onSetReading: () => {},
+  })
+  document.body.appendChild(page.el)
+  const trigger = document.getElementById('trigger')
+  trigger.focus()
+  page.show(settings, 'appearance')
+  await frame()
+  await sleep(30)
+
+  const selects = [...page.el.querySelectorAll('select')]
+  const selText = (pred) => selects.find((s) => [...s.options].some(pred))
+  const wSel = selText((o) => o.value === '777')
+  ok('legacy width option', !!wSel && wSel.value === '777' && wSel.selectedOptions[0]?.textContent === '当前 777px', wSel?.selectedOptions[0]?.textContent)
+  const lhSel = selText((o) => o.value === '1.7')
+  ok('legacy lineHeight option', !!lhSel && lhSel.value === '1.7' && lhSel.selectedOptions[0]?.textContent === '当前行距 1.7', lhSel?.selectedOptions[0]?.textContent)
+  const gapSel = selText((o) => o.value === '36')
+  ok('legacy paraGap option', !!gapSel && gapSel.value === '36' && gapSel.selectedOptions[0]?.textContent === '当前段距 36', gapSel?.selectedOptions[0]?.textContent)
+  ok('preset width still there', [...(wSel?.options || [])].some((o) => o.value === '680'))
+  ok('dialog semantics', page.el.getAttribute('role') === 'dialog' && page.el.getAttribute('aria-modal') === 'true' && page.el.getAttribute('aria-labelledby') === 'settings-title')
+  ok('app inert while open', document.getElementById('app').inert === true)
+
+  // 写作视图按钮：状态回显 + 点击后即时同步
+  const modeBtn = (label) => [...page.el.querySelectorAll('button')].find((b) => b.textContent === label && b.closest('.quick-export'))
+  const bw = modeBtn('打字机')
+  ok('mode button initial aria-pressed=false', bw && bw.getAttribute('aria-pressed') === 'false')
+  bw?.click()
+  await sleep(20)
+  ok('mode click toggles handler + pressed', modes.typewriter === true && bw?.getAttribute('aria-pressed') === 'true' && bw.classList.contains('on'))
+
+  // 标签暂存：错误提示、有效添加、完成才提交
+  const tagInput = () => page.el.querySelector('input.settings-tag-input')
+  const pressEnter = () => tagInput()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  const setTag = (v) => { const i = tagInput(); i.value = v; pressEnter() }
+  setTag('x'.repeat(25))
+  await sleep(20)
+  ok('overlong tag errors visibly', /最长 24 个字/.test(page.el.querySelector('.settings-tag-error')?.textContent || '') && saved === null)
+  setTag('旧')
+  await sleep(20)
+  ok('duplicate tag errors visibly', /已有同名标签/.test(page.el.querySelector('.settings-tag-error')?.textContent || ''))
+  setTag('#新标签')
+  await sleep(20)
+  ok('valid tag adds chip without saving yet', [...page.el.querySelectorAll('.settings-tag-chip')].some((b) => b.textContent === '#新标签') && saved === null)
+  // 移除「旧」，完成时只提交 ['新标签']
+  ;[...page.el.querySelectorAll('.settings-tag-chip')].find((b) => b.textContent === '#旧')?.click()
+  await sleep(20)
+  const finishBtn = [...page.el.querySelectorAll('button')].find((b) => b.textContent === '完成')
+  finishBtn?.click()
+  await sleep(30)
+  ok('finish submits staged tags once', !!saved && saved.tags && saved.tags.tags?.join(',') === '新标签', JSON.stringify(saved?.tags))
+  ok('finish keeps app settings', saved?.s?.font_size === 16.5)
+  ok('dialog inert released on finish', document.getElementById('app').inert === false && page.el.hidden === true)
+
+  // 取消：不提交、不立即改标签、恢复焦点
+  saved = null
+  trigger.focus()
+  page.show(settings, 'general')
+  await frame(); await sleep(20)
+  setTag('取消掉的')
+  await sleep(20)
+  page.requestClose()
+  await sleep(20)
+  ok('cancel discards staged tags', saved === null && abandonCount === 1 && immediateApply === 0)
+  ok('cancel releases inert + restores focus', document.getElementById('app').inert === false && document.activeElement === trigger)
+
+  // ---- DOM 级布局回归：任务列表、状态栏空槽、dock ----
+  const fixture = document.createElement('div')
+  fixture.id = 'content'
+  fixture.style.cssText = 'position:relative!important;display:block!important;width:520px;height:auto!important;inset:auto!important;left:auto!important;overflow:visible!important;background:#fff'
+  fixture.innerHTML = `<ul class="contains-task-list">
+    <li class="task-list-item"><input type="checkbox" checked disabled> 父任务
+      <ul class="contains-task-list"><li class="task-list-item"><input type="checkbox" disabled> 子任务</li></ul>
+    </li>
+  </ul><ul class="plain-list"><li>普通列表项</li></ul>`
+  document.body.appendChild(fixture)
+  await frame()
+  const uls = [...fixture.querySelectorAll('ul')]
+  const taskUl = uls[0], childTaskUl = uls[1], plainUl = uls[2]
+  const parentLi = taskUl.querySelector('li')
+  const inputParent = parentLi.querySelector('input')
+  const inputChild = childTaskUl.querySelector('input')
+  const pRect = inputParent.getBoundingClientRect(), cRect = inputChild.getBoundingClientRect(), pr = parentLi.getBoundingClientRect()
+  ok('task li stays block flow (not flex)', getComputedStyle(parentLi).display !== 'flex', getComputedStyle(parentLi).display)
+  ok('child task checkbox indented under parent', cRect.left > pRect.left + 12, `${pRect.left} -> ${cRect.left}`)
+  ok('child task wraps to its own line', cRect.top >= pr.top + 24, `${pr.top} -> ${cRect.top}`)
+  ok('task ul has no bullets; plain ul keeps disc', getComputedStyle(taskUl).listStyleType === 'none' && getComputedStyle(plainUl).listStyleType === 'disc', `${getComputedStyle(taskUl).listStyleType}/${getComputedStyle(plainUl).listStyleType}`)
+  ok('checkbox hit box stays 15px', Math.round(pRect.width) === 15 && Math.round(pRect.height) === 15, `${pRect.width}x${pRect.height}`)
+
+  const sb = document.createElement('div')
+  sb.id = 'statusbar'
+  sb.innerHTML = '<div class="status-center"><span id="status-perf" class="status-chip faint"></span></div>'
+  document.body.appendChild(sb)
+  await frame()
+  const center = sb.querySelector('.status-center')
+  const emptyBorder = getComputedStyle(center).borderLeftWidth
+  document.getElementById('status-perf').textContent = 'x'
+  await frame()
+  const filledBorder = getComputedStyle(center).borderLeftWidth
+  ok('status center hides borders while empty, shows when filled', emptyBorder === '0px' && filledBorder !== '0px', `${emptyBorder}/${filledBorder}`)
+
+  const aside = document.createElement('aside')
+  aside.id = 'sidebar'
+  aside.innerHTML = '<div id="shelf-dock"><button type="button" class="dock-btn on">A</button><button type="button" class="dock-btn">B</button></div>'
+  document.body.appendChild(aside)
+  await frame()
+  const dock = aside.querySelector('#shelf-dock'), dockBtn = aside.querySelector('.dock-btn.on')
+  const dw = Math.round(dock.getBoundingClientRect().width), dockBtnW = Math.round(dockBtn.getBoundingClientRect().width)
+  ok('dock spans sidebar minus 32px', dw === 248, `${dw}px (sidebar ${Math.round(aside.getBoundingClientRect().width)})`)
+  ok('dock active button 36px + non-transparent accent bg', dockBtnW === 36 && getComputedStyle(dockBtn).backgroundColor !== 'rgba(0, 0, 0, 0)', `${dockBtnW}px ${getComputedStyle(dockBtn).backgroundColor}`)
+}
+main().then(async () => {
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'ui', results }) })
+}).catch(async (e) => {
+  results.push({ name: 'harness exception', ok: false, detail: String(e && e.stack || e) })
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'ui', results }) })
+})
+</script>
+</body>
+</html>

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Export HTML test</title></head>
+<body>
+<div id="content"><p>准备导出…</p></div>
+<script type="module">
+import '/src/style.css'
+import 'katex/dist/katex.min.css'
+import katex from 'katex'
+import { stageDocumentHtml } from '/src/export-html.ts'
+
+const results = []
+const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
+
+async function main() {
+  const blobUrl = URL.createObjectURL(new Blob([
+    '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="60"><rect width="240" height="60" rx="8" fill="#e9f4ee"/><text x="14" y="37" font-size="18" fill="#2a7a55">本地图 blob</text></svg>',
+  ], { type: 'image/svg+xml' }))
+  const stage = document.createElement('div')
+  stage.className = 'md-export-stage'
+  stage.innerHTML = `
+    <header class="pdf-head">导出测试</header>
+    <div class="blk" data-index="0">
+      <h1>发布说明 · 工作台</h1>
+      <p>正文 <strong>加粗</strong> 与 <code>inline</code>，下面是一条公式：</p>
+      <div class="md-math-display">${katex.renderToString('a^2+b^2=c^2', { displayMode: true, throwOnError: false })}</div>
+    </div>
+    <div class="blk" data-index="1">
+      <ul class="task-list"><li><input type="checkbox" checked disabled> 父任务<ul><li><input type="checkbox" disabled> 子任务</li></ul></li></ul>
+      <ul><li>普通列表</li></ul>
+    </div>
+    <div class="blk" data-index="2"><pre><code><span class="hl-keyword">const</span> x = 1</code></pre></div>
+    <div class="blk" data-index="3"><p><img src="${blobUrl}" alt="本地图" width="240"></p></div>`
+  await new Promise((r) => setTimeout(r, 120)) // 让字体/样式就绪
+  const html = await stageDocumentHtml(stage, '发布说明 · 工作台', 'A4', '16mm')
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] || ''
+
+  ok('exported html is substantial', html.length > 200_000, `${(html.length / 1024).toFixed(0)} KiB`)
+  ok('inline app CSS (task rules)', /#content ul:has\(> li > input\[type=.checkbox.\]\)/.test(style))
+  ok('inline app CSS (title rules)', style.includes('#content .blk') && style.includes('markdown-alert-important'))
+  ok('KaTeX CSS included', style.includes('.katex'))
+  ok('KaTeX fonts inlined as data URL', /url\("data:font\/woff2;base64,/.test(style) || /url\("data:application\/font-woff/.test(style) || /url\("data:font\/woff/.test(style))
+  ok('no unresolved root-relative CSS url', !/url\(\s*["']?\//.test(style), (style.match(/url\(\s*["']?\/[^)]*/) || [''])[0]?.slice(0, 120))
+  ok('no external CSS http url', !/url\(\s*["']?https?:/i.test(style))
+  ok('blob image converted to data URL', /src="data:image\/svg\+xml;base64,/.test(html) && !html.includes('src="blob:'))
+  ok('formula rendered as KaTeX DOM', html.includes('class="katex"') && html.includes('katex-html'))
+  ok('highlight span kept', html.includes('hl-keyword'))
+  ok('@page paper/margin from settings', html.includes('@page{size:A4;margin:16mm}'))
+  ok('no scripts in exported file', !/<script\b/i.test(html))
+  ok('no dev-server references', !/127\.0\.0\.1:1420|localhost:1420/.test(html))
+  ok('title escaped in <title>', html.includes('<title>发布说明 · 工作台</title>') && html.startsWith('<!doctype html>'))
+
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'export', results, html }) })
+}
+main().catch(async (e) => {
+  results.push({ name: 'harness exception', ok: false, detail: String(e && e.stack || e) })
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'export', results, html: '' }) })
+})
+</script>
+</body>
+</html>

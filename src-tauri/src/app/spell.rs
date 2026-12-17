@@ -20,10 +20,10 @@ pub fn check(text: &str) -> Result<SpellOut, String> {
     #[cfg(target_os = "macos")]
     {
         let ranges = macos_ranges(&text)?;
-        return Ok(SpellOut {
+        Ok(SpellOut {
             system: true,
             ranges,
-        });
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {

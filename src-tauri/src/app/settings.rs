@@ -176,11 +176,10 @@ pub fn save_settings(s: &Settings) -> Result<(), String> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
         let mut stored = false;
-        if !s.sync.secret_key.is_empty() {
-            if secrets::set_secret(&s.sync.secret_key).is_ok() {
+        if !s.sync.secret_key.is_empty()
+            && secrets::set_secret(&s.sync.secret_key).is_ok() {
                 stored = true;
             }
-        }
         if stored || secrets::has_secret() {
             clean.sync.secret_key.clear();
             clean.sync.has_secret = true;

@@ -348,9 +348,7 @@ fn safe_url(value: &str) -> bool {
 }
 
 fn attr_value(raw: &str, want: &str) -> Option<String> {
-    let Some(after) = raw.find(char::is_whitespace) else {
-        return None;
-    };
+    let after = raw.find(char::is_whitespace)?;
     let mut rest = raw[after..].trim_start();
     while !rest.is_empty() {
         let name_end = rest
@@ -403,7 +401,7 @@ fn strip_internal_attrs(html: &str) -> String {
         let mut hit: Option<(usize, &str)> = None;
         for a in ATTRS {
             if let Some(p) = rest.find(a) {
-                if hit.map_or(true, |(bp, _)| p < bp) {
+                if hit.is_none_or(|(bp, _)| p < bp) {
                     hit = Some((p, a));
                 }
             }

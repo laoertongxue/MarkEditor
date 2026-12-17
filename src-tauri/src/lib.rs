@@ -445,21 +445,21 @@ fn edit(
     state: tauri::State<AppState>,
 ) -> Result<EditOut, String> {
     ensure_writable(&state)?;
-    Ok(with_doc(&state, &tab, |s| s.editor.edit(start, end, &text))?)
+    with_doc(&state, &tab, |s| s.editor.edit(start, end, &text))
 }
 
 /// 撤销一步。返回 None 表示没有可撤销的步骤。
 #[tauri::command]
 fn undo(tab: String, state: tauri::State<AppState>) -> Result<Option<EditOut>, String> {
     ensure_writable(&state)?;
-    Ok(with_doc(&state, &tab, |s| s.editor.undo())?)
+    with_doc(&state, &tab, |s| s.editor.undo())
 }
 
 /// 重做一步。返回 None 表示没有可重做的步骤。
 #[tauri::command]
 fn redo(tab: String, state: tauri::State<AppState>) -> Result<Option<EditOut>, String> {
     ensure_writable(&state)?;
-    Ok(with_doc(&state, &tab, |s| s.editor.redo())?)
+    with_doc(&state, &tab, |s| s.editor.redo())
 }
 
 /// 取某个块的源码（代理 textarea 要的就是它）。
@@ -469,19 +469,19 @@ fn get_block_source(
     index: usize,
     state: tauri::State<AppState>,
 ) -> Result<Option<String>, String> {
-    Ok(with_doc(&state, &tab, |s| s.editor.block_source(index).map(|s| s.to_string()))?)
+    with_doc(&state, &tab, |s| s.editor.block_source(index).map(|s| s.to_string()))
 }
 
 /// 当前文档的块表（**不重读文件**）。源码模式改完文档后用它刷新前端。
 #[tauri::command]
 fn doc_meta(tab: String, state: tauri::State<AppState>) -> Result<DocMeta, String> {
-    Ok(with_doc(&state, &tab, |s| s.meta())?)
+    with_doc(&state, &tab, |s| s.meta())
 }
 
 /// 当前文档的全部源码（源码编辑模式用）。
 #[tauri::command]
 fn get_document_text(tab: String, state: tauri::State<AppState>) -> Result<String, String> {
-    Ok(with_doc(&state, &tab, |s| s.editor.doc.text().to_string())?)
+    with_doc(&state, &tab, |s| s.editor.doc.text().to_string())
 }
 
 /// 脚注定义所在的**块索引**（前端点脚注引用 `<sup>` 时要跳过去）。
@@ -493,9 +493,9 @@ fn footnote_block(
     label: String,
     state: tauri::State<AppState>,
 ) -> Result<Option<u32>, String> {
-    Ok(with_doc(&state, &tab, |s| {
+    with_doc(&state, &tab, |s| {
         s.editor.footnote_block(&label).map(|i| i as u32)
-    })?)
+    })
 }
 
 /// **保存**：原样写回磁盘（Model B）；落盘前刮掉 Enter 占位 ZWSP。
@@ -975,7 +975,7 @@ async fn export_pdf_file(
                         let msg = if err.is_null() {
                             "没有生成 PDF".to_string()
                         } else {
-                            format!("生成 PDF 失败：{}", &*err)
+                            format!("生成 PDF 失败：{}", *err)
                         };
                         let _ = tx.send(Err(msg));
                         return;
@@ -1387,7 +1387,7 @@ fn download_update_blocking(
         .error_for_status()
         .map_err(|e| format!("下载失败：{e}"))?;
     let total = resp.content_length();
-    if total.map_or(false, update_size_exceeded) {
+    if total.is_some_and(update_size_exceeded) {
         return Err("安装包太大".into());
     }
     let _ = app.emit("update-download-progress", (0u64, total));
@@ -1442,7 +1442,7 @@ fn lookup_text(text: String) -> Result<(), String> {
             .arg(format!("dict://{enc}"))
             .spawn()
             .map_err(|e| format!("打开词典失败：{e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1497,7 +1497,7 @@ fn outline_document(
     tab: String,
     state: tauri::State<AppState>,
 ) -> Result<Vec<OutlineItem>, String> {
-    Ok(with_doc(&state, &tab, |s| app::outline::outline_doc(&s.editor))?)
+    with_doc(&state, &tab, |s| app::outline::outline_doc(&s.editor))
 }
 
 /// 存一张图片到文档旁边（M5.2）：粘贴/拖入图片时用。

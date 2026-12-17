@@ -58,7 +58,7 @@ fn strip_marks(s: &str) -> String {
         let mut hit: Option<(usize, &str)> = None;
         for m in MARKS {
             if let Some(p) = rest.find(m) {
-                if hit.map_or(true, |(bp, _)| p < bp) {
+                if hit.is_none_or(|(bp, _)| p < bp) {
                     hit = Some((p, m));
                 }
             }
@@ -130,8 +130,8 @@ fn link_at(c: &[char], start: usize) -> Option<(String, usize)> {
     // 找配对的 ']'
     let mut depth = 0usize;
     let mut text_end = None;
-    for i in start..c.len() {
-        match c[i] {
+    for (i, &ch) in c.iter().enumerate().skip(start) {
+        match ch {
             '[' => depth += 1,
             ']' => {
                 depth -= 1;

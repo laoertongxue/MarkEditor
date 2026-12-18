@@ -37,7 +37,7 @@ pub fn render_block(doc: &Document, block: &Block, defs: &DocDefs) -> String {
     // 这块用到的定义（只拼这些：整篇几百个定义全拼上会让每块解析都变慢）。
     let used = used_labels(src);
     let suffix = defs.suffix(doc, block.start_byte, &used);
-    let self_ref = defs.self_ref(block.start_byte);
+    let self_ref = defs.self_ref_in(block.start_byte, block.end_byte);
     let combined = build_combined(src, &suffix, self_ref.as_deref());
 
     let arena = Arena::new();
@@ -46,7 +46,7 @@ pub fn render_block(doc: &Document, block: &Block, defs: &DocDefs) -> String {
     comrak::format_html(root, &opts, &mut html).expect("写 HTML 失败");
 
     // 拼在后面的定义产生的 HTML 要切掉（脚注区 / 自引用）。
-    cut_appended(&mut html, defs, block.start_byte, &used);
+    cut_appended(&mut html, defs, block.start_byte, block.end_byte, &used);
     // 脚注编号改成**文档级**的（comrak 给的是这次解析里的顺序）。
     patch_footnote_ix(&mut html, defs, &used);
     patch_footnote_value(&mut html, defs, &used);
@@ -283,14 +283,20 @@ fn build_combined(src: &str, suffix: &str, self_ref: Option<&str>) -> String {
 /// - 脚注定义块：**留下**脚注区（跨块跳转的锚点 `<li id="fn-x">` 靠它），
 ///   只切掉为了留住这个定义而临时拼上去的自引用，
 ///   以及后缀里那些**占位**定义（内容是 "x"）渲染出来的 `<li>`。
-fn cut_appended(html: &mut String, defs: &DocDefs, block_start: usize, used: &UsedDefs) {
+fn cut_appended(
+    html: &mut String,
+    defs: &DocDefs,
+    block_start: usize,
+    block_end: usize,
+    used: &UsedDefs,
+) {
     let Some(marker) = html.find("class=\"footnotes\" data-footnotes>") else {
         return;
     };
     let Some(section) = html[..marker].rfind("<section") else {
         return;
     };
-    let Some(d) = defs.footnote_at(block_start) else {
+    let Some(d) = defs.footnote_in(block_start, block_end) else {
         html.truncate(section);
         return;
     };

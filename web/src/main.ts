@@ -62,6 +62,7 @@ import {
 import { foldEqIn } from './eq-fold'
 import { enhanceWikilinks, finalizeExportStage } from './render-post'
 import { planBlockMove } from './block-move'
+import { isBurstEdit } from './edit-burst'
 import { englishMisses, zhMisses } from './spell'
 
 const INLINE_ITEMS: { cmd: InlineCommand; label: string; accel?: string }[] = [
@@ -3179,12 +3180,15 @@ async function commitInput(tab: string, block: number, whole: boolean, value: st
     end = meta.u16_start + localEnd
   }
   const inserted = d.text.replace(/\n/g, eolOf(baseRaw))
+  // 连续单字输入/退格合并为一帧撤销；粘贴、换行、选区替换、结构命令默认不合并。
+  const merge = isBurstEdit(baseNorm, d)
   const now = performance.now()
   const out = await invoke<EditOut>('edit', {
     tab,
     start,
     end,
     text: inserted,
+    merge,
   })
   if (whole) t.fullRaw = baseRaw.slice(0, localStart) + inserted + baseRaw.slice(localEnd)
   // 分栏：右侧 WYSIWYG 编辑后，左侧源码窗/全文基线也要同步（否则之后再点左侧输入会按旧全文算偏移写错位置）。
@@ -3227,12 +3231,14 @@ async function commitSource(tab: string, value: string) {
   const t = tabs.find((x) => x.id === tab)
   if (!t) return
   const baseRaw = t.fullRaw
-  const d = diff(normalizeSource(baseRaw), value)
+  const baseNorm = normalizeSource(baseRaw)
+  const d = diff(baseNorm, value)
   if (!d) return
   const text = d.text.replace(/\n/g, eolOf(baseRaw))
   const start = normToRaw(baseRaw, d.start)
   const end = normToRaw(baseRaw, d.end)
-  const out = await invoke<EditOut>('edit', { tab, start, end, text })
+  // 源码窗连续打字/退格也按 burst 合并撤销；与 WYSIWYG 侧共用同一个判据。
+  const out = await invoke<EditOut>('edit', { tab, start, end, text, merge: isBurstEdit(baseNorm, d) })
   t.fullRaw = baseRaw.slice(0, start) + text + baseRaw.slice(end)
   applyEdit(out, false, tab)
   if (tab === curId && srcModeOn) {

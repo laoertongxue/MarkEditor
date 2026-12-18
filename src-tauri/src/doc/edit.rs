@@ -10,7 +10,7 @@
 
 use serde::Serialize;
 
-use super::blocks::{meta_of, parse_slice_with_state, Block, BlockIndex, BlockMeta};
+use super::blocks::{meta_of, parse_slice_with_state, Block, BlockIndex, BlockKind, BlockMeta};
 use super::defs::{
     is_table_delimiter, line_kind, parse_def_line, verbatim_kind, DocDefs, LineKind, Verbatim,
 };
@@ -139,6 +139,20 @@ fn looks_like_def_candidate(line: &str) -> bool {
     }
 }
 
+/// 一行（含容器前缀 `- ` / `> ` / `1. `）看起来像不像定义行。
+///
+/// CORE-07：容器行里的 `- [a]: url` / `> [a]: url` 也是文档级定义。
+/// 编辑这种行（`- 嵌套项` → `- [g]:项`）时行首性质没变、也不是 `looks_like_def_line`，
+/// 但定义表确实变了 → 必须重扫。
+fn line_looks_like_def(line: &str) -> bool {
+    if looks_like_def_line(line) || looks_like_def_candidate(line) {
+        return true;
+    }
+    let raw = line.trim_end_matches(['\r', '\n']);
+    let (rest, consumed) = super::defs::strip_container_prefix(raw);
+    consumed > 0 && (looks_like_def_line(rest) || looks_like_def_candidate(rest))
+}
+
 /// 把字节偏移对齐到**字符边界**（向前取整）——切字符串前必须先过这一关。
 ///
 /// 偏移可能落在多字节字符中间（编辑范围的最后一个字节），
@@ -246,6 +260,67 @@ fn touches_footnote_ref(text: &str, region: (usize, usize), from: usize, to: usi
     false
 }
 
+/// 编辑区（新文本）里有没有 HTML 块的边界记号。
+///
+/// 用字节级子串判断（只在编辑区里找，区域很短），宁可多扫一次定义：
+/// 漏掉一个结束标记 → `defs` 陈旧、幽灵脚注 / 幽灵链接，是数据正确性问题。
+fn region_has_html_marker(text: &str, start: usize, ins_len: usize) -> bool {
+    let s = start.min(text.len());
+    let e = (start + ins_len).min(text.len());
+    let region = &text[s..e];
+    if !region.contains(['<', '>', ']', '?']) {
+        return false;
+    }
+    let lower = region.to_ascii_lowercase();
+    [
+        "<!--",
+        "-->",
+        "<?",
+        "?>",
+        "<![cdata[",
+        "]]>",
+        "<!",
+        "</script",
+        "</style",
+        "</pre",
+        "</textarea",
+        "<script",
+        "<style",
+        "<pre",
+        "<textarea",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// 编辑区间有没有动到行首的容器前缀（`>` / 列表项 / 缩进）。
+///
+/// 容器行里删掉 `- ` / 改缩进，可能让后面的行归属整片变化（fuzz 抓过：
+/// `> - 引` 改成 `>  $` 后后面 `[^长]` 重新变成脚注引用）→ 必须重扫定义。
+/// 只碰内容的编辑（区间在容器前缀之后）不触发，避免列表里打字每键重扫。
+fn region_touches_container_prefix(text: &str, start: usize, len: usize) -> bool {
+    let s = start.min(text.len());
+    let e = (start + len).min(text.len());
+    if e <= s {
+        return false;
+    }
+    let ls = line_start_of(text, s);
+    let le = line_end_of(text, s);
+    let line = &text[ls..le];
+    let (_, consumed) = super::defs::strip_container_prefix(line);
+    if consumed > 0 && s < ls + consumed && e > ls {
+        return true;
+    }
+    if s == ls {
+        let ins = &text[s..e];
+        let first = ins.chars().next();
+        if matches!(first, Some('>' | '-' | '+' | '*' | '0'..='9')) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 一次编辑"改之前"那一片的事实——改完就找不回来了，重扫判断要跟它对账。
 struct Before {
     /// 旧文本里编辑区最后一行是什么（决定下一行能不能是顶层定义）。
@@ -264,10 +339,43 @@ struct Before {
     touched_ref: bool,
     /// 这次编辑有没有动过换行（行数变了 → 行的归属可能换人）。
     struct_changed: bool,
+    /// 旧编辑区是不是落在某个 HTML 块里（HTML 1–5 类块的结束标记一变，
+    /// 块能吞多远就变 → 后面的定义整片失效 / 复活，必须重扫）。
+    in_html_block: bool,
+    /// 旧编辑区是不是紧挨着某个 HTML 块（type 6/7 到空行为止：把紧邻的空行
+    /// 改成非空 / 非空改成空，块能吞多远就变 → 后面的定义整片失效 / 复活）。
+    near_html_block: bool,
+    /// 旧编辑区所在的块里有没有脚注引用 `[^…]`。
+    /// 行内代码 / 链接 / 强调等行内结构一变，可能把同一块里的 `[^x]` 吞成字面
+    /// （或反过来）→ 脚注编号顺序变 → 必须重扫（fuzz 抓过：插入一个反引号）。
+    fn_ref_in_block: bool,
+    /// 旧编辑区有没有动到行首容器前缀（`>` / 列表项 / 缩进）。
+    touches_container_prefix: bool,
 }
 
 /// 撤销栈上限。再老的步骤丢掉，内存不跟着会话时长涨。
 const UNDO_LIMIT: usize = 1024;
+
+/// 连续输入合并的“队尾”类型（CORE-13）：上一帧是简单插入还是简单删除。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MergeTail {
+    Insert,
+    Delete,
+}
+
+/// 一次简单插入：纯插入一个字符、不含换行。
+fn simple_insert(removed: &str, inserted: &str) -> bool {
+    removed.is_empty()
+        && inserted.chars().count() == 1
+        && !inserted.contains(['\n', '\r'])
+}
+
+/// 一次简单删除：纯删除一个字符、不含换行。
+fn simple_delete(removed: &str, inserted: &str) -> bool {
+    inserted.is_empty()
+        && removed.chars().count() == 1
+        && !removed.contains(['\n', '\r'])
+}
 
 /// 文档 + 块索引 + 撤销栈。
 pub struct Editor {
@@ -281,6 +389,8 @@ pub struct Editor {
     crlf: bool,
     undo: Vec<Change>,
     redo: Vec<Change>,
+    /// 合并输入时上一帧的类型；undo/redo、空行/粘贴、非 merge 编辑后清零。
+    merge_tail: Option<MergeTail>,
 }
 
 impl Editor {
@@ -296,6 +406,7 @@ impl Editor {
             crlf,
             undo: Vec::new(),
             redo: Vec::new(),
+            merge_tail: None,
         }
     }
 
@@ -316,30 +427,101 @@ impl Editor {
 
     /// 编辑：把全局 UTF-16 区间 `[start, end)` 替换成 `text`。
     ///
-    /// 偏移是**原始字节**空间的（前端负责把 textarea 的规范化偏移换算过来）。
+    /// 每次编辑一帧（旧语义，不合并）；需要连续输入合并时用 `edit_with_merge`。
     pub fn edit(&mut self, start: u32, end: u32, text: &str) -> EditOut {
+        self.edit_with_merge(start, end, text, false)
+    }
+
+    /// 编辑；`merge=true` 时把连续相邻的同向简单输入/删除合并进上一条 undo 记录。
+    ///
+    /// 合并判据（CORE-13，最小安全版）：
+    /// - 只合并**单字符、无换行**的纯插入 / 纯删除；Enter / 换行 / 多字符粘贴
+    ///   永远单独一帧，并且会打断合并链；
+    /// - 插入：新插入紧接在上一条 `inserted` 末尾（`start == 上条.start + 上条.inserted.len()`）；
+    /// - 删除：Backspace 连续（`新.start + 新.removed.len() == 上条.start`，删在前面）
+    ///   或 Delete 连续（`新.start == 上条.start`，删在后面）；
+    /// - undo / redo、非 merge 编辑之后，合并链清空（下一键重新开一组）；
+    /// - 合并只改栈顶那一帧，栈长度不增长（不会提前挤掉 1024 步上限里的旧历史）。
+    pub fn edit_with_merge(&mut self, start: u32, end: u32, text: &str, merge: bool) -> EditOut {
         let sb = self.doc.utf16_to_byte(start as usize);
         let eb = self.doc.utf16_to_byte(end as usize).max(sb);
         let removed = self.doc.text()[sb..eb].to_string();
         let inserted = self.normalize_eol(text);
+
+        let mut merged = false;
+        if merge {
+            let kind = if simple_insert(&removed, &inserted) {
+                Some(MergeTail::Insert)
+            } else if simple_delete(&removed, &inserted) {
+                Some(MergeTail::Delete)
+            } else {
+                None
+            };
+            if let (Some(kind), Some(last)) = (kind, self.undo.last_mut()) {
+                match (self.merge_tail, kind) {
+                    (Some(MergeTail::Insert), MergeTail::Insert)
+                        if sb == last.start + last.inserted.len() =>
+                    {
+                        last.inserted.push_str(&inserted);
+                        merged = true;
+                    }
+                    (Some(MergeTail::Delete), MergeTail::Delete)
+                        if last.inserted.is_empty() && last.removed.chars().count() >= 1 =>
+                    {
+                        if sb + removed.len() == last.start {
+                            // Backspace 链：删在上一条前面 → 删的文本拼在前面
+                            last.start = sb;
+                            last.removed = format!("{removed}{}", last.removed);
+                            merged = true;
+                        } else if sb == last.start {
+                            // Delete 链：删在上一条后面 → 删的文本拼在后面
+                            last.removed.push_str(&removed);
+                            merged = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let out = self.apply(sb, &removed, &inserted);
-        self.undo.push(Change {
-            start: sb,
-            removed,
-            inserted,
-        });
-        // 长会话里每键一条记录。超过上限就丢掉最老的，避免撤销栈跟打字时长一起涨。
-        if self.undo.len() > UNDO_LIMIT {
-            let drop_n = self.undo.len() - UNDO_LIMIT;
-            self.undo.drain(0..drop_n);
+        if !merged {
+            self.undo.push(Change {
+                start: sb,
+                removed,
+                inserted,
+            });
+            // 长会话里每键一条记录。超过上限就丢掉最老的，避免撤销栈跟打字时长一起涨。
+            if self.undo.len() > UNDO_LIMIT {
+                let drop_n = self.undo.len() - UNDO_LIMIT;
+                self.undo.drain(0..drop_n);
+            }
         }
         self.redo.clear();
+        self.merge_tail = if !merge {
+            None
+        } else if merged {
+            self.merge_tail
+        } else {
+            // 新一帧：只有简单单字符插入/删除才开启合并链
+            let last = self.undo.last();
+            last.and_then(|ch| {
+                if simple_insert(&ch.removed, &ch.inserted) {
+                    Some(MergeTail::Insert)
+                } else if simple_delete(&ch.removed, &ch.inserted) {
+                    Some(MergeTail::Delete)
+                } else {
+                    None
+                }
+            })
+        };
         out
     }
 
     /// 撤销一步。
     pub fn undo(&mut self) -> Option<EditOut> {
         let ch = self.undo.pop()?;
+        self.merge_tail = None;
         let out = self.apply(ch.start, &ch.inserted, &ch.removed);
         self.redo.push(ch);
         Some(out)
@@ -348,6 +530,7 @@ impl Editor {
     /// 重做一步。
     pub fn redo(&mut self) -> Option<EditOut> {
         let ch = self.redo.pop()?;
+        self.merge_tail = None;
         let out = self.apply(ch.start, &ch.removed, &ch.inserted);
         self.undo.push(ch);
         Some(out)
@@ -395,45 +578,76 @@ impl Editor {
 
     /// 刮掉文末 Enter 用来占住空段的 ZWSP，避免写进磁盘。
     ///
-    /// 只删「整块只是 ZWSP」的占位（正文里粘贴的 ZWSP 保留）。
-    /// 尽量改写 undo/redo 偏移；对不上时再清空，避免保存后整段历史丢失。
+    /// 只删「明确占位」的 ZWSP：
+    /// 1. 整块只有空白 + ZWSP 的占位块；
+    /// 2. 文末最后一块里结尾的 ZWSP，且历史里确实有过换行占位插入
+    ///    （`…\n\u{200b}`）——用户在占位前打字（`x\u{200b}`）也能刮掉，
+    ///    而文件里本来就有的正文 ZWSP（`a\u{200b}`）不会被误删。
+    ///
+    /// 历史改写只动“当前仍在的占位 span”对应的 inserted/removed 与坐标；
+    /// 正文里的 ZWSP（例如删掉的 `a\u{200b}b`）在历史里原样保留（CORE-11）。
     pub fn scrub_zwsp_placeholders(&mut self) -> bool {
         if !self.doc.text().contains('\u{200b}') {
             return false;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        let mut only_last = true;
         let last_i = self.index.blocks.len().saturating_sub(1);
         for (i, b) in self.index.blocks.iter().enumerate() {
             let src = b.source(&self.doc);
-            // Enter 占位：块源码就是一个 ZWSP（偶带块尾换行）。
-            let zwsp_only = matches!(src, "\u{200b}" | "\u{200b}\n" | "\u{200b}\r\n");
-            if !zwsp_only {
+            let pure = src.contains('\u{200b}')
+                && src.chars().all(|c| c == '\u{200b}' || c.is_whitespace());
+            if !pure {
                 continue;
             }
-            if i != last_i {
-                only_last = false;
+            for (off, ch) in src.char_indices() {
+                if ch == '\u{200b}' {
+                    let a = b.start_byte + off;
+                    spans.push((a, a + '\u{200b}'.len_utf8()));
+                }
             }
-            if let Some(rel) = src.find('\u{200b}') {
-                let a = b.start_byte + rel;
-                spans.push((a, a + '\u{200b}'.len_utf8()));
+            let _ = i == last_i;
+        }
+        // 文末最后一块结尾的 ZWSP：只有历史里插入过 `\n\u{200b}` 占位才当占位
+        // （`hello\n\nx\u{200b}`：在占位前打字后 ZWSP 仍在块尾）。
+        if self.has_placeholder_insert_history() {
+            if let Some(b) = self.index.blocks.last() {
+                let src = b.source(&self.doc);
+                let trimmed = src.trim_end_matches(|c: char| c.is_whitespace());
+                let bytes = trimmed.as_bytes();
+                let mut end = bytes.len();
+                while end >= '\u{200b}'.len_utf8()
+                    && &bytes[end - '\u{200b}'.len_utf8()..end] == "\u{200b}".as_bytes()
+                {
+                    let a = b.start_byte + end - '\u{200b}'.len_utf8();
+                    spans.push((a, a + '\u{200b}'.len_utf8()));
+                    end -= '\u{200b}'.len_utf8();
+                }
             }
         }
         if spans.is_empty() {
             return false;
         }
         spans.sort_by_key(|(a, _)| *a);
-        if !Self::rewrite_history_for_scrub(&mut self.undo, &spans)
-            || !Self::rewrite_history_for_scrub(&mut self.redo, &spans)
-        {
+        spans.dedup();
+        // 文末纯占位块：刮完直接弹掉末块即可，免整篇重索引。
+        let only_pure_last = spans.iter().all(|(a, _)| {
+            self.index
+                .blocks
+                .last()
+                .is_some_and(|b| *a >= b.start_byte && *a < b.end_byte)
+        }) && self.index.blocks.last().is_some_and(|b| {
+            let src = b.source(&self.doc);
+            src.contains('\u{200b}')
+                && src.chars().all(|c| c == '\u{200b}' || c.is_whitespace())
+        });
+        if !self.rewrite_history_for_scrub(&spans) {
             self.undo.clear();
             self.redo.clear();
         }
         for (start, end) in spans.iter().copied().rev() {
             self.doc.replace(start..end, "");
         }
-        // 常见路径：只刮掉最后一个占位块 → 弹掉末块即可，免整篇重索引。
-        if only_last && spans.len() == 1 && !self.index.blocks.is_empty() {
+        if only_pure_last && !self.index.blocks.is_empty() {
             self.index.blocks.pop();
         } else {
             self.index = BlockIndex::build(&self.doc);
@@ -442,29 +656,87 @@ impl Editor {
         true
     }
 
-    /// 按即将删除的字节区间改写撤销记录。失败返回 false → 调用方清空栈。
+    /// 历史里有没有“换行 + 末尾 ZWSP”的占位插入（前端 Enter 占位格式）。
+    fn has_placeholder_insert_history(&self) -> bool {
+        let is_placeholder_insert = |ch: &Change| {
+            ch.inserted == "\u{200b}"
+                || ch.inserted.ends_with("\n\u{200b}")
+                || ch.inserted.ends_with("\r\n\u{200b}")
+        };
+        self.undo.iter().any(is_placeholder_insert) || self.redo.iter().any(is_placeholder_insert)
+    }
+
+    /// 按即将删除的占位 span（当前文档坐标）改写撤销 / 重做记录。
     ///
-    /// 更早的栈帧坐标不是「当前文档」坐标，不能按 span∩inserted 硬切；
-    /// 只做两件事：1) 从 inserted/removed 去掉 U+200B；2) 起点落在删段之后的变更左移。
-    fn rewrite_history_for_scrub(stack: &mut [Change], spans: &[(usize, usize)]) -> bool {
-        for ch in stack.iter_mut() {
-            if ch.inserted.contains('\u{200b}') {
-                ch.inserted = ch.inserted.replace('\u{200b}', "");
-            }
-            if ch.removed.contains('\u{200b}') {
-                ch.removed = ch.removed.replace('\u{200b}', "");
-            }
-        }
-        for &(s, e) in spans.iter().rev() {
-            let len = e - s;
-            for ch in stack.iter_mut() {
-                if ch.start >= e {
-                    ch.start -= len;
-                } else if ch.start >= s {
-                    // 变更起点落在被刮掉的占位上 —— 无法安全改写。
+    /// **只裁掉与这些占位对应的字节**：正文 ZWSP 在 `removed` / `inserted` 里原样保留。
+    /// - undo 栈从最新往最旧回溯：占位在 inserted 里 → 从 inserted 裁掉；
+    ///   在替换区间之后的占位坐标映射回旧状态；各帧 start 按区间之前的占位字节左移。
+    /// - redo 栈从当前往未来正序：占位在 removed 里 → 从 removed 裁掉并消失；
+    ///   之后的占位右移；start 同样左移。
+    ///
+    /// 失败返回 false → 调用方清空栈（无法安全改写）。
+    fn rewrite_history_for_scrub(&mut self, spans: &[(usize, usize)]) -> bool {
+        let mut p: Vec<(usize, usize)> = spans.to_vec();
+        for ch in self.undo.iter_mut().rev() {
+            let s = ch.start;
+            let li = ch.inserted.len();
+            let lr = ch.removed.len();
+            let before: usize = p
+                .iter()
+                .filter(|(_, b)| *b <= s)
+                .map(|(a, b)| b - a)
+                .sum();
+            let mut next: Vec<(usize, usize)> = Vec::new();
+            let mut strip: Vec<(usize, usize)> = Vec::new();
+            for &(a, b) in &p {
+                if b <= s {
+                    next.push((a, b));
+                } else if a >= s + li {
+                    let na = a - li + lr;
+                    next.push((na, na + (b - a)));
+                } else if a >= s && b <= s + li {
+                    strip.push((a - s, b - s));
+                } else {
                     return false;
                 }
             }
+            strip.sort_by_key(|x| x.0);
+            for &(a, b) in strip.iter().rev() {
+                ch.inserted.replace_range(a..b, "");
+            }
+            ch.start = s - before;
+            p = next;
+        }
+        let mut p: Vec<(usize, usize)> = spans.to_vec();
+        for ch in self.redo.iter_mut().rev() {
+            let s = ch.start;
+            let lr = ch.removed.len();
+            let li = ch.inserted.len();
+            let before: usize = p
+                .iter()
+                .filter(|(_, b)| *b <= s)
+                .map(|(a, b)| b - a)
+                .sum();
+            let mut next: Vec<(usize, usize)> = Vec::new();
+            let mut strip: Vec<(usize, usize)> = Vec::new();
+            for &(a, b) in &p {
+                if b <= s {
+                    next.push((a, b));
+                } else if a >= s + lr {
+                    let na = a - lr + li;
+                    next.push((na, na + (b - a)));
+                } else if a >= s && b <= s + lr {
+                    strip.push((a - s, b - s));
+                } else {
+                    return false;
+                }
+            }
+            strip.sort_by_key(|x| x.0);
+            for &(a, b) in strip.iter().rev() {
+                ch.removed.replace_range(a..b, "");
+            }
+            ch.start = s - before;
+            p = next;
         }
         true
     }
@@ -962,15 +1234,14 @@ impl Editor {
         if !dirty && !self.defs.footnotes.is_empty() {
             dirty = before.touched_ref
                 || before.fn_ref_in_line
+                || before.fn_ref_in_block
                 || text[region.0..region.1].contains("[^")
                 || touches_footnote_ref(text, region, start, start + ins_len);
         }
         // 3. 编辑区（新旧两版）里有定义行 → 那一行的内容变了
         if !dirty {
             dirty = before.has_def_line
-                || text[region.0..region.1]
-                    .lines()
-                    .any(|l| looks_like_def_line(l) || looks_like_def_candidate(l));
+                || text[region.0..region.1].lines().any(line_looks_like_def);
         }
         // 4. 编辑区后面那条行的「块起始」身份可能翻转
         if !dirty {
@@ -986,6 +1257,22 @@ impl Editor {
         //    行会整片现身 / 消失（表格把整片行都当成表格行吞掉）。
         if !dirty {
             dirty = before.touches_table || region_near_table(text, region);
+        }
+        // 7. 编辑区落在 HTML 块里，或者新文本里出现了 HTML 块的边界记号
+        //    （`-->` / `</script>` / `?>` / `]]>` / DOCTYPE 的 `>` / 新起 `<!--` …）。
+        //    HTML 1–5 类块的结束标记可能在**内容行中间**，行首性质不变
+        //    （`verbatim_kind` 看不出来），但块终点会从这一行变成文末 →
+        //    后面的脚注 / 链接定义整片失效。fuzz 抓到的唯一 defs 陈旧类。
+        if !dirty {
+            dirty = before.in_html_block
+                || before.near_html_block
+                || region_has_html_marker(text, start, ins_len);
+        }
+        // 8. 动到了行首容器前缀 / 缩进：后面的行归属可能整片变化
+        //    （列表 / 引用嵌套一变，原本在容器里的 `[^x]` 可能变成引用或反之）。
+        if !dirty {
+            dirty = before.touches_container_prefix
+                || region_touches_container_prefix(text, start, ins_len);
         }
         if dirty {
             self.defs = DocDefs::scan(self.doc.text());
@@ -1069,16 +1356,14 @@ impl Editor {
             return false;
         }
         let c_end = line_end_of(text, c_start);
-        looks_like_def_line(&text[c_start..c_end])
+        line_looks_like_def(&text[c_start..c_end])
     }
 
     /// 改之前那一片的事实（改完就找不回来了）。
     fn before_edit(&self, start: usize, end: usize, removed: &str, inserted: &str) -> Before {
         let text = self.doc.text();
         let region = edited_region(text, start, removed.len());
-        let has_def_line = text[region.0..region.1]
-            .lines()
-            .any(|l| looks_like_def_line(l) || looks_like_def_candidate(l));
+        let has_def_line = text[region.0..region.1].lines().any(line_looks_like_def);
         let tail_pos = start.max(end.saturating_sub(1));
         let tail_start = line_start_of(text, tail_pos);
         let tail_line = &text[tail_start..line_end_of(text, tail_start)];
@@ -1092,7 +1377,58 @@ impl Editor {
             touched_ref: !self.defs.footnotes.is_empty()
                 && touches_footnote_ref(text, region, start, end),
             struct_changed: removed.contains('\n') || inserted.contains('\n'),
+            in_html_block: self.region_in_html_block(region),
+            near_html_block: self.region_near_html_block(region),
+            fn_ref_in_block: self.region_block_has_fn_ref(region),
+            touches_container_prefix: region_touches_container_prefix(
+                text,
+                start,
+                removed.len(),
+            ),
         }
+    }
+
+    /// 旧编辑区所在的块源码里有没有 `[^`（脚注引用可能被行内结构改动影响）。
+    fn region_block_has_fn_ref(&self, region: (usize, usize)) -> bool {
+        self.index.blocks.iter().any(|b| {
+            b.start_byte < region.1
+                && b.end_byte > region.0
+                && b.source(&self.doc).contains("[^")
+        })
+    }
+
+    /// 编辑区所在的行（旧文本）是不是紧挨着某个 HTML 块（前后一行内）。
+    fn region_near_html_block(&self, region: (usize, usize)) -> bool {
+        let text = self.doc.text();
+        let sl = text[..region.0.min(text.len())].matches('\n').count() + 1;
+        let el = text[..region.1.min(text.len())].matches('\n').count() + 1;
+        self.index.blocks.iter().any(|b| {
+            b.kind == BlockKind::HtmlBlock
+                && b.start_line <= el + 1
+                && b.end_line + 1 >= sl
+        })
+    }
+
+    /// 编辑区所在的行（旧文本）有没有落在某个 HTML 块里。
+    ///
+    /// 并入 Table 块的 `<!-- mo-cols: … -->` 注释也算：改坏它的 `-->`
+    /// 会让它变成一路吞到文末的未闭合注释 → 后面的定义要重扫。
+    fn region_in_html_block(&self, region: (usize, usize)) -> bool {
+        self.index.blocks.iter().any(|b| {
+            if !(b.start_byte < region.1 && b.end_byte > region.0) {
+                return false;
+            }
+            if b.kind == BlockKind::HtmlBlock {
+                return true;
+            }
+            if b.kind == BlockKind::Table {
+                if let Some(pos) = b.source(&self.doc).find("<!--") {
+                    let cs = b.start_byte + pos;
+                    return region.1 > cs;
+                }
+            }
+            false
+        })
     }
 
     /// 字节偏移所在的块（落在块间空白里时归前一个块）。
@@ -1645,20 +1981,30 @@ mod tests {
             .collect();
         assert_eq!(got, want, "块索引跟整篇重建对不上");
     }
-    /// 改坏**表格分隔行** → 表格没了 → 它后面被当成表格行吞掉的脚注定义要现身 → 要重扫。
+    /// CORE-07：表格后紧跟的脚注定义**不能**被表格状态吞掉（comrak 的脚注定义
+    /// 能打断表格）→ 一开始就要认出来、定义块可见、引用能解析；改坏分隔行也要重扫。
     #[test]
-    fn 改坏表格分隔行要让定义现身() {
+    fn 表格后的脚注定义不会被吞() {
         let mut e = Editor::new("| a | b |\n| --- | --- |\n[^f]: 脚注\n\n正文[^f]\n");
-        assert!(e.defs.footnotes.is_empty(), "前置：表格把脚注定义吞掉了");
-        // 分隔行是第 2 行：`| --- | --- |`，把第一段 `---` 改成 `xxx`
-        let out = e.edit(12, 15, "xxx");
-        assert!(out.defs_changed, "表格没了 → 定义要重扫");
         assert_eq!(
             e.defs.footnotes.len(),
             1,
-            "脚注定义要现身：{:?}",
+            "表格后的脚注定义要认出来：{:?}",
             e.defs.footnotes
         );
+        assert_eq!(e.defs.footnotes[0].label, "f");
+        assert_eq!(e.defs.footnotes[0].start, "| a | b |\n| --- | --- |\n".len());
+        // 定义块可见 + 引用解析成 sup
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(html.contains("脚注"), "定义行要可见：{html}");
+        assert!(html.contains("footnote-ref"), "引用要解析：{html}");
+        assert_eq!(e.footnote_block("f"), Some(1));
+        // 改坏分隔行 → 表格消失 → defs 仍要重扫并保持一致
+        let out = e.edit(12, 15, "xxx");
+        assert!(out.defs_changed, "表格没了 → 要重扫定义");
+        assert_eq!(e.defs.footnotes.len(), 1);
+        assert_eq!(e.defs.footnotes[0].label, "f");
+        matches_rebuild(&e);
     }
 
     /// 窗口左端只带一个定义行当上下文时，" *"（空列表项）在窗口里和整篇里
@@ -2002,6 +2348,340 @@ mod tests {
         assert_eq!(e.doc.text(), "hello\n\n");
         e.undo().unwrap();
         assert_eq!(e.doc.text(), "hello");
+    }
+
+    /// CORE-11：删除含正文 ZWSP 的文本 + Enter 占位 + 保存 scrub 后，
+    /// 撤销要逐级回到含正文 ZWSP 的原文（不能变成 "ab"）。
+    #[test]
+    fn 删正文ZWSP后刮占位仍能撤销恢复正文ZWSP() {
+        let mut e = Editor::new("a\u{200b}b");
+        e.edit(0, 3, "");
+        e.edit(0, 0, "hi");
+        e.edit(2, 2, "\n\n\u{200b}");
+        assert_eq!(e.doc.text(), "hi\n\n\u{200b}");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "hi\n\n");
+        assert!(e.can_undo());
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hi");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "");
+        e.undo().unwrap();
+        assert_eq!(
+            e.doc.text(),
+            "a\u{200b}b",
+            "正文 ZWSP 被历史改写剥掉了：{:?}",
+            e.doc.text()
+        );
+        // 重做也能逐级回去
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "hi");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "hi\n\n");
+    }
+
+    /// CORE-11：Enter 占位后把光标移到占位前打字（`hello\n\nx\u200b`），
+    /// scrub 也要刮掉尾巴上的 ZWSP，不能写盘。
+    #[test]
+    fn 占位前打字也能刮掉ZWSP() {
+        let mut e = Editor::new("hello");
+        e.edit(5, 5, "\n\n\u{200b}");
+        e.edit(7, 7, "x");
+        assert_eq!(e.doc.text(), "hello\n\nx\u{200b}");
+        assert!(e.scrub_zwsp_placeholders(), "占位前的 x 不该让 ZWSP 留下来");
+        assert_eq!(e.doc.text(), "hello\n\nx");
+        assert!(!e.doc.text().contains('\u{200b}'));
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hello\n\n");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hello");
+    }
+
+    /// 文件里本来就有的正文 ZWSP（含结尾的 `a\u200b`）不能当成占位刮掉。
+    #[test]
+    fn 正文末尾的ZWSP不被误刮() {
+        for src in ["a\u{200b}b", "a\u{200b}", "a\u{200b}\u{200b}"] {
+            let mut e = Editor::new(src);
+            assert!(
+                !e.scrub_zwsp_placeholders(),
+                "{src:?} 的正文 ZWSP 不该被刮掉：{:?}",
+                e.doc.text()
+            );
+            assert_eq!(e.doc.text(), src);
+        }
+    }
+
+    /// 粘贴含 ZWSP 的正文进历史：undo/redo 原样保留，刮文末占位不能连带删掉它。
+    #[test]
+    fn 粘贴含ZWSP正文保存后撤销保留ZWSP() {
+        let mut e = Editor::new("hi");
+        e.edit(2, 2, "\n\n\u{200b}");
+        e.edit(0, 0, "a\u{200b}b");
+        assert_eq!(e.doc.text(), "a\u{200b}bhi\n\n\u{200b}");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "a\u{200b}bhi\n\n");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hi\n\n", "撤销粘贴");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "a\u{200b}bhi\n\n", "重做粘贴要带回正文 ZWSP");
+        e.undo().unwrap();
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hi");
+    }
+
+    /// 刮占位后 redo 栈里的坐标也要跟着左移（否则重做落到错位置）。
+    #[test]
+    fn 刮ZWSP后重做坐标正确() {
+        let mut e = Editor::new("hello");
+        e.edit(5, 5, "\n\n\u{200b}");
+        e.edit(7, 7, "x");
+        e.undo().unwrap(); // 撤销 x → 文末纯占位块
+        assert_eq!(e.doc.text(), "hello\n\n\u{200b}");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "hello\n\n");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "hello\n\nx");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hello\n\n");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hello");
+    }
+
+    /// UX-02：表格后追加 / 修改 `mo-cols` 注释 → 仍是一个 Table 块（注释并块），
+    /// 增量重索引与整篇重建一致；改坏注释结束标记后定义要重扫。
+    #[test]
+    fn 表格列宽注释增量编辑保持单块() {
+        let mut e = Editor::new("| a | b |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(e.index.len(), 1);
+        let end = e.doc.len() as u32;
+        let out = e.edit(end, end, "\n<!-- mo-cols: 180,0 -->");
+        assert_eq!(out.block_count, 1, "注释并入表格，不能多出 HtmlBlock");
+        assert_eq!(e.index.blocks[0].kind, BlockKind::Table);
+        assert!(e.doc.text().contains("<!-- mo-cols: 180,0 -->"));
+        assert!(e.index.blocks[0].source(&e.doc).contains("<!-- mo-cols: 180,0 -->"));
+        matches_rebuild(&e);
+        let html = e.blocks_html(0, 1).join("");
+        assert!(html.contains("<table"), "{html}");
+        assert!(html.contains("<!-- mo-cols: 180,0 -->"), "{html}");
+
+        // 再拖一次列宽（改注释里的数字）→ 块数仍为 1
+        let at = e.doc.byte_to_utf16(e.doc.text().find("180,0").unwrap()) as u32;
+        let out = e.edit(at, at + 5, "240,0");
+        assert_eq!(out.block_count, 1, "改列宽后不能多块：{:?}", e.index.blocks);
+        assert_eq!(e.index.blocks[0].kind, BlockKind::Table);
+        assert!(e.index.blocks[0].source(&e.doc).contains("<!-- mo-cols: 240,0 -->"));
+        matches_rebuild(&e);
+
+        // 撤销列宽修改 / 撤销追加注释
+        e.undo().unwrap();
+        assert_eq!(e.index.len(), 1);
+        assert!(e.index.blocks[0].source(&e.doc).contains("180,0"));
+        matches_rebuild(&e);
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "| a | b |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(e.index.len(), 1);
+        assert!(!e.index.blocks[0].source(&e.doc).contains("mo-cols"));
+        matches_rebuild(&e);
+        e.redo().unwrap();
+        assert_eq!(e.index.len(), 1);
+        assert!(e.index.blocks[0].source(&e.doc).contains("mo-cols"));
+        matches_rebuild(&e);
+
+        // 改坏注释的 `-->`：未闭合注释吞到文末 → 后面的脚注定义要消失（要重扫 defs）
+        let mut e = Editor::new(
+            "| a | b |\n| --- | --- |\n<!-- mo-cols: 180,0 -->\n[^f]: 脚注\n\n正文[^f]\n",
+        );
+        assert_eq!(e.defs.footnotes.len(), 1, "前置：脚注定义应已识别");
+        assert_eq!(e.index.len(), 3, "表格块（含注释）+ 脚注定义块 + 正文");
+        let at = e.doc.byte_to_utf16(e.doc.text().find("-->").unwrap()) as u32;
+        let out = e.edit(at, at + 3, "--x>");
+        assert!(out.defs_changed, "注释未闭合吞掉脚注定义 → 必须重扫");
+        assert!(e.defs.footnotes.is_empty(), "脚注定义不该还在：{:?}", e.defs.footnotes);
+        matches_rebuild(&e);
+    }
+
+    /// CORE-13：连续单字符输入在 merge=true 时合并成一帧；旧 edit 默认仍逐次。
+    #[test]
+    fn 连续输入合并成一次撤销() {
+        let mut e = Editor::new("x");
+        for (pos, ch) in (1u32..).zip(["a", "b", "c"]) {
+            e.edit_with_merge(pos, pos, ch, true);
+        }
+        assert_eq!(e.doc.text(), "xabc");
+        assert_eq!(e.undo.len(), 1, "连续 a,b,c 应合并成一帧");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "x", "一次撤销应还原到输入前");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "xabc");
+
+        // 旧接口（默认 merge=false）仍逐字符一帧
+        let mut old = Editor::new("x");
+        for (i, ch) in ["a", "b", "c"].iter().enumerate() {
+            let p = 1 + i as u32;
+            old.edit(p, p, ch);
+        }
+        assert_eq!(old.undo.len(), 3, "默认 edit 不合并");
+        old.undo().unwrap();
+        assert_eq!(old.doc.text(), "xab");
+        old.undo().unwrap();
+        assert_eq!(old.doc.text(), "xa");
+        old.undo().unwrap();
+        assert_eq!(old.doc.text(), "x");
+    }
+
+    /// CORE-13：Backspace / Delete 连续删除也合并成一帧；多字符删除不合并。
+    #[test]
+    fn 连续删除合并成一次撤销() {
+        // Backspace 链：每次删光标前一个字符
+        let mut e = Editor::new("abcd");
+        for _ in 0..3 {
+            let end = e.doc.text().encode_utf16().count() as u32;
+            e.edit_with_merge(end - 1, end, "", true);
+        }
+        assert_eq!(e.doc.text(), "a");
+        assert_eq!(e.undo.len(), 1, "连续 Backspace 应合并成一帧");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "abcd");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "a");
+
+        // Delete 链：在同一个位置往后删
+        let mut e = Editor::new("abcd");
+        for _ in 0..2 {
+            e.edit_with_merge(1, 2, "", true);
+        }
+        assert_eq!(e.doc.text(), "ad");
+        assert_eq!(e.undo.len(), 1, "连续 Delete 应合并成一帧");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "abcd");
+
+        // 多字符删除（选区 / 词删除）不参与合并
+        let mut e = Editor::new("abcdef");
+        e.edit_with_merge(2, 4, "", true);
+        e.edit_with_merge(1, 2, "", true);
+        assert_eq!(e.undo.len(), 2, "多字符删除后不能把下一次 Backspace 并进来");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "abef");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "abcdef");
+    }
+
+    /// CORE-13：换行 / Enter / 多字符粘贴不合并，且会打断合并链。
+    #[test]
+    fn 换行与粘贴不合并() {
+        let mut e = Editor::new("");
+        e.edit_with_merge(0, 0, "a", true);
+        e.edit_with_merge(1, 1, "\n", true);
+        e.edit_with_merge(2, 2, "b", true);
+        assert_eq!(e.doc.text(), "a\nb");
+        assert_eq!(e.undo.len(), 3, "Enter/换行必须单独成帧并打断合并链");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "a\n");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "a");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "");
+
+        // 多字符粘贴单独一帧，后面的输入不能并进粘贴帧
+        let mut e = Editor::new("");
+        e.edit_with_merge(0, 0, "hello", true);
+        e.edit_with_merge(5, 5, "x", true);
+        e.edit_with_merge(6, 6, "y", true);
+        assert_eq!(e.doc.text(), "helloxy");
+        assert_eq!(e.undo.len(), 2, "粘贴一帧 + 连续输入一帧");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "hello");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "");
+
+        // 删除换行（Backspace 跨行）不合并
+        let mut e = Editor::new("ab\ncd");
+        e.edit_with_merge(2, 3, "", true);
+        e.edit_with_merge(1, 2, "", true); // 继续删 b（此时文档 "abcd"）
+        assert_eq!(e.undo.len(), 2, "跨行删除不能与普通删字合并");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "abcd", "第一次撤销只恢复普通删字");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "ab\ncd", "第二次撤销恢复跨行删除");
+    }
+
+    /// CORE-13：undo / redo 之后合并链清空（不会把下一键并进旧帧）。
+    #[test]
+    fn 撤销重做后合并链清空() {
+        let mut e = Editor::new("");
+        e.edit(0, 0, "Y"); // 旧接口：单独一帧
+        e.edit_with_merge(1, 1, "a", true); // 新组
+        e.edit_with_merge(2, 2, "b", true); // 并进 a
+        assert_eq!(e.undo.len(), 2);
+        e.undo().unwrap(); // 撤销 "ab"（含合并组）→ "Y"
+        assert_eq!(e.doc.text(), "Y");
+        e.edit_with_merge(1, 1, "c", true); // 撤销后重开一组
+        assert_eq!(e.undo.len(), 2, "撤销后不能并进更早的帧");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "Y", "撤销 c 应回到 Y，不能把 Y 一起删掉");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "");
+
+        // redo 之后同样清空
+        let mut e = Editor::new("");
+        e.edit_with_merge(0, 0, "a", true);
+        e.edit_with_merge(1, 1, "b", true);
+        e.undo().unwrap(); // ""；redo 栈有合并帧 "ab"
+        assert_eq!(e.doc.text(), "");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "ab");
+        e.edit_with_merge(2, 2, "c", true);
+        assert_eq!(e.undo.len(), 2, "redo 后新输入应单独开帧");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "ab");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "");
+    }
+
+    /// CORE-13：合并不会让撤销栈膨胀（长输入仍是一帧，不挤掉 1024 步上限）。
+    #[test]
+    fn 合并不会让撤销栈膨胀() {
+        let mut e = Editor::new("");
+        for _ in 0..10 {
+            e.edit(0, 0, "x"); // 旧语义：10 帧
+        }
+        assert_eq!(e.undo.len(), 10);
+        for pos in 10u32..2010 {
+            e.edit_with_merge(pos, pos, "a", true);
+        }
+        assert_eq!(e.doc.text().chars().count(), 2010);
+        assert_eq!(e.undo.len(), 11, "2000 次连续输入只占 1 帧（总 11 帧），上限不膨胀");
+        assert!(e.undo.len() <= UNDO_LIMIT);
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "xxxxxxxxxx", "一次撤销还原整串输入");
+        for _ in 0..10 {
+            e.undo().unwrap();
+        }
+        assert_eq!(e.doc.text(), "");
+    }
+
+    /// CORE-13：中文字符（多字节）连续输入 / Backspace 也能正确合并。
+    #[test]
+    fn 中文连续输入删除合并正确() {
+        let mut e = Editor::new("");
+        e.edit_with_merge(0, 0, "你", true);
+        e.edit_with_merge(1, 1, "好", true);
+        assert_eq!(e.doc.text(), "你好");
+        assert_eq!(e.undo.len(), 1);
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "");
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "你好");
+        e.edit_with_merge(1, 2, "", true);
+        e.edit_with_merge(0, 1, "", true);
+        assert_eq!(e.doc.text(), "");
+        assert_eq!(e.undo.len(), 2, "连续删两个中文字合并成一帧 + 之前的输入帧");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "你好", "一次撤销应还原两个中文字");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "");
     }
 
     #[test]
@@ -2386,6 +3066,72 @@ fn matches_rebuild(e: &Editor) {
         e.undo().unwrap();
         assert_eq!(e.doc.text(), "A");
         matches_rebuild(&e);
+    }
+
+    /// CORE-10：HTML 1–5 类块的结束标记在**内容行中间**被改掉后，块终点会变
+    /// （注释 `-->` → `--x>` 一路吞到文末）→ `defs` 必须重扫，不能留着幽灵脚注。
+    #[test]
+    fn HTML注释结束标记被改坏后定义要重扫() {
+        let src = "正文[^f]\n\n<!--\n注释\n-->\n[^长]用\n\n[^f]: 脚注\n";
+        let mut e = Editor::new(src);
+        assert_eq!(e.defs.footnotes.len(), 1, "前置：脚注定义应已识别");
+        let at = e.doc.byte_to_utf16(src.find("-->").unwrap()) as u32;
+        let out = e.edit(at, at + 3, "--x>");
+        assert!(out.defs_changed, "结束标记改坏 → 必须重扫定义");
+        assert!(e.defs.footnotes.is_empty(), "注释吞到文末 → 脚注定义不该还在：{:?}", e.defs.footnotes);
+        assert_eq!(e.footnote_block("f"), None, "footnote_block 不能指向 HTML 块");
+        let html = e.blocks_html(0, 1).join("");
+        assert!(!html.contains("footnote-ref"), "块 0 应退回字面：{html}");
+        assert!(html.contains("正文[^f]"), "块 0 应退回字面：{html}");
+        // 块索引与整篇重建一致
+        matches_rebuild(&e);
+        assert_eq!(
+            e.index.blocks.iter().map(|b| b.kind).collect::<Vec<_>>(),
+            vec![BlockKind::Paragraph, BlockKind::HtmlBlock]
+        );
+    }
+
+    /// CORE-10：script/style/pre/textarea、CDATA、PI、DOCTYPE 的结束标记在内容行里
+    /// 被改坏 → 块一路吞到文末 → 后面的脚注定义必须消失。
+    #[test]
+    fn HTML1至5类块结束标记被改坏后定义要重扫() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("<script>\nvar a = 1; </script>\n段落\n\n[^f]: 脚注\n\n正文[^f]\n", "</script>", "</scrip>"),
+            ("<style>\nbody { color: red; }</style>\n段落\n\n[^f]: 脚注\n\n正文[^f]\n", "</style>", "</styl>"),
+            ("<pre>\ncode</pre>\n段落\n\n[^f]: 脚注\n\n正文[^f]\n", "</pre>", "</pr>"),
+            ("<textarea>\n文本</textarea>\n段落\n\n[^f]: 脚注\n\n正文[^f]\n", "</textarea>", "</textare>"),
+            ("<![CDATA[\nfoo\n]]>\n段落\n\n[^f]: 脚注\n\n正文[^f]\n", "]]>", "]]x"),
+            ("<?php\nfoo\n?>\n段落\n\n[^f]: 脚注\n\n正文[^f]\n", "?>", "?x"),
+            ("<!DOCTYPE html\nfoo>\n段落\n\n[^f]: 脚注\n\n正文[^f]\n", "foo>", "foox"),
+        ];
+        for &(src, from, to) in cases {
+            let mut e = Editor::new(src);
+            assert_eq!(e.defs.footnotes.len(), 1, "前置：{src:?}");
+            let at = e.doc.byte_to_utf16(src[..src.rfind(from).unwrap()].len()) as u32;
+            let out = e.edit(at, at + from.len() as u32, to);
+            assert!(out.defs_changed, "{src:?} → 必须重扫定义");
+            assert!(e.defs.footnotes.is_empty(), "{src:?} → 定义应落进未闭合 HTML 块：{:?}", e.defs.footnotes);
+            matches_rebuild(&e);
+        }
+    }
+
+    /// CORE-10 反向：单行闭合的 HTML 块被改成未闭合（`<!-- x -->` → `<!-- x`），
+    /// 旧 index 里它是单行 HTML 块，行首性质没变，但终点变了 → 要重扫。
+    #[test]
+    fn 单行HTML块改成未闭合后定义要重扫() {
+        for (src, at_s, to) in [
+            ("<!-- x -->\n[^f]: 脚注\n\n正文[^f]\n", "-->", "x"),
+            ("<?php echo 1; ?>\n[^f]: 脚注\n\n正文[^f]\n", "?>", "x"),
+            ("<!DOCTYPE html>\n[^f]: 脚注\n\n正文[^f]\n", ">", "x"),
+        ] {
+            let mut e = Editor::new(src);
+            assert_eq!(e.defs.footnotes.len(), 1, "前置：{src:?}");
+            let at = e.doc.byte_to_utf16(src.find(at_s).unwrap()) as u32;
+            let out = e.edit(at, at + at_s.len() as u32, to);
+            assert!(out.defs_changed, "{src:?} → 必须重扫定义");
+            assert!(e.defs.footnotes.is_empty(), "{src:?}: {:?}", e.defs.footnotes);
+            matches_rebuild(&e);
+        }
     }
 
     #[test]

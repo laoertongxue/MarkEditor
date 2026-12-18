@@ -2,6 +2,13 @@
 //!
 //! 前端用它渲染侧边栏目录；点一条要能跳到标题 → 所以每项都带标题块的序号
 //! 和它的**全局 UTF-16 起点**（偏移口径见 `doc/model.rs`）。
+//!
+//! 纯文本直接用 comrak 的标题 AST 抽（与渲染同一真源）：`*em*` / 反引号 /
+//! 引用式链接 / 脚注引用 / 行内 HTML / 实体 / 转义都能得到**可见文字**，
+//! `snake_case` 下划线不会被误当强调吃掉，setext 的 `===` 也不会混进来。
+
+use comrak::nodes::{AstNode, NodeValue};
+use comrak::{parse_document, Arena};
 
 use crate::doc::blocks::BlockKind;
 use crate::doc::edit::Editor;
@@ -21,6 +28,20 @@ pub struct OutlineItem {
 
 /// 扫出文档里所有标题，按文档顺序返回。
 pub fn outline_doc(editor: &Editor) -> Vec<OutlineItem> {
+    // 整篇解析一次：引用式链接 / 脚注引用的编号要文档级上下文才正确。
+    let arena = Arena::new();
+    let root = parse_document(&arena, editor.doc.text(), &crate::doc::options());
+    let mut headings: Vec<(usize, String)> = Vec::new();
+    for c in root.children() {
+        let ast = c.data.borrow();
+        if let NodeValue::Heading(_) = &ast.value {
+            let line = ast.sourcepos.start.line;
+            let mut text = String::new();
+            collect_visible_text(c, &mut text);
+            headings.push((line, collapse_ws(&text)));
+        }
+    }
+
     let mut out = Vec::new();
     for (i, b) in editor.index.blocks.iter().enumerate() {
         let BlockKind::Heading(level) = b.kind else {
@@ -29,153 +50,51 @@ pub fn outline_doc(editor: &Editor) -> Vec<OutlineItem> {
         if !(1..=6).contains(&level) {
             continue;
         }
+        let text = headings
+            .iter()
+            .find(|(line, _)| *line == b.start_line)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
         out.push(OutlineItem {
             block: i as u32,
             level,
-            text: plain_text(b.source(&editor.doc)),
+            text,
             u16_start: editor.doc.byte_to_utf16(b.start_byte) as u32,
         });
     }
     out
 }
 
-/// 标题的纯文本：去掉 markdown 标记，多余的空白压成一个空格。
-fn plain_text(src: &str) -> String {
-    // 行首的 `#`（标题级别标记）
-    let s = src.trim().trim_start_matches('#').trim_start();
-    collapse_ws(&strip_marks(&strip_links(s)))
-}
-
-/// 去掉成对的行内标记（`**`、`__`、`~~`、`` ` ``、`*`、`_`），保留中间的内容。
+/// 收集一个标题节点里**可见的文字**。
 ///
-/// 没有闭合的标记当普通字符留下（`snake_case` 不会变成 `snakecase`）。
-fn strip_marks(s: &str) -> String {
-    const MARKS: [&str; 6] = ["**", "__", "~~", "`", "*", "_"];
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    loop {
-        // 最靠左的标记；同一个位置 `**` 优先于 `*`（`MARKS` 的顺序）。
-        let mut hit: Option<(usize, &str)> = None;
-        for m in MARKS {
-            if let Some(p) = rest.find(m) {
-                if hit.is_none_or(|(bp, _)| p < bp) {
-                    hit = Some((p, m));
+/// - Text / Code / Math：字面文字（实体、转义已由 comrak 解码）；
+/// - 强调 / 删除线 / 链接 / 图片：递归子节点（链接取链接文字、图片取 alt）；
+/// - 行内 HTML 标签：丢掉（只留包在里面的文字）；
+/// - 软换行 / 硬换行：一个空格；
+/// - 脚注引用：可见的上标数字（文档级编号）。
+fn collect_visible_text<'a>(node: &'a AstNode<'a>, out: &mut String) {
+    for c in node.children() {
+        let ast = c.data.borrow();
+        match &ast.value {
+            NodeValue::Text(t) => out.push_str(t),
+            NodeValue::Code(code) => out.push_str(&code.literal),
+            NodeValue::Math(m) => out.push_str(&m.literal),
+            NodeValue::HtmlInline(_) | NodeValue::HtmlBlock(_) => {}
+            NodeValue::SoftBreak | NodeValue::LineBreak => out.push(' '),
+            NodeValue::FootnoteReference(nfr) => {
+                if nfr.ix > 0 {
+                    out.push_str(&nfr.ix.to_string());
+                } else {
+                    out.push_str(&nfr.name);
                 }
-            }
-        }
-        let Some((p, mark)) = hit else {
-            out.push_str(rest);
-            return out;
-        };
-        out.push_str(&rest[..p]);
-        let after = &rest[p + mark.len()..];
-        match after.find(mark) {
-            Some(q) => {
-                out.push_str(&after[..q]); // 标记之间的内容留下
-                rest = &after[q + mark.len()..];
-            }
-            None => {
-                out.push_str(mark); // 没有闭合的标记 → 当普通字符
-                rest = after;
-            }
-        }
-    }
-}
-
-/// 把 `[文字](链接)` 换成「文字」、`![alt](url)` 换成「alt」、`<https://…>` 换成 URL。
-fn strip_links(s: &str) -> String {
-    let c: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < c.len() {
-        match c[i] {
-            '[' => {
-                if let Some((text, next)) = link_at(&c, i) {
-                    out.push_str(&text);
-                    i = next;
-                    continue;
-                }
-                out.push(c[i]);
-                i += 1;
-            }
-            '!' if c.get(i + 1) == Some(&'[') => {
-                if let Some((text, next)) = link_at(&c, i + 1) {
-                    out.push_str(&text);
-                    i = next;
-                    continue;
-                }
-                out.push(c[i]);
-                i += 1;
-            }
-            '<' => {
-                if let Some((url, next)) = autolink_at(&c, i) {
-                    out.push_str(&url);
-                    i = next;
-                    continue;
-                }
-                out.push(c[i]);
-                i += 1;
             }
             _ => {
-                out.push(c[i]);
-                i += 1;
+                drop(ast);
+                collect_visible_text(c, out);
+                continue;
             }
         }
     }
-    out
-}
-
-/// `[文字](链接)` → 文字。返回 (文字, 结束位置)。
-fn link_at(c: &[char], start: usize) -> Option<(String, usize)> {
-    // 找配对的 ']'
-    let mut depth = 0usize;
-    let mut text_end = None;
-    for (i, &ch) in c.iter().enumerate().skip(start) {
-        match ch {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    text_end = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let te = text_end?;
-    // 必须是 `](` 才算链接
-    if c.get(te + 1) != Some(&'(') {
-        return None;
-    }
-    // 找配对的 ')'
-    let mut depth = 0usize;
-    let mut j = te + 1;
-    loop {
-        match *c.get(j)? {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    let text: String = c[start + 1..te].iter().collect();
-    Some((text, j + 1))
-}
-
-/// `<https://…>` → URL（只认像 URL 的内容，别的尖括号原样留着）。
-fn autolink_at(c: &[char], start: usize) -> Option<(String, usize)> {
-    let end = c[start..].iter().position(|&ch| ch == '>')? + start;
-    let inner: String = c[start + 1..end].iter().collect();
-    if !inner.contains("://") {
-        return None;
-    }
-    Some((inner, end + 1))
 }
 
 /// 多余的空白压成一个空格（首尾的空白去掉）。
@@ -255,5 +174,58 @@ mod tests {
         let e = Editor::new("#  多  个   空格 \n");
         let items = outline_doc(&e);
         assert_eq!(items[0].text, "多 个 空格");
+    }
+
+    /// CORE-14：下划线保留；setext 不带 `===`；尾部闭合 `#` 去掉；强调/反引号不残留。
+    #[test]
+    fn 大纲纯文本保留下划线并去掉setext与标记() {
+        let cases: &[(&str, &str)] = &[
+            ("# my_file_name\n", "my_file_name"),
+            ("# a_b_c\n", "a_b_c"),
+            ("# a_b_c 与 *em*\n", "a_b_c 与 em"),
+            ("# a *em* b\n", "a em b"),
+            ("# `code_x_y` 与 a_b_c\n", "code_x_y 与 a_b_c"),
+            ("# **bold** and *em*\n", "bold and em"),
+            ("# ~~strike~~ and `code`\n", "strike and code"),
+            ("# 标题一 ##\n", "标题一"),
+            ("Setext 标题\n===\n", "Setext 标题"),
+            ("Setext 标题\n---\n", "Setext 标题"),
+            // `2*3*4` 在 CommonMark 里是强调（3 斜体）→ 可见文字是 "234"
+            ("# 2*3*4\n", "234"),
+            ("# \\*not em\\*\n", "*not em*"),
+            ("# A &copy; B\n", "A © B"),
+            ("# emoji 😀 与 a_b_c\n", "emoji 😀 与 a_b_c"),
+        ];
+        for &(src, want) in cases {
+            let e = Editor::new(src);
+            let items = outline_doc(&e);
+            assert_eq!(items.len(), 1, "{src:?} → {items:?}");
+            assert_eq!(items[0].text, want, "{src:?}");
+        }
+    }
+
+    /// CORE-14：引用式链接 / 脚注引用 / 行内 HTML 按可见文字进大纲。
+    #[test]
+    fn 大纲纯文本取链接脚注HTML的可见文字() {
+        let cases: &[(&str, &str)] = &[
+            ("# [文字][doc]\n\n[doc]: https://x\n", "文字"),
+            ("# 标题[^1]\n\n[^1]: 脚注\n", "标题1"),
+            ("# <span>HTML</span> 标题\n", "HTML 标题"),
+            (
+                "# a_b_c 与 *em* 与 `code_x_y` 与 [文字][doc] 与 <span>HTML</span>\n\n[doc]: https://x\n",
+                "a_b_c 与 em 与 code_x_y 与 文字 与 HTML",
+            ),
+        ];
+        for &(src, want) in cases {
+            let e = Editor::new(src);
+            let items = outline_doc(&e);
+            assert_eq!(items.len(), 1, "{src:?} → {items:?}");
+            assert_eq!(items[0].text, want, "{src:?}");
+            assert!(
+                !items[0].text.contains(['*', '`', '<', '>', '^']),
+                "残留 markdown 标记：{:?}",
+                items[0].text
+            );
+        }
     }
 }

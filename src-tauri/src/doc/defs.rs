@@ -15,6 +15,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use comrak::nodes::NodeValue;
+use comrak::{parse_document, Arena};
+
+use super::blocks::BlockKind;
 use super::model::Document;
 
 /// 一个脚注定义（`[^label]: 内容`）。
@@ -66,9 +70,30 @@ pub(crate) fn parse_def_line(body: &str) -> Option<(&str, bool, &str)> {
     let rest = body.strip_prefix('[')?;
     let is_footnote = rest.starts_with('^');
     let rest = if is_footnote { &rest[1..] } else { rest };
-    let end = rest.find(']')?;
-    let label = &rest[..end];
-    let after = rest[end + 1..].strip_prefix(':')?;
+    // 标签：反斜杠转义下一个标点（`[a\]]: url`），未转义的 `[` 不合法（CommonMark）。
+    let b = rest.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 1;
+                if i < b.len() && b[i].is_ascii_punctuation() {
+                    i += 1;
+                }
+            }
+            b']' => break,
+            b'[' => return None,
+            _ => i += 1,
+        }
+        if i > 1000 {
+            return None;
+        }
+    }
+    if i >= b.len() || b[i] != b']' {
+        return None;
+    }
+    let label = &rest[..i];
+    let after = rest[i + 1..].strip_prefix(':')?;
     Some((label, is_footnote, after))
 }
 
@@ -130,7 +155,7 @@ pub(crate) enum LineKind {
 /// 这一行是不是**块起始**（标题 / 围栏 / 分隔线 / HTML / 表格 / setext 下划线）。
 ///
 /// 这些行会**结束**一个段落 → 下一行重新开块 → 下一行可以是定义。
-fn starts_block(content: &str) -> bool {
+fn starts_block(content: &str, can_interrupt: bool) -> bool {
     // ATX 标题：`#`… 后跟空白或行尾
     if let Some(rest) = content.strip_prefix('#') {
         if rest.is_empty() || rest.starts_with([' ', '\t']) {
@@ -154,17 +179,15 @@ fn starts_block(content: &str) -> bool {
     if !content.is_empty() && content.chars().all(|ch| ch == '=') {
         return true;
     }
-    // HTML 块
-    if let Some(rest) = content.strip_prefix('<') {
-        if matches!(
-            rest.chars().next(),
-            Some('a'..='z' | 'A'..='Z' | '!' | '?' | '/')
-        ) {
-            return true;
-        }
+    // HTML 块：必须走和扫描器同一套精确判据（CORE-06）。
+    // 以前把 `<` + 字母一律当块起始 → `<del>text` / `<span>text` 被当成 HTML 块，
+    // 下一行普通段落里的 `[a]: url` 就被误认成定义、渲染成链接。
+    if html_block_start(content, can_interrupt).is_some() {
+        return true;
     }
-    // 表格行
-    content.starts_with('|')
+    // 表格行**不算**块起始：`| hello` 是段落；真表格由 scan 的 table 状态处理
+    // （下一行是分隔行才算）。
+    false
 }
 
 /// 会**吃掉后续行**的"原样块"（代码块 / HTML 块）的起始性质。
@@ -187,6 +210,16 @@ pub(crate) enum Verbatim {
     Html(String),
     /// 缩进代码块（缩进 ≥ 4 列）→ 吃到空行为止。
     IndentedCode,
+    /// `$$` 数学块（单独一行的 `$$` 开、单独一行的 `$$` 闭）→ 吃到闭合行为止。
+    Math,
+}
+
+/// 单独一行的 `$$`（CommonMark 扩展的数学块围栏；`$$a$$` 是行内公式，不算）。
+fn is_math_fence(content: &str) -> bool {
+    let Some(rest) = content.strip_prefix("$$") else {
+        return false;
+    };
+    !rest.starts_with('$') && rest.chars().all(|c| c == ' ' || c == '\t')
 }
 
 /// 这一行开的"原样块"是什么（不开则 `None`）。
@@ -198,6 +231,9 @@ pub(crate) fn verbatim_kind(line: &str) -> Option<Verbatim> {
         return Some(Verbatim::IndentedCode);
     }
     let content = line.trim_start().trim_end_matches(['\r', '\n']);
+    if is_math_fence(content) {
+        return Some(Verbatim::Math);
+    }
     if let Some((c, n)) = fence_open_of(content) {
         // 围栏后面还有非空白 → 只能是开围栏（带 info string），不能当闭合围栏。
         let has_info = !content[n..].trim().is_empty();
@@ -472,12 +508,23 @@ fn table_breaker(line: &str) -> bool {
         return true;
     }
     let c = line.trim_start().trim_end_matches(['\r', '\n']);
+    // 脚注定义能打断表格（comrak：表格遇到 `[^label]:` 就结束，脚注定义另起块）。
+    // 链接定义不能打断表格（会被当表格行吞掉）。
+    if let Some((label, true, _)) = parse_def_line(c) {
+        if footnote_label_ok(label) {
+            return true;
+        }
+    }
     // ATX 标题 / 分隔线 / setext 下划线都走 starts_block；再补容器与围栏、
     // HTML。`|` 开头的行（表格行）不算。
     if c.starts_with('|') {
         return false;
     }
-    starts_block(c) || starts_container(c) || fence_open_of(c).is_some() || {
+    starts_block(c, true)
+        || starts_container(c)
+        || fence_open_of(c).is_some()
+        || is_math_fence(c)
+        || {
         // HTML 块开头（表格行不可能以 `<` 开头）
         c.starts_with('<') && html_block_start(c, true).is_some()
     }
@@ -551,7 +598,12 @@ pub(crate) fn line_kind(line: &str) -> LineKind {
     if content.trim().is_empty() {
         return LineKind::Block;
     }
-    if starts_block(content) {
+    // 缩进 ≥ 4 列：缩进代码块 / 段落缩进续行 —— 不是容器起始。
+    // 以前先看 starts_container，把 `    - item` 当成列表（CORE-07）。
+    if indent_cols(line) >= 4 {
+        return LineKind::Block;
+    }
+    if starts_block(content, true) {
         return LineKind::Block;
     }
     if starts_container(content) {
@@ -560,76 +612,175 @@ pub(crate) fn line_kind(line: &str) -> LineKind {
     if parse_def_line(content).is_some() {
         return LineKind::Block;
     }
-    if indent_cols(line) >= 4 {
-        // 缩进代码块 → 它是一个块，段落没开着。
-        return LineKind::Block;
-    }
     LineKind::Para
 }
 
-/// 这一行是不是 comrak 意义上的「链接引用定义」？
+/// 解析 `]:` 之后的目标 + 可选标题（可跨行）。
 ///
-/// 口径对齐 comrak 1.1.0（CommonMark 0.30）：
-/// `[标签]: 目标` —— 目标是一串**不含空白**的字符（或 `<…>`），
-/// 目标之后只能跟空白 + 可选的标题（`"…"` / `'…'` / `(…)`），然后行结束。
-///
-/// **判错的后果很重**：认成定义 → 它既在段落里、又单独成块 → **块区间重叠**
-/// → `blocks_around` 挑错块 → 窗口重索引把索引写坏 → 编辑直接崩
-/// （CI 上真炸过：`attempt to subtract with overflow`）。
-fn is_link_ref_def(label: &str, after: &str) -> bool {
-    if !label_ok(label) {
-        return false;
-    }
-    let rest = after.trim_start_matches([' ', '\t']);
-    // 目标：`<…>` 或一串不含空白的字符（括号要配平，反斜杠转义下一个字符）
-    // `<…>` 里的目标**允许为空**（`[a]: <>` 是合法定义，CommonMark 0.30）→
-    // 要记住是不是尖括号形式。
-    let (dest, tail, angled) = if let Some(r) = rest.strip_prefix('<') {
-        match r.find('>') {
-            Some(i) if !r[..i].contains('<') => (&r[..i], &r[i + 1..], true),
-            _ => return false,
+/// `after` 是首行冒号后的内容；`rest` 是后续行原文（含换行，末尾保证有换行）。
+/// 返回定义结束位置（相对 `after` 起点的字节偏移；指向结束行的行尾换行）。
+/// 口径对齐 comrak 1.1.0 的 `parse_reference_inline`。
+fn scan_ref_def_tail(after: &str, rest: &str) -> Option<usize> {
+    let mut s = String::with_capacity(after.len() + 1 + rest.len());
+    s.push_str(after);
+    s.push('\n');
+    s.push_str(rest);
+    let b = s.as_bytes();
+    let mut pos = 0usize;
+    let skip_spaces = |pos: &mut usize| {
+        while *pos < b.len() && (b[*pos] == b' ' || b[*pos] == b'\t') {
+            *pos += 1;
         }
-    } else {
-        let b = rest.as_bytes();
-        let mut i = 0usize;
-        let mut depth = 0i32;
+    };
+    skip_spaces(&mut pos);
+    // 目标可以写在下一行（`[doc]:` 换行后跟 URL；列数不限）
+    if pos < b.len() && b[pos] == b'\n' {
+        pos += 1;
+        skip_spaces(&mut pos);
+    }
+    // 目标：`<…>` 或裸目标（括号配平，反斜杠转义标点）
+    if pos < b.len() && b[pos] == b'<' {
+        let mut i = pos + 1;
+        let mut closed = false;
         while i < b.len() {
             match b[i] {
-                b' ' | b'\t' => break,
-                // 反斜杠只能转义**标点**（CommonMark）→ 转义空格不合法
-                // （comrak 的 `manual_scan_link_url_2` 只认 `ispunct`）。
-                b'\\' if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() => i += 1,
-                b'(' => depth += 1,
+                b'>' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                b'\\' => i += 2,
+                b'<' | b'\n' => return None,
+                _ => i += 1,
+            }
+        }
+        if !closed {
+            return None;
+        }
+        pos = i.min(b.len());
+    } else {
+        let start = pos;
+        let mut depth = 0i32;
+        while pos < b.len() {
+            match b[pos] {
+                b'\\' if pos + 1 < b.len() && b[pos + 1].is_ascii_punctuation() => pos += 2,
+                b'(' => {
+                    depth += 1;
+                    pos += 1;
+                    if depth > 32 {
+                        return None;
+                    }
+                }
                 b')' => {
                     if depth == 0 {
                         break;
                     }
                     depth -= 1;
+                    pos += 1;
                 }
-                _ => {}
+                b' ' | b'\t' | b'\n' | b'\r' => break,
+                c if c.is_ascii_control() && c != 0 => break,
+                _ => pos += 1,
             }
-            i += 1;
         }
-        (&rest[..i], &rest[i..], false)
-    };
-    if dest.is_empty() && !angled {
-        return false;
+        if pos == start || depth != 0 {
+            return None;
+        }
     }
-    // 目标之后：空白 + 可选标题，然后行结束
-    let tail = tail.trim_start_matches([' ', '\t']);
-    if tail.is_empty() {
-        return true;
+    // 目标与标题之间必须有空白分隔（可以换一行）；标题可选
+    let beforetitle = pos;
+    skip_spaces(&mut pos);
+    let mut had_sep = pos != beforetitle;
+    if pos < b.len() && b[pos] == b'\n' {
+        pos += 1;
+        skip_spaces(&mut pos);
+        had_sep = true;
     }
-    let close = match tail.as_bytes()[0] {
+    let mut title_end = None;
+    if had_sep && pos < b.len() {
+        if let Some(len) = scan_link_title(&b[pos..]) {
+            title_end = Some(pos + len);
+        }
+    }
+    if let Some(end) = title_end {
+        pos = end;
+        skip_spaces(&mut pos);
+        if pos < b.len() && b[pos] != b'\n' {
+            return None;
+        }
+    } else {
+        // 没有标题（或标题不合法）→ 从目标末尾重新看：后面只能有空白到行尾
+        pos = beforetitle;
+        skip_spaces(&mut pos);
+        if pos < b.len() && b[pos] != b'\n' {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+/// 链接标题：`"…"` / `'…'` / `(…)`，可跨行（不能有空行），反斜杠转义标点。
+fn scan_link_title(b: &[u8]) -> Option<usize> {
+    let open = *b.first()?;
+    let close = match open {
         b'"' => b'"',
         b'\'' => b'\'',
         b'(' => b')',
-        _ => return false,
+        _ => return None,
     };
-    match tail[1..].find(close as char) {
-        Some(i) => tail[i + 2..].trim().is_empty(),
-        None => false,
+    let mut i = 1usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' && i + 1 < b.len() && b[i + 1].is_ascii_punctuation() {
+            i += 2;
+            continue;
+        }
+        if c == close {
+            return Some(i + 1);
+        }
+        // 括号标题里不能再有未转义的 `(`（comrak 同样拒绝 `(a(b)c)`）
+        if open == b'(' && c == b'(' {
+            return None;
+        }
+        if c == b'\n' {
+            // 标题不能跨空行
+            let mut j = i + 1;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\r') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'\n' {
+                return None;
+            }
+        }
+        i += 1;
     }
+    None
+}
+
+/// 单行链接引用定义（容器内的候选；续行暂不支持）。
+fn is_link_ref_def_single(label: &str, after: &str) -> bool {
+    if !label_ok(label) {
+        return false;
+    }
+    scan_ref_def_tail(after, "\n").is_some_and(|pos| pos == after.len())
+}
+
+/// 当前行之后到空行为止的行原文（最多 64 行；保证末尾有换行）。
+fn following_nonblank(lines: &[&str], li: usize) -> String {
+    let mut rest = String::new();
+    let mut k = 0usize;
+    while li + 1 + k < lines.len() && k < 64 {
+        let nxt = lines[li + 1 + k];
+        if nxt.trim().is_empty() {
+            break;
+        }
+        rest.push_str(nxt);
+        k += 1;
+    }
+    if !rest.ends_with('\n') {
+        rest.push('\n');
+    }
+    rest
 }
 
 /// 扫出文档里所有**定义行**。
@@ -638,20 +789,36 @@ fn is_link_ref_def(label: &str, after: &str) -> bool {
 /// （CommonMark：链接引用定义不能打断段落）——认成定义会让它既在段落里、
 /// 又单独成块 → **块区间重叠** → 编辑偏移就废了。
 ///
-/// 跟 comrak 1.1.0 对齐的四条（架构文档 3.11.1）：
-/// 1. 链接引用定义只在**段落开头**成立 → 上一行必须是"块起始"那一类
-///    （空行 / 标题 / 围栏 / 分隔线 / HTML / 表格 / 另一个定义）；
-///    上一行是普通文字（段落续行），或者是引用块 / 列表项
-///    （容器里的段落会**懒续行**吃掉下一行）→ 都不是定义。
-/// 2. 脚注定义**能打断段落**（comrak 的脚注扩展在 `open_new_blocks` 里
-///    先于段落续行判定）→ 不看上一行。
-/// 3. 缩进按**列**算（制表符推进到 4 的倍数）→ `\t[a]: url` 是缩进代码块。
-/// 4. `<…>` 形式的目标允许为空（`[a]: <>` 是合法定义）。
-///
-/// 脚注定义的内容延续到空行 / 下一个脚注定义 / 块起始为止
-/// → 那些续行不是块起始，也不算定义。
+/// 跟 comrak 1.1.0 对齐（CORE-05/06/07/08）：
+/// 1. 链接引用定义只在**段落开头**成立；上一行是普通文字 / 容器 → 不是定义。
+/// 2. 脚注定义**能打断段落** → 不看上一行；但在表格里要先把表格打断。
+/// 3. 缩进按**列**算；缩进 ≥ 4 列的行本身是缩进代码块 / 段落续行，
+///    不能当列表 / 引用容器（否则后面的定义被误判成容器续行而漏掉）。
+/// 4. 链接定义支持多行目标 / 多行标题 / 转义标签 / 转义引号；定义范围
+///    盖住它的续行（否则续行从块索引里消失）。
+/// 5. front matter 里的行不算定义。
 pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
     let mut out = Vec::new();
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut line_off: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut acc = 0usize;
+    for l in &lines {
+        line_off.push(acc);
+        acc += l.len();
+    }
+    // front matter：文首 `---` 到闭合 `---` 之间是原样块，不算定义。
+    let mut fm_end: Option<usize> = None;
+    if lines
+        .first()
+        .is_some_and(|l| l.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']).trim_end() == "---")
+    {
+        for (j, l) in lines.iter().enumerate().skip(1) {
+            if l.trim_end_matches(['\r', '\n']).trim_end() == "---" {
+                fm_end = Some(j);
+                break;
+            }
+        }
+    }
     // 上一行留下的"块起始性质"——决定这一行能不能是定义。
     let mut prev = LineKind::Block;
     // 围栏代码块：里面的行全是代码，不是定义
@@ -662,17 +829,26 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
     let mut html: Option<HtmlEnd> = None;
     // 表格：comrak 的表格会把**空行之前的所有行**都当成表格行
     // （连不含 `|` 的行、连 `[a]: url` 这种定义行都吞）→ 里面的行一律是 Block、
-    // 也不能开围栏 / 认定义。不认表格 → 表格后面的缩进代码块后面的定义行会被漏认
-    // （fuzz 真炸过：seed=478 step=6）。
+    // 也不能开围栏 / 认定义。脚注定义能打断表格（`table_breaker`）。
     let mut table = false;
-    let mut byte = 0usize;
-    let mut lines = text.split_inclusive('\n').peekable();
+    // 数学块（`$$` 单独成行）里是公式内容：不是定义，也不能开围栏 / 表格。
+    let mut math = false;
+    let mut li = 0usize;
 
-    while let Some(line) = lines.next() {
+    while li < lines.len() {
+        let line = lines[li];
+        let byte = line_off[li];
         let body = line.trim_start();
         let indent = line.len() - body.len();
         let cols = indent_cols(line);
         let content = body.trim_end_matches(['\r', '\n']);
+
+        // front matter 里 → 不是定义，也不能开围栏 / 表格。
+        if fm_end.is_some_and(|end| li <= end) {
+            prev = LineKind::Block;
+            li += 1;
+            continue;
+        }
 
         if content.trim().is_empty() {
             // 空行结束 type 6/7 的 HTML 块与表格。
@@ -681,7 +857,7 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
             }
             table = false;
             prev = LineKind::Block;
-            byte += line.len();
+            li += 1;
             continue;
         }
 
@@ -691,33 +867,43 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
                 html = None;
             }
             prev = LineKind::Block;
-            byte += line.len();
+            li += 1;
             continue;
         }
 
         // 表格里面 → 表格行（不能是定义、不能开围栏）；
-        // 但遇到"另一个块级结构"（标题 / 分隔线 / 围栏 / 列表 / 引用 / HTML）
-        // 表格就结束 → 那一行要按正常逻辑处理。
+        // 但遇到"另一个块级结构"（标题 / 分隔线 / 围栏 / 列表 / 引用 / HTML /
+        // 脚注定义）表格就结束 → 那一行要按正常逻辑处理。
         if table {
             if table_breaker(line) {
                 table = false;
             } else {
                 prev = LineKind::Block;
-                byte += line.len();
+                li += 1;
                 continue;
             }
         }
         // 表格开头：这一行有 `|`，下一行是分隔行。
         if content.contains('|') && cols <= 3 {
             let next_is_delim = lines
-                .peek()
+                .get(li + 1)
                 .is_some_and(|n| is_table_delimiter(n.trim_end_matches(['\r', '\n'])));
             if next_is_delim {
                 table = true;
                 prev = LineKind::Block;
-                byte += line.len();
+                li += 1;
                 continue;
             }
+        }
+
+        // 数学块里面 → 公式内容，不是定义。
+        if math {
+            if is_math_fence(content) {
+                math = false;
+            }
+            prev = LineKind::Block;
+            li += 1;
+            continue;
         }
 
         // 围栏代码块里面 → 全是代码，不是定义。
@@ -728,105 +914,107 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
                 }
             }
             prev = LineKind::Block;
-            byte += line.len();
+            li += 1;
             continue;
         }
 
         // 这一行是不是定义？
-        let mut def: Option<(bool, &str, &str)> = None;
         if cols <= 3 {
             if let Some((label, is_footnote, after)) = parse_def_line(content) {
+                let after_s = &content[content.len() - after.len()..];
                 if is_footnote && !footnote_label_ok(label) {
                     // 含空白的 `[^a b]:` 不是脚注定义；comrak 会把它当普通链接
                     // 引用定义（标签含 `^`）→ 按链接定义收，定义行才不会从块里消失。
                     let link_label = &content[1..2 + label.len()];
-                    if prev == LineKind::Block && is_link_ref_def(link_label, after) {
-                        def = Some((false, link_label, after));
+                    if prev == LineKind::Block && is_link_ref_def_single(link_label, after) {
+                        let start = byte + indent;
+                        let end = start + content.len();
+                        out.push(DefLine {
+                            label: link_label,
+                            is_footnote: false,
+                            start,
+                            end,
+                            after: after_s,
+                        });
+                        prev = LineKind::Block;
+                        li += 1;
+                        continue;
                     }
-                } else {
-                    let ok = if is_footnote {
-                        // 脚注定义能打断段落 → 不看上一行。
-                        true
-                    } else {
-                        // 链接引用定义不能打断段落 → 上一行必须是"块起始"那一类。
-                        prev == LineKind::Block && is_link_ref_def(label, after)
-                    };
-                    if ok {
-                        def = Some((is_footnote, label, after));
-                    }
-                }
-            }
-        }
-
-        if let Some((is_footnote, label, after)) = def {
-            let start = byte + indent;
-            let mut end = start + content.len();
-            byte += line.len();
-            if is_footnote {
-                // 脚注内容：首行 + 懒续行 + 缩进块。
-                // 结束点：空行 / 下一个脚注定义 / 块起始（标题、列表、引用、围栏）。
-                //
-                // **链接定义行不是结束点**：CommonMark 里链接引用定义不能打断段落
-                // → 它是脚注段落的**懒续行**，属于脚注，不单独成块。
-                // （写成续行会让脚注内容变成「空洞」→ 窗口左端落进空洞
-                //   → 单独解析那段会多出一个段落 → 块索引跟整篇重建对不上。）
-                while let Some(next) = lines.peek() {
-                    let nb = next.trim_start();
-                    let ncontent = nb.trim_end_matches(['\r', '\n']);
-                    if ncontent.trim().is_empty() {
-                        break;
-                    }
-                    if indent_cols(next) <= 3 {
-                        // 下一个脚注定义 → 结束当前脚注（它自己成一个定义）
-                        if let Some((label, true, _)) = parse_def_line(ncontent) {
-                            // 标签含空白的不算脚注定义（comrak 也不会在那里断开）
-                            if !label.is_empty()
-                                && !label.chars().any(char::is_whitespace)
-                            {
+                } else if is_footnote {
+                    // 脚注定义的内容延续到空行 / 下一个脚注定义 / 块起始为止。
+                    let start = byte + indent;
+                    let mut end = start + content.len();
+                    li += 1;
+                    while li < lines.len() {
+                        let next = lines[li];
+                        let nb = next.trim_start();
+                        let ncontent = nb.trim_end_matches(['\r', '\n']);
+                        if ncontent.trim().is_empty() {
+                            break;
+                        }
+                        if indent_cols(next) <= 3 {
+                            // 下一个合法脚注定义 → 结束当前脚注（它自己成一个定义）
+                            if let Some((l2, true, _)) = parse_def_line(ncontent) {
+                                if !l2.is_empty() && footnote_label_ok(l2) {
+                                    break;
+                                }
+                            }
+                            // 块起始（标题 / 列表 / 引用 / 围栏 / 分隔线 / HTML / 表格）
+                            if starts_block(ncontent, true) || starts_container(ncontent) {
                                 break;
                             }
                         }
-                        // 块起始（标题 / 列表 / 引用 / 围栏 / 分隔线 / HTML / 表格）
-                        // → 结束当前脚注
-                        if starts_block(ncontent) || starts_container(ncontent) {
-                            break;
-                        }
+                        end += next.len();
+                        li += 1;
                     }
-                    end += next.len();
-                    byte += next.len();
-                    lines.next();
+                    prev = LineKind::Block;
+                    out.push(DefLine {
+                        label,
+                        is_footnote: true,
+                        start,
+                        end,
+                        after: after_s,
+                    });
+                    continue;
+                } else if prev == LineKind::Block && label_ok(label) {
+                    // 链接引用定义：目标 / 标题可以跨行（CORE-05）。
+                    let rest = following_nonblank(&lines, li);
+                    if let Some(pos) = scan_ref_def_tail(after, &rest) {
+                        let consumed = pos - after.len();
+                        let extra = rest[..consumed.min(rest.len())]
+                            .matches('\n')
+                            .count();
+                        let start = byte + indent;
+                        let end = start + content.len() + consumed;
+                        out.push(DefLine {
+                            label,
+                            is_footnote: false,
+                            start,
+                            end,
+                            after: after_s,
+                        });
+                        prev = LineKind::Block;
+                        li += 1 + extra;
+                        continue;
+                    }
                 }
             }
-            prev = LineKind::Block;
-            out.push(DefLine {
-                label,
-                is_footnote,
-                start,
-                end,
-                after,
-            });
-            continue;
         }
 
         // 不是定义 → 这一行是什么（决定下一行能不能是定义）。
-        // type 7 的 HTML 块不能打断段落 → 先记住上一行是不是段落。
         let can_interrupt = prev != LineKind::Para;
-        prev = if starts_block(content) {
+        prev = if cols >= 4 {
+            // 缩进 ≥ 4 列：段落还开着 → 缩进续行（prev 不变）；
+            // 否则是缩进代码块 → 段落断了（Block）。
+            if prev == LineKind::Para {
+                prev
+            } else {
+                LineKind::Block
+            }
+        } else if starts_block(content, can_interrupt) {
             LineKind::Block
         } else if starts_container(content) {
             LineKind::Container
-        } else if cols >= 4 {
-            // 缩进 ≥ 4 列：这行要么是**缩进代码块**（段落没开着）→ 段落断了；
-            // 要么是**段落的缩进续行**（段落还开着）→ 段落没断。
-            //
-            // 两种情况下"下一行能不能是定义"的答案**一样**：段落还开着 → 不能；
-            // 缩进代码块 → 下一行开新段落，那行自己仍要靠 `prev` 判 → 还是 Block。
-            // → `prev` 不变。
-            //
-            // ⚠️ 之前这里无条件写成 Block → 把"段落的缩进续行"当成了缩进代码块
-            // → 段落明明还开着，下一行却被认成定义（CI 上真炸过：
-            // 增量 (Paragraph,39,45) / 重建多出一个 (RefDef,44,44) 压在它上面）。
-            prev
         } else {
             LineKind::Para
         };
@@ -835,6 +1023,8 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
         if cols <= 3 {
             if let Some((c, n)) = fence_open_of(content) {
                 fence = Some((c, n));
+            } else if is_math_fence(content) {
+                math = true;
             } else if let Some(end) = html_block_start(content, can_interrupt) {
                 // 起始行自己就可能满足结束条件（`<!-- x -->` / `<!DOCTYPE html>`）。
                 if !html_ends(content, &end) {
@@ -842,7 +1032,7 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
                 }
             }
         }
-        byte += line.len();
+        li += 1;
     }
     out
 }
@@ -853,6 +1043,7 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
 /// 少算一个 → 那个链接就解析不出来（引用会退化成字面文本）。
 ///
 /// 折叠式 `[文字][]` 的标签就是"文字" → 靠"所有 `[...]` 都算"这条规则天然覆盖。
+/// 配对 `]` 时跳过反斜杠转义并允许嵌套方括号（`[a\]]` / `[![alt](img)][doc]`）。
 pub fn used_labels(src: &str) -> UsedDefs {
     let mut out = UsedDefs::default();
     let b = src.as_bytes();
@@ -862,10 +1053,29 @@ pub fn used_labels(src: &str) -> UsedDefs {
             i += 1;
             continue;
         }
-        let Some(close) = b[i + 1..].iter().position(|&c| c == b']') else {
-            break;
-        };
-        let inner = &src[i + 1..i + 1 + close];
+        let mut depth = 1usize;
+        let mut j = i + 1;
+        let mut close = None;
+        while j < b.len() {
+            match b[j] {
+                b'\\' if j + 1 < b.len() && b[j + 1].is_ascii_punctuation() => j += 2,
+                b'[' => {
+                    depth += 1;
+                    j += 1;
+                }
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+        let Some(close) = close else { break };
+        let inner = &src[i + 1..close];
         if let Some(name) = inner.strip_prefix('^') {
             if !name.is_empty() {
                 out.footnotes.push(name.to_lowercase());
@@ -875,9 +1085,139 @@ pub fn used_labels(src: &str) -> UsedDefs {
         if !inner.is_empty() {
             out.refs.push(inner.to_lowercase());
         }
-        i = i + 1 + close + 1;
+        i = close + 1;
     }
     out
+}
+
+/// 去掉一行前面的容器标记（`>` / 列表项 / 有序列表）与缩进。
+/// 返回 `(剩余内容, 消耗的字节数)`。
+pub(crate) fn strip_container_prefix(line: &str) -> (&str, usize) {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b'>' {
+            i += 1;
+            if i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(b[i], b'-' | b'+' | b'*')
+            && i + 1 < b.len()
+            && matches!(b[i + 1], b' ' | b'\t')
+        {
+            i += 2;
+            while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && j - i < 9 && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > i
+            && j < b.len()
+            && matches!(b[j], b'.' | b')')
+            && j + 1 < b.len()
+            && matches!(b[j + 1], b' ' | b'\t')
+        {
+            i = j + 2;
+            while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    (&line[i..], i)
+}
+
+/// 从容器块（List / Quote）里收集单行链接定义候选（`- [a]: url` / `> [a]: url`）。
+/// 真假由调用方的 `ref_def_ok` 再用 comrak 重解析校验。
+fn collect_container_ref_defs(text: &str, block: &super::blocks::Block, out: &mut Vec<(String, usize, usize)>) {
+    let mut off = block.start_byte;
+    for line in text[block.start_byte..block.end_byte].split_inclusive('\n') {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        let (rest, consumed) = strip_container_prefix(raw);
+        if rest.starts_with('[') {
+            if let Some((label, is_footnote, after)) = parse_def_line(rest) {
+                let (label, is_footnote) = if is_footnote && !footnote_label_ok(label) {
+                    // `[^a b]:` → 链接定义（标签带 `^`），与 scan_def_lines 同口径
+                    (&rest[1..2 + label.len()], false)
+                } else {
+                    (label, is_footnote)
+                };
+                if !is_footnote
+                    && label_ok(label)
+                    && is_link_ref_def_single(label, after)
+                {
+                    out.push((label.to_string(), off + consumed, off + raw.len()));
+                }
+            }
+        }
+        off += line.len();
+    }
+}
+
+/// 容器里的定义：用 comrak 重解析**这个容器块**，看候选行是不是还被
+/// 段落 / 标题盖着（盖着 = comrak 没把它当定义消费，例如 `- text` 后接 `[a]: url`）。
+fn container_def_ok(text: &str, block: &super::blocks::Block, start: usize, end: usize) -> bool {
+    let snippet = &text[block.start_byte..block.end_byte];
+    let rel_start = start.saturating_sub(block.start_byte);
+    let rel_end = end.saturating_sub(block.start_byte);
+    if rel_start >= snippet.len() || rel_end > snippet.len() || rel_start >= rel_end {
+        return false;
+    }
+    let start_line = snippet[..rel_start].matches('\n').count() + 1;
+    let end_line = snippet[..rel_end].matches('\n').count() + 1;
+    let arena = Arena::new();
+    let root = parse_document(&arena, snippet, &super::options());
+    fn covered<'a>(node: &'a comrak::nodes::AstNode<'a>, sl: usize, el: usize) -> bool {
+        for c in node.children() {
+            let d = c.data.borrow();
+            let sp = d.sourcepos;
+            let hit = matches!(d.value, NodeValue::Paragraph | NodeValue::Heading(_))
+                && sp.start.line <= el
+                && sp.end.line >= sl;
+            if hit || covered(c, sl, el) {
+                return true;
+            }
+        }
+        false
+    }
+    !covered(root, start_line, end_line)
+}
+
+/// 候选定义是不是 comrak 真正消费的定义。
+///
+/// - 没有被任何顶层块盖住 → 被 comrak 吃掉 = 顶层链接定义（CORE-05）。
+/// - 落在列表 / 引用容器里 → 容器内定义（comrak 认）→ 校验候选行确实被消费（CORE-07）。
+/// - 落在段落 / 标题 / 代码 / HTML / 表格等顶层块里 → 是普通内容，不能当定义（CORE-06）。
+fn ref_def_ok(text: &str, blocks: &[super::blocks::Block], start: usize, end: usize) -> bool {
+    let overlapping: Vec<&super::blocks::Block> = blocks
+        .iter()
+        .filter(|b| b.start_byte < end && b.end_byte > start)
+        .collect();
+    if overlapping.is_empty() {
+        return true;
+    }
+    if overlapping
+        .iter()
+        .any(|b| !matches!(b.kind, BlockKind::List | BlockKind::Quote))
+    {
+        return false;
+    }
+    overlapping
+        .iter()
+        .all(|b| container_def_ok(text, b, start, end))
 }
 
 impl DocDefs {
@@ -887,51 +1227,51 @@ impl DocDefs {
     /// （没有定义的引用会退化成字面文本，不参与编号）。
     pub fn scan(text: &str) -> DocDefs {
         let mut defs = DocDefs::default();
-        // 定义行用**同一个扫描器**（块索引也用它 → 两边永远一致）。
-        let found = scan_def_lines(text);
-
-        // 脚注引用顺序：整篇扫一遍，跳过定义行自己的 `[^label]:`
-        // （comrak 也是这么算的：定义行不算引用）。
-        let def_starts: HashSet<usize> = found
-            .iter()
-            .filter(|d| d.is_footnote)
-            .map(|d| d.start)
-            .collect();
-        let mut order: Vec<String> = Vec::new();
-        let mut i = 0usize;
-        while let Some(p) = text[i..].find("[^") {
-            let at = i + p;
-            let rest = &text[at + 2..];
-            let Some(end) = rest.find(']') else { break };
-            if !def_starts.contains(&at) {
-                order.push(rest[..end].to_string());
+        let info = super::blocks::ast_info(text);
+        // 脚注定义：comrak AST 的真相（FM / HTML / 代码里的 `[^f]:` 不算；
+        // 容器里的脚注定义也算）。
+        for f in &info.footnotes {
+            // comrak 的脚注标签扫描器只排 ASCII 空格/tab/换行（全角空格 / NBSP
+            // 会被它归一成空格并当脚注）；CORE-08 的既有口径是所有空白都拒绝。
+            if !footnote_label_ok(&f.label) {
+                continue;
             }
-            i = at + 2 + end + 1;
-        }
-
-        for d in &found {
-            let key = d.label.to_lowercase();
-            if d.is_footnote {
-                if !defs.fn_index.contains_key(&key) {
-                    defs.fn_index.insert(key, defs.footnotes.len());
-                    defs.footnotes.push(FootnoteDef {
-                        label: d.label.to_string(),
-                        ix: 0,
-                        start: d.start,
-                        end: d.end,
-                    });
-                }
-            } else if !defs.ref_index.contains_key(&key) {
-                defs.ref_index.insert(key, defs.refs.len());
-                defs.refs.push(RefDef {
-                    label: d.label.to_string(),
-                    start: d.start,
-                    end: d.end,
+            let key = f.label.to_lowercase();
+            if !defs.fn_index.contains_key(&key) {
+                defs.fn_index.insert(key, defs.footnotes.len());
+                defs.footnotes.push(FootnoteDef {
+                    label: f.label.clone(),
+                    ix: 0,
+                    start: f.start,
+                    end: f.end,
                 });
             }
         }
-
-        defs.assign_ix(&order);
+        // 引用式链接定义：行扫描（支持多行 / 转义）+ 容器内候选，
+        // 再拿 comrak 的块覆盖与容器重解析校验（CORE-05/06/07）。
+        let mut cands: Vec<(String, usize, usize)> = scan_def_lines(text)
+            .into_iter()
+            .filter(|d| !d.is_footnote && d.start < d.end)
+            .map(|d| (d.label.to_string(), d.start, d.end))
+            .collect();
+        for b in &info.blocks {
+            if matches!(b.kind, BlockKind::List | BlockKind::Quote) {
+                collect_container_ref_defs(text, b, &mut cands);
+            }
+        }
+        cands.sort_by_key(|c| c.1);
+        for (label, start, end) in cands {
+            if !ref_def_ok(text, &info.blocks, start, end) {
+                continue;
+            }
+            let key = label.to_lowercase();
+            if !defs.ref_index.contains_key(&key) {
+                defs.ref_index.insert(key, defs.refs.len());
+                defs.refs.push(RefDef { label, start, end });
+            }
+        }
+        // 脚注编号顺序：comrak 解析出的引用顺序（行内代码 / 围栏 / 转义 / FM 不算）。
+        defs.assign_ix(&info.footnote_order);
         defs
     }
 
@@ -968,6 +1308,14 @@ impl DocDefs {
         self.footnotes.iter().find(|d| d.start == start)
     }
 
+    /// 落在块区间 `[start, end)` 里的脚注定义（块自己的定义）。
+    /// 顶层定义块的 start == 定义起点；容器里的定义（`- [^f]: …` / `> [^f]: …`）
+    /// 起点在容器块里面 → 用区间找。
+    pub fn footnote_in(&self, start: usize, end: usize) -> Option<&FootnoteDef> {
+        self.footnote_at(start)
+            .or_else(|| self.footnotes.iter().find(|d| d.start >= start && d.start < end))
+    }
+
     /// 渲染某块时拼在**后面**的定义原文。
     ///
     /// - 引用式链接定义：逐字取自原文（Model B）。
@@ -1001,9 +1349,13 @@ impl DocDefs {
 
     /// 脚注定义块的自引用（让 comrak 别把这个定义丢掉）。
     pub fn self_ref(&self, block_start: usize) -> Option<String> {
-        self.footnotes
-            .iter()
-            .find(|d| d.start == block_start)
+        self.footnote_at(block_start)
+            .map(|d| format!("[^{}]", d.label))
+    }
+
+    /// 同 `self_ref`，但按块区间找（容器里的脚注定义也能拿到自己的自引用）。
+    pub fn self_ref_in(&self, block_start: usize, block_end: usize) -> Option<String> {
+        self.footnote_in(block_start, block_end)
             .map(|d| format!("[^{}]", d.label))
     }
 }
@@ -1045,17 +1397,23 @@ mod tests {
         }
     }
 
-    /// `"<di|v>"` 不是合法标签（`|` 不能出现在标签里）→ 不能当 HTML 块吞掉后面。
-    ///
-    /// fuzz 真炸过（seed=608 step=52）：扫描器把它当 HTML 块，一路吞到文末，
-    /// 后面那一整段的定义行全成了空洞。
+    /// `"<di|v>"` 不是合法标签（`|` 不能出现在标签里）→ 不是 HTML 块，只是段落文字。
+    /// 于是下一行 `[g]: <>` 是**段落续行**，不是定义（comrak 同口径）；
+    /// 空行隔开之后才是块起始 → 定义要认出来。
     #[test]
     fn 非法标签不算HTML块() {
         let text = "<di|v>\n[g]: <>\n后续文字\n";
         let defs = scan_def_lines(text);
         assert!(
+            defs.iter().all(|d| d.label != "g"),
+            "非法标签是段落 → 下一行不是定义：{:?}",
+            defs
+        );
+        let text = "<di|v>\n\n[g]: <>\n后续文字\n";
+        let defs = scan_def_lines(text);
+        assert!(
             defs.iter().any(|d| d.label == "g"),
-            "非法标签后面不该整片被当成 HTML：{:?}",
+            "空行后面的定义要认出来：{:?}",
             defs
         );
     }
@@ -1157,12 +1515,66 @@ mod tests {
         assert_eq!(defs.footnote("n").unwrap().ix, 1);
     }
 
+    /// CORE-05：合法多行 / 转义链接定义必须回收，范围盖住续行（否则续行从块索引消失）。
     #[test]
-    fn URL不在同一行的定义不收() {
-        // 保守：残缺的定义拼进块里会被 comrak 当段落渲染出来 → 宁可解析不出来
-        let text = "正文 [文档][doc]\n\n[doc]:\n  https://example.com\n";
+    fn 多行与转义链接定义要回收() {
+        // 目标在下一行
+        let text = "正文 [doc]\n\n[doc]:\n  https://example.com\n\n后文 [doc]\n";
         let defs = DocDefs::scan(text);
-        assert_eq!(defs.refs.len(), 0, "URL 换行的定义不该收");
+        assert_eq!(defs.refs.len(), 1, "多行目标定义要认：{:?}", defs.refs);
+        assert_eq!(defs.refs[0].label, "doc");
+        assert_eq!(&text[defs.refs[0].start..defs.refs[0].end], "[doc]:\n  https://example.com");
+
+        // 标题在下一行
+        let text = "正文 [doc]\n\n[doc]: https://example.com\n  \"标题\"\n\n后文\n";
+        let defs = DocDefs::scan(text);
+        assert_eq!(defs.refs.len(), 1);
+        assert_eq!(
+            &text[defs.refs[0].start..defs.refs[0].end],
+            "[doc]: https://example.com\n  \"标题\"",
+            "标题续行要并进定义范围"
+        );
+
+        // 标签里的转义 `]`
+        let text = "正文 [a\\]]\n\n[a\\]]: https://example.com\n";
+        let defs = DocDefs::scan(text);
+        assert_eq!(defs.refs.len(), 1, "转义标签要认：{:?}", defs.refs);
+        assert_eq!(defs.refs[0].label, "a\\]");
+
+        // 标题里的转义引号 / 括号；后面紧跟的下一个定义也不能被连带吞掉
+        for src in [
+            "[k]: http://example.com/k \"ti\\\"tle\"\n[i]: http://example.com/i 'title'\n",
+            "[k]: http://example.com/k 'ti\\'tle'\n[i]: http://example.com/i 'title'\n",
+            "[k]: http://example.com/k (ti\\)tle)\n[i]: http://example.com/i 'title'\n",
+        ] {
+            let defs = DocDefs::scan(src);
+            assert_eq!(defs.refs.len(), 2, "转义标题与下一行定义都要认：{src:?} → {:?}", defs.refs);
+            assert_eq!(defs.refs[0].label, "k");
+            assert_eq!(defs.refs[1].label, "i");
+        }
+
+        // 跨行标题（可跨行但不能跨空行）
+        let text = "正文 [k]\n\n[k]: http://example.com/k \"a\nb\"\n";
+        let defs = DocDefs::scan(text);
+        assert_eq!(defs.refs.len(), 1, "跨行标题要认：{:?}", defs.refs);
+        assert!(text[defs.refs[0].start..defs.refs[0].end].contains("b\""));
+        let text = "正文 [k]\n\n[k]: http://example.com/k \"a\n\nb\"\n";
+        assert!(
+            DocDefs::scan(text).refs.is_empty(),
+            "标题不能跨空行"
+        );
+        // 未闭合标题 / 括号标题里套括号 → 不是定义
+        for bad in [
+            "[k]: http://example.com/k \"unclosed\n",
+            "[k]: http://example.com/k (a(b)c)\n",
+            "[k]:\n",
+        ] {
+            assert!(
+                DocDefs::scan(bad).refs.is_empty(),
+                "{bad:?} 不该是定义：{:?}",
+                DocDefs::scan(bad).refs
+            );
+        }
     }
 
     /// comrak 不认的定义行，我们也不能认。
@@ -1288,5 +1700,177 @@ mod tests {
         assert_eq!(defs.footnotes.len(), 1);
         assert_eq!(defs.footnotes[0].label, "b");
         assert_eq!(defs.footnotes[0].ix, 1, "空格标签不该占编号");
+    }
+
+    /// CORE-06：`starts_block` 过宽导致的假定义：`<del>text` / `<span>text` /
+    /// `| hello` 都只是段落，下一行 `[a]: url` 是段落续行 → 不能当定义 / 链接。
+    #[test]
+    fn 内联HTML和竖线开头的段落后不产生假定义() {
+        for src in [
+            "<del>text\n[a]: http://example.com/a\n\n正文 [a]\n",
+            "<span>text\n[a]: http://example.com/a\n\n正文 [a]\n",
+            "| hello\n[a]: http://example.com/a\n\n正文 [a]\n",
+        ] {
+            let defs = DocDefs::scan(src);
+            assert!(defs.refs.is_empty(), "{src:?} 不该有链接定义：{:?}", defs.refs);
+            let doc = Document::new(src);
+            let idx = super::super::blocks::BlockIndex::build(&doc);
+            for w in idx.blocks.windows(2) {
+                assert!(w[0].end_byte <= w[1].start_byte, "{src:?} 块重叠 {:?}", idx.blocks);
+            }
+            let ref_html = super::super::render::render_block(&doc, idx.blocks.last().unwrap(), &defs);
+            assert!(!ref_html.contains("<a "), "{src:?} 正文 [a] 不该变链接：{ref_html}");
+            let e = crate::doc::edit::Editor::new(src);
+            let html = e.blocks_html(0, e.index.len()).join("\n");
+            assert!(!html.contains("http://example.com/a\">a</a>"), "{src:?}: {html}");
+        }
+        // 真 HTML 块（`<div>`）后面的定义只在空行之后成立
+        let src = "<div>text\n[a]: http://example.com/a\n\n正文 [a]\n";
+        assert!(DocDefs::scan(src).refs.is_empty(), "HTML 块里的定义行不算");
+        let src = "<div>text\n\n[a]: http://example.com/a\n\n正文 [a]\n";
+        assert_eq!(DocDefs::scan(src).refs.len(), 1, "HTML 块结束后的定义要认");
+    }
+
+    /// CORE-07：4 空格缩进的 `- item` / `> quote` / `1. x` 是缩进代码块，
+    /// 不能挡住下一行的顶层定义；`- [a]: url` / `> [a]: url` 是文档级定义，且块不重叠。
+    #[test]
+    fn 缩进代码和容器行里的定义() {
+        for (prefix, code) in [
+            ("    - item\n", "    - item"),
+            ("    > quote\n", "    > quote"),
+            ("    1. x\n", "    1. x"),
+        ] {
+            let src = format!("{prefix}[a]: http://example.com/a\n\n正文 [a]\n");
+            let defs = DocDefs::scan(&src);
+            assert_eq!(defs.refs.len(), 1, "{prefix:?} 后的定义要认：{:?}", defs.refs);
+            assert_eq!(defs.refs[0].label, "a");
+            let e = crate::doc::edit::Editor::new(&src);
+            assert!(
+                e.index.blocks.iter().any(|b| b.kind == super::super::blocks::BlockKind::RefDef
+                    && b.source(&e.doc) == "[a]: http://example.com/a"),
+                "{prefix:?} 定义行要可见：{:?}",
+                e.index.blocks
+            );
+            assert!(
+                e.index.blocks.iter().any(|b| b.source(&e.doc) == code),
+                "缩进代码块不能被写成别的块：{:?}",
+                e.index.blocks
+            );
+            let html = e.blocks_html(0, e.index.len()).join("\n");
+            assert!(html.contains("href=\"http://example.com/a\""), "{prefix:?}: {html}");
+            for w in e.index.blocks.windows(2) {
+                assert!(w[0].end_byte <= w[1].start_byte, "{prefix:?} 块重叠：{:?}", e.index.blocks);
+            }
+        }
+
+        for src in [
+            "- [a]: http://example.com/a\n\n正文 [a]\n",
+            "> [a]: http://example.com/a\n\n正文 [a]\n",
+        ] {
+            let defs = DocDefs::scan(src);
+            assert_eq!(defs.refs.len(), 1, "{src:?} 容器里的定义要认：{:?}", defs.refs);
+            assert_eq!(defs.refs[0].label, "a");
+            assert_eq!(&src[defs.refs[0].start..defs.refs[0].end], "[a]: http://example.com/a");
+            let e = crate::doc::edit::Editor::new(src);
+            for w in e.index.blocks.windows(2) {
+                assert!(w[0].end_byte <= w[1].start_byte, "{src:?} 块重叠：{:?}", e.index.blocks);
+            }
+            // 定义行本身不是顶层块（不会造重叠 RefDef），但引用要解析成链接
+            assert!(
+                !e.index.blocks.iter().any(|b| b.kind == super::super::blocks::BlockKind::RefDef),
+                "{src:?} 容器定义不该单独成块"
+            );
+            let html = e.blocks_html(0, e.index.len()).join("\n");
+            assert!(html.contains("href=\"http://example.com/a\""), "{src:?}: {html}");
+        }
+
+        // 假定义：列表项 / 引用段落的续行不是定义（comrak 不认）
+        for src in [
+            "- text\n  [a]: http://example.com/a\n\n正文 [a]\n",
+            "> text\n> [a]: http://example.com/a\n\n正文 [a]\n",
+            "- 项目\n[a]: http://example.com/a\n\n正文 [a]\n",
+        ] {
+            assert!(
+                DocDefs::scan(src).refs.is_empty(),
+                "{src:?} 段落续行不是定义：{:?}",
+                DocDefs::scan(src).refs
+            );
+        }
+
+        // 表格后的脚注定义：表格状态不能吞掉它
+        let src = "正文\n| a | b |\n| --- | --- |\n[^f]: 脚注\n\n正文[^f]\n";
+        let defs = DocDefs::scan(src);
+        assert_eq!(defs.footnotes.len(), 1, "表格后的脚注定义要认：{:?}", defs.footnotes);
+        assert_eq!(defs.footnotes[0].label, "f");
+        assert_eq!(defs.footnotes[0].ix, 1);
+        assert_eq!(scan_def_lines(src).iter().filter(|d| d.is_footnote).count(), 1);
+    }
+
+    /// CORE-09：脚注编号/定义以 comrak AST 为准——行内代码、围栏、转义里的
+    /// `[^b]` 不算引用；front matter 里的 `[^f]:` 不算定义（不能产生悬空 #fn-f）。
+    #[test]
+    fn 脚注编号与定义按comrak的上下文识别() {
+        // 行内代码里的 [^b] 不占编号 → a=1, b=2
+        let src = "写 `[^b]` 示例\n\n正文[^a] 与[^b]\n\n[^a]: A 的内容\n\n[^b]: B 的内容\n";
+        let defs = DocDefs::scan(src);
+        assert_eq!(defs.footnote("a").unwrap().ix, 1);
+        assert_eq!(defs.footnote("b").unwrap().ix, 2);
+        let e = crate::doc::edit::Editor::new(src);
+        let html = e.blocks_html(1, 1).join("");
+        assert!(html.contains("href=\"#fn-a\" id=\"fnref-a\" data-footnote-ref>1</a>"), "{html}");
+        assert!(html.contains("href=\"#fn-b\" id=\"fnref-b\" data-footnote-ref>2</a>"), "{html}");
+
+        // 围栏代码里的 [^b] 同理
+        let src = "```\n[^b]\n```\n\n正文[^a] 与[^b]\n\n[^a]: A 的内容\n\n[^b]: B 的内容\n";
+        let defs = DocDefs::scan(src);
+        assert_eq!(defs.footnote("a").unwrap().ix, 1);
+        assert_eq!(defs.footnote("b").unwrap().ix, 2);
+
+        // 转义 `\[^b\]` 不算引用
+        let src = "写 \\[^b\\] 示例\n\n正文[^a] 与[^b]\n\n[^a]: A\n\n[^b]: B\n";
+        let defs = DocDefs::scan(src);
+        assert_eq!(defs.footnote("a").unwrap().ix, 1);
+        assert_eq!(defs.footnote("b").unwrap().ix, 2);
+
+        // front matter 里的 `[^f]:` 不算定义，正文引用保持字面，无悬空锚点
+        let src = "---\ntitle: x\n[^f]: 脚注\n---\n\n正文[^f]\n";
+        let defs = DocDefs::scan(src);
+        assert!(defs.footnotes.is_empty(), "FM 里的定义不算：{:?}", defs.footnotes);
+        let e = crate::doc::edit::Editor::new(src);
+        assert_eq!(e.footnote_block("f"), None);
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(!html.contains("#fn-f"), "不能出现悬空脚注引用：{html}");
+        assert!(html.contains("正文[^f]"), "应保持字面：{html}");
+        assert!(!html.contains("data-sourcepos"), "{html}");
+
+        // FM 里的 `[^b]` 字样不参与编号
+        let src = "---\ntitle: [^b]\n---\n\n正文[^a] 与[^b]\n\n[^a]: A\n\n[^b]: B\n";
+        let defs = DocDefs::scan(src);
+        assert_eq!(defs.footnote("a").unwrap().ix, 1);
+        assert_eq!(defs.footnote("b").unwrap().ix, 2);
+
+        // 容器行上的脚注定义也要认，且定义块渲染出锚点（不能悬空）
+        for src in [
+            "- [^fn]: 列表里的脚注\n\n正文[^fn]\n",
+            "> [^q]: 引用里的脚注\n\n正文[^q]\n",
+        ] {
+            let defs = DocDefs::scan(src);
+            assert_eq!(defs.footnotes.len(), 1, "{src:?} 容器里的脚注定义要认：{:?}", defs.footnotes);
+            let e = crate::doc::edit::Editor::new(src);
+            let html = e.blocks_html(0, e.index.len()).join("\n");
+            assert!(html.contains("id=\"fn-"), "{src:?} 定义块要有锚点：{html}");
+            assert!(html.contains("footnote-ref"), "{src:?} 引用要解析：{html}");
+            assert!(html.contains("value=\"1\""), "{src:?}: {html}");
+            assert!(!html.contains("footnote-backref"), "{src:?}: {html}");
+        }
+    }
+
+    /// CORE-09 回归：定义里引用另一个脚注时，编号顺序按 comrak 的引用顺序。
+    #[test]
+    fn 脚注定义内引用另一个脚注的编号() {
+        let src = "正文[^a]\n\n[^a]: A 引用了[^b]\n\n[^b]: B\n";
+        let defs = DocDefs::scan(src);
+        assert_eq!(defs.footnote("a").unwrap().ix, 1);
+        assert_eq!(defs.footnote("b").unwrap().ix, 2);
     }
 }

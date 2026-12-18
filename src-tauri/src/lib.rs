@@ -444,10 +444,15 @@ fn edit(
     start: u32,
     end: u32,
     text: String,
+    merge: Option<bool>,
     state: tauri::State<AppState>,
 ) -> Result<EditOut, String> {
     ensure_writable(&state)?;
-    with_doc(&state, &tab, |s| s.editor.edit(start, end, &text))
+    // CORE-13：连续单字符输入/删除可合并成一帧撤销；旧调用不传 merge → 默认 false（逐次）。
+    let merge = merge.unwrap_or(false);
+    with_doc(&state, &tab, |s| {
+        s.editor.edit_with_merge(start, end, &text, merge)
+    })
 }
 
 /// 撤销一步。返回 None 表示没有可撤销的步骤。

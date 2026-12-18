@@ -2236,7 +2236,8 @@ html[data-mode='minimal']:has(#settings-panel:not([hidden])) #scroller {
   width: 0;
   height: 0;
   pointer-events: none;
-  z-index: 5;
+  /* 预编辑幽灵/光标/选区必须压在块文字之上（组字时 DOM 里还是旧字） */
+  z-index: 30;
 }
 
 /* 默认可编辑细条光标（毛笔笔锋曾在表内/CJK 显成黑渍）。 */
@@ -2299,12 +2300,14 @@ html[data-mode='minimal']:has(#settings-panel:not([hidden])) #scroller {
   padding: 0 1px;
   border: 0;
   border-bottom: 2px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  /* 不透明底色：组字预编辑要盖住下方旧字（否则小字号拼音叠在汉字笔画上，看成旧字被选中） */
+  background: var(--bg);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--fg);
   font: inherit;
   white-space: pre;
   pointer-events: none;
-  z-index: 6;
+  z-index: 32;
   box-sizing: border-box;
 }
 
@@ -4613,16 +4616,33 @@ img.md-selected { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .blk-grip {
   position: absolute;
-  left: 2px;
+  /* 放进左侧栏外沿、和正文同一行高，不再像标题上方飘着的脏点 */
+  left: -20px;
   top: 2px;
   z-index: 2;
+  width: 18px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  letter-spacing: 1px;
+  line-height: 1;
+  border-radius: 4px;
   opacity: 0;
-  transition: opacity 0.12s ease;
+  transition: opacity 0.12s ease, background-color 0.12s ease;
 }
 
 .blk:hover .blk-grip,
 .blk:focus-within .blk-grip {
-  opacity: 0.85;
+  opacity: 0.65;
+}
+
+.blk .blk-grip:hover {
+  opacity: 1;
+  background: var(--accent-soft, rgba(0, 0, 0, 0.06));
+  color: var(--fg);
 }
 
 /* 列表项不再单独插入常驻把手（任务项不再出现「⋮ ☑ 文本」双把手）。 */

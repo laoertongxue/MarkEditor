@@ -63,6 +63,8 @@ import { foldEqIn } from './eq-fold'
 import { enhanceWikilinks, finalizeExportStage } from './render-post'
 import { planBlockMove } from './block-move'
 import { isBurstEdit } from './edit-burst'
+import { proxyAnchorFor } from './ime-overlay'
+import { visualEndOffset, visualStartOffset } from './caret-entry'
 import { englishMisses, zhMisses } from './spell'
 
 const INLINE_ITEMS: { cmd: InlineCommand; label: string; accel?: string }[] = [
@@ -3679,10 +3681,12 @@ async function crossHorizontal(dir: -1 | 1, shift: boolean) {
   await v.ensureBlockVisible(index)
   const src = await sourceOf(index)
   if (src == null) return
+  // 进入标记块（标题/列表/引用/代码/表格）时跳过不可见结构标记；停在 raw 0 会让打字插到 `## ` 前。
+  const kind = blockMeta(curId, index)?.kind ?? 0
+  const edge = dir < 0 ? visualEndOffset(src, kind) : visualStartOffset(src, kind)
   // 停在块与块的交界上时，两边偏移中间往往只隔着换行，选区画不出来。
   // 延伸选择时迈进相邻块一个字符，高亮、复制和替换才有可见的范围。
-  const edge = dir < 0 ? src.length : 0
-  const raw = shift && src.length > 0 ? (dir < 0 ? src.length - 1 : 1) : edge
+  const raw = shift && src.length > 0 ? (dir < 0 ? Math.max(0, edge - 1) : Math.min(src.length, edge + 1)) : edge
   await placeCaret(index, src, raw, shift)
 }
 
@@ -4037,9 +4041,19 @@ function flushDeferredPatch(): void {
   }
 }
 
-/** 代理框 / 幽灵字跟活动块字体对齐，候选窗与字宽才不偏。 */
-function syncProxyFont(blk: HTMLElement): void {
-  const cs = getComputedStyle(blk)
+/**
+ * 代理框 / 幽灵字跟**光标所在元素**的字体对齐（标题 26px/粗体、行内粗体、代码等），
+ * 不是块外壳 .blk（它只继承 body 15px）——否则标题里组字时预编辑只有 15px，宽度/候选窗/光标全偏。
+ */
+function syncProxyFont(blk: HTMLElement, src: string, off: number): void {
+  let host: Element | null = null
+  const pos = sourceToDom(blk, src, off)
+  if (pos) {
+    const n: Node = pos.node
+    host = n.nodeType === Node.TEXT_NODE ? n.parentElement : n instanceof Element ? n : null
+  }
+  if (!host) host = deepestSrcEl(blk, off) ?? blk
+  const cs = getComputedStyle(host)
   const font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize}/${cs.lineHeight} ${cs.fontFamily}`
   proxy.ta.style.font = font
   proxy.ta.style.letterSpacing = cs.letterSpacing
@@ -4184,7 +4198,6 @@ function drawCaret(fromRetry = false) {
     syncImeStrip()
     return
   }
-  syncProxyFont(blk)
   // 组字/pending 时 DOM 可能尚未含新字，必须用 paintBase 定位。
   const overlayPaint = imeHasOverlay()
   // 所见即所得：进入行内样式展开 `**` 等标记，离开收起；须在测光标前完成。
@@ -4194,6 +4207,8 @@ function drawCaret(fromRetry = false) {
   const offForCaret = overlayPaint
     ? normToRaw(srcForCaret, Math.min(imeOverlayAt(), normalizeSource(srcForCaret).length))
     : caretRaw
+  // 字体按光标所在元素（标题/行内粗体/代码）同步，须在测预编辑宽度前完成。
+  syncProxyFont(blk, srcForCaret, offForCaret)
   // 组字期禁止改 DOM（零宽探针会抖候选窗）。
   const rect = caretRect(blk, srcForCaret, offForCaret, !overlayPaint)
   const host = overlay.getBoundingClientRect()
@@ -4249,9 +4264,11 @@ function drawCaret(fromRetry = false) {
     caretEl.style.height = `${height}px`
     lastCaretGeom = { left: left + w, top, height }
     holdCaretSteady()
-    // 候选窗锚在预编辑末尾（1px），覆盖整段预编辑宽度仅用于占位测量。
-    proxy.ta.style.width = '1px'
-    proxy.place(new DOMRect(rect.left + w, rect.top, 1, height), host)
+    // 候选窗锚点：WebKit 组字期固定代理框（挪动会打断 Sogou marked text），其它平台/非组字跟到预编辑末尾。
+    const webkit = document.documentElement.classList.contains('md-webkit')
+    const anchor = proxyAnchorFor(rect, height, w, proxy.ime.isComposing, webkit)
+    proxy.ta.style.width = `${anchor.width}px`
+    proxy.place(new DOMRect(anchor.left, anchor.top, anchor.width, anchor.height), host)
   } else {
     preeditEl.hidden = true
     preeditEl.textContent = ''
@@ -4800,7 +4817,10 @@ async function jumpTo(block: number, globalU16: number, focus = true) {
   const src = await sourceOf(block)
   if (src === null) return
   const meta = v.metaAt(block)
-  const local = meta ? Math.max(0, globalU16 - meta.u16_start) : 0
+  let local = meta ? Math.max(0, globalU16 - meta.u16_start) : 0
+  // 大纲/块级跳转（globalU16=块起点）：落到可见内容起点，别停在 `## ` / `- ` / `> ` 前面，
+  // 否则用户看着在标题开头，一打字或 IME 组字却插到标记前，直接破坏块结构。
+  if (meta && local === 0 && globalU16 <= meta.u16_start) local = visualStartOffset(src, meta.kind)
   await activateBlock(block, src, local, focus)
   requestAnimationFrame(() => nudgeFindClear())
 }

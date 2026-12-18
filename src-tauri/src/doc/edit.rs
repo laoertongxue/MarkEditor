@@ -288,7 +288,7 @@ impl Editor {
         let doc = Document::new(text);
         let index = BlockIndex::build(&doc);
         let defs = DocDefs::scan(doc.text());
-        let crlf = text.contains("\r\n");
+        let crlf = doc.text().contains("\r\n");
         Self {
             doc,
             index,
@@ -301,12 +301,17 @@ impl Editor {
 
     /// 把插入文本里的换行统一成文档的行尾风格。
     fn normalize_eol(&self, text: &str) -> String {
-        if !self.crlf {
-            return text.to_string();
+        // 先把所有换行格式归一成 `\n`：`\r\r\n` 是前端把已有 `\r\n` 再按 `\n`
+        // 展开的产物（CORE-15）→ 只算一个换行，不能变成双空行；孤立 `\r` 也算换行。
+        let unified = text
+            .replace("\r\r\n", "\n")
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        if self.crlf {
+            unified.replace('\n', "\r\n")
+        } else {
+            unified
         }
-        text.replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\n', "\r\n")
     }
 
     /// 编辑：把全局 UTF-16 区间 `[start, end)` 替换成 `text`。
@@ -867,7 +872,11 @@ impl Editor {
             .collect();
         // 整篇重建时**不逐块渲染 HTML**：4.4 万块逐块建渲染树实测要 5 秒。
         // 前端拿到 full=true 会整表替换并按视口重新取 HTML（`get_blocks_html`）。
-        let full = win_from == 0 && win_old_len == n && win_new_len == n;
+        // 窗口盖住整篇旧块与整篇新块（块数可变）→ 全量重建；不能拿新块数
+        // 去比旧块数，否则拆段/合段/粘贴多段（块数一变）会退回逐块渲染全部 HTML。
+        // 窗口替换不变量：new_len = old_len - win_old_len + win_new_len。
+        let old_blocks = n.saturating_sub(win_new_len) + win_old_len;
+        let full = win_from == 0 && win_old_len == old_blocks && win_new_len == n;
         let html: Vec<String> = if full {
             Vec::new()
         } else {
@@ -2005,7 +2014,336 @@ mod tests {
         assert_eq!(out.caret_u16, 5);
     }
 
-    
+    /// 裸 `\r`（旧 Mac CR-only）：comrak 当换行、行模型只认 `\n` → 不归一就会
+    /// sourcepos 行号错位、块越界/重叠甚至 panic。
+    #[test]
+    fn 裸CR文档打开与渲染不崩且块不重叠() {
+        for src in [
+            "a\nb\rc\n",
+            "hello\rworld\n",
+            "a\rb\n",
+            "one\ntwo\rthree\n\n# head\n\nbody\n",
+            "alpha\rbeta\r\r# heading\r\r[c]: http://x\r",
+        ] {
+            let e = Editor::new(src);
+            let text = e.doc.text();
+            assert!(
+                !text.replace("\r\n", "").contains('\r'),
+                "还留着裸 CR：{src:?} → {text:?}"
+            );
+            assert_eq!(
+                e.doc.line_count(),
+                text.split('\n').count(),
+                "行数口径不对：{src:?}"
+            );
+            // 块区间都在文内、落在字符边界上、互不重叠
+            let mut prev_end = 0usize;
+            for b in &e.index.blocks {
+                assert!(
+                    b.start_byte >= prev_end,
+                    "块重叠：{src:?} → {:?}",
+                    e.index.blocks
+                );
+                assert!(b.start_byte <= b.end_byte && b.end_byte <= text.len());
+                assert!(text.is_char_boundary(b.start_byte));
+                assert!(text.is_char_boundary(b.end_byte));
+                prev_end = b.end_byte;
+            }
+            let metas = e.meta_all();
+            assert_eq!(metas.len(), e.index.len());
+            let htmls = e.blocks_html(0, e.index.len());
+            assert_eq!(htmls.len(), e.index.len());
+            for h in &htmls {
+                assert!(!h.contains("data-sourcepos"), "sourcepos 没重写：{h}");
+            }
+            matches_rebuild(&e);
+        }
+
+        // 单段：`a\nb\rc\n` → `a\nb\nc\n`
+        let e = Editor::new("a\nb\rc\n");
+        assert_eq!(e.doc.text(), "a\nb\nc\n");
+        assert_eq!(e.index.len(), 1);
+        assert_eq!(e.index.blocks[0].source(&e.doc), "a\nb\nc");
+        assert_eq!(e.meta_all()[0].lines, 3);
+        assert!(!e.blocks_html(0, 1)[0].contains("data-sourcepos"));
+
+        let e = Editor::new("hello\rworld\n");
+        assert_eq!(e.index.len(), 1);
+        assert_eq!(e.index.blocks[0].source(&e.doc), "hello\nworld");
+
+        // CR-only：段落 + 标题 + 定义行，互不覆盖，定义能认出来
+        let e = Editor::new("alpha\rbeta\r\r# heading\r\r[c]: http://x\r");
+        assert_eq!(e.doc.text(), "alpha\nbeta\n\n# heading\n\n[c]: http://x\n");
+        let kinds: Vec<BlockKind> = e.index.blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                BlockKind::Paragraph,
+                BlockKind::Heading(1),
+                BlockKind::RefDef
+            ]
+        );
+        assert_eq!(e.index.blocks[0].source(&e.doc), "alpha\nbeta");
+        assert_eq!(e.index.blocks[1].source(&e.doc), "# heading");
+        assert_eq!(e.index.blocks[2].source(&e.doc), "[c]: http://x");
+        assert!(
+            e.defs.refs.iter().any(|d| d.label == "c"),
+            "定义漏了：{:?}",
+            e.defs
+        );
+        let htmls = e.blocks_html(0, e.index.len());
+        assert!(htmls[0].contains("data-src=\"0:10\""), "{}", htmls[0]);
+        assert!(htmls[1].contains("data-src=\"0:9\""), "{}", htmls[1]);
+        assert!(htmls[2].contains("[c]: http://x"), "{}", htmls[2]);
+        // 行数合理：alpha\nbeta / 空行 / # heading / 空行 / [c] / 末尾空行
+        assert_eq!(e.doc.line_count(), 7);
+
+        // 混入 CRLF 的文档：CRLF 字节保持，只归一裸 CR
+        let e = Editor::new("a\r\nb\rc\r\n");
+        assert_eq!(e.doc.text(), "a\r\nb\nc\r\n");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 裸CR编辑归一且撤销还原() {
+        let mut e = Editor::new("a\rb\rc\r");
+        assert_eq!(e.doc.text(), "a\nb\nc\n");
+        let out = e.edit(1, 1, "\r\r\n");
+        assert_eq!(e.doc.text(), "a\n\nb\nc\n");
+        assert_eq!(out.block_count, 2);
+        assert!(out.full);
+        matches_rebuild(&e);
+        let u = e.undo().unwrap();
+        assert_eq!(e.doc.text(), "a\nb\nc\n");
+        assert_eq!(u.block_count, 1);
+        assert!(u.full);
+        matches_rebuild(&e);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn LF文档插入CR与CRLF归一成LF() {
+        let mut e = Editor::new("hello\nworld\n");
+        let out = e.edit(5, 5, "x\r\ny");
+        assert_eq!(e.doc.text(), "hellox\ny\nworld\n");
+        assert!(!e.doc.text().contains('\r'));
+        assert_eq!(out.block_count, 1);
+        matches_rebuild(&e);
+
+        // 裸 `\r` 也归一，不能 panic
+        let out = e.edit(0, 0, "a\rb");
+        assert_eq!(e.doc.text(), "a\nbhellox\ny\nworld\n");
+        assert!(!e.doc.text().contains('\r'));
+        assert_eq!(out.block_count, 1);
+        matches_rebuild(&e);
+
+        // 前端对 CRLF 文本再展开的 `\r\r\n` 也只算一个换行
+        let out = e.edit(0, 0, "x\r\r\ny");
+        assert_eq!(e.doc.text(), "x\nya\nbhellox\ny\nworld\n");
+        assert!(!e.doc.text().contains('\r'));
+        assert_eq!(out.block_count, 1);
+        matches_rebuild(&e);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn CRLF文档插入混合换行不产生双空行() {
+        // `\r\r\n` 是前端对已有 CRLF 再展开的产物 → 单个换行，不是空行
+        let mut e = Editor::new("A\r\nB\r\n");
+        let out = e.edit(1, 1, "x\r\r\ny");
+        assert_eq!(e.doc.text(), "Ax\r\ny\r\nB\r\n");
+        assert!(!e.doc.text().contains("\r\n\r\n"), "多出空行：{:?}", e.doc.text());
+        assert_eq!(e.index.len(), 1, "应仍是一段：{:?}", e.doc.text());
+        assert_eq!(out.block_count, 1);
+        matches_rebuild(&e);
+
+        // 混合 LF / 裸 CR / CRLF 一律转成文档的 CRLF
+        let mut e = Editor::new("A\r\nB\r\n");
+        e.edit(1, 1, "p\r\nq\nr\rs\rt\r\nu");
+        assert_eq!(e.doc.text(), "Ap\r\nq\r\nr\r\ns\r\nt\r\nu\r\nB\r\n");
+        assert_eq!(e.index.len(), 1);
+        matches_rebuild(&e);
+
+        // 真正的空行（CRLF 两连）要保留
+        let mut e = Editor::new("A\r\nB\r\n");
+        e.edit(1, 1, "x\r\n\r\ny");
+        assert_eq!(e.doc.text(), "Ax\r\n\r\ny\r\nB\r\n");
+        assert_eq!(e.index.len(), 2, "真正的空行不能丢");
+        matches_rebuild(&e);
+
+        // 剪贴板里已是 CRLF 的真正空行被前端再展开成 `\r\r\n\r\r\n` → 仍是一个空行
+        let mut e = Editor::new("A\r\nB\r\n");
+        e.edit(1, 1, "x\r\r\n\r\r\ny");
+        assert_eq!(e.doc.text(), "Ax\r\n\r\ny\r\nB\r\n");
+        assert_eq!(e.index.len(), 2);
+        matches_rebuild(&e);
+
+        // 撤销恢复原始字节
+        let mut e = Editor::new("A\r\nB\r\n");
+        e.edit(1, 1, "x\r\r\ny");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "A\r\nB\r\n");
+    }
+
+    fn many_paragraphs(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("para {i:03}\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 结构编辑（块数变化）的整篇重建必须 `full=true` 且**不返回全量 HTML**。
+    #[test]
+    #[allow(non_snake_case)]
+    fn 结构编辑整篇重建时走全量标记且不返回HTML() {
+        let src = many_paragraphs(320);
+        // 中段拆段：在 para 160 后面插入新段（320 → 321 块）
+        let at = utf16_len(&src[..src.find("para 160").unwrap() + "para 160".len()]) as u32;
+        let mut e = Editor::new(&src);
+        assert_eq!(e.index.len(), 320);
+        let out = e.edit(at, at, "\n\n新段");
+        assert_eq!(
+            e.doc.text(),
+            format!("{}\n\n新段{}", &src[..at as usize], &src[at as usize..])
+        );
+        assert_eq!(out.block_count, 321);
+        assert!(out.full, "块数变化时整篇重建必须 full=true");
+        assert!(
+            out.html.is_empty(),
+            "full 时不该返回全量 HTML：{} 块",
+            out.html.len()
+        );
+        assert_eq!(out.meta.len(), 321, "full 时 meta 要返回新全量");
+        assert_eq!(
+            (out.win_from, out.win_old_len, out.win_new_len),
+            (0, 320, 321)
+        );
+        matches_rebuild(&e);
+
+        // 删空行合并：删掉 para 160 与 para 161 之间的空行（320 → 319 块）
+        let pre = src.split("para 160\n\n").next().unwrap();
+        let at = utf16_len(&format!("{pre}para 160\n")) as u32;
+        let mut e = Editor::new(&src);
+        let out = e.edit(at, at + 1, "");
+        assert_eq!(
+            e.doc.text(),
+            format!("{}{}", &src[..at as usize], &src[at as usize + 1..])
+        );
+        assert_eq!(out.block_count, 319);
+        assert!(out.full, "合并段落必须 full=true");
+        assert!(out.html.is_empty(), "full 时 html 必须为空");
+        assert_eq!(out.meta.len(), 319);
+        assert_eq!(
+            (out.win_from, out.win_old_len, out.win_new_len),
+            (0, 320, 319)
+        );
+        matches_rebuild(&e);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 空文档与开头粘贴多段走全量标记() {
+        let big = many_paragraphs(120);
+        // 空文档插入多段：0 → 120 块
+        let mut e = Editor::new("");
+        let out = e.edit(0, 0, &big);
+        assert_eq!(out.block_count, 120);
+        assert!(out.full, "空文档粘贴多段必须 full=true");
+        assert!(out.html.is_empty(), "full 时 html 必须为空");
+        assert_eq!(out.meta.len(), 120);
+        assert_eq!(
+            (out.win_from, out.win_old_len, out.win_new_len),
+            (0, 0, 120)
+        );
+        matches_rebuild(&e);
+
+        // 非空文档开头粘贴多段：1 → 121 块
+        let mut e = Editor::new("旧段\n");
+        let out = e.edit(0, 0, &format!("{big}\n"));
+        assert_eq!(out.block_count, 121);
+        assert!(out.full, "开头粘贴多段必须 full=true");
+        assert!(out.html.is_empty());
+        assert_eq!(out.meta.len(), 121);
+        assert_eq!(
+            (out.win_from, out.win_old_len, out.win_new_len),
+            (0, 1, 121)
+        );
+        matches_rebuild(&e);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 整篇替换走全量标记() {
+        let old = "旧段一\n\n旧段二\n";
+        let mut e = Editor::new(old);
+        let replacement = many_paragraphs(50);
+        let out = e.edit(0, utf16_len(old) as u32, &replacement);
+        assert_eq!(e.doc.text(), replacement);
+        assert_eq!(out.block_count, 50);
+        assert!(out.full, "全选替换整篇必须 full=true");
+        assert!(out.html.is_empty(), "full 时 html 必须为空");
+        assert_eq!(out.meta.len(), 50);
+        assert_eq!(
+            (out.win_from, out.win_old_len, out.win_new_len),
+            (0, 2, 50)
+        );
+        matches_rebuild(&e);
+    }
+
+    /// 局部单字符编辑 / 撤销 / 重做仍只返回窗口 HTML（keepDom 路径不变）。
+    #[test]
+    #[allow(non_snake_case)]
+    fn 局部编辑仍只返回窗口HTML且撤销重做一致() {
+        let src = many_paragraphs(320);
+        let mut e = Editor::new(&src);
+        // 在 para 160 段内插一个字符（不产生换行）
+        let at = utf16_len(&src[..src.find("para 160").unwrap() + "para 16".len()]) as u32;
+        let out = e.edit(at, at, "x");
+        assert!(!out.full, "段内单字符编辑不该 full");
+        assert_eq!(out.html.len(), out.win_new_len as usize);
+        assert_eq!(out.meta.len(), out.win_new_len as usize);
+        assert!(out.win_from > 0 && out.win_new_len < 320, "窗口应是局部");
+        assert_eq!(
+            e.index.len(),
+            320 - out.win_old_len as usize + out.win_new_len as usize,
+            "窗口 splice 关系不对"
+        );
+        assert!(out.html.iter().all(|h| !h.is_empty()));
+        matches_rebuild(&e);
+
+        let u = e.undo().unwrap();
+        assert_eq!(e.doc.text(), src);
+        assert_eq!(u.block_count, 320);
+        assert!(!u.full, "局部编辑撤销仍走窗口");
+        assert_eq!(u.html.len(), u.win_new_len as usize);
+        assert!(u.win_from > 0);
+        matches_rebuild(&e);
+
+        let r = e.redo().unwrap();
+        assert_eq!(r.block_count, 320);
+        assert!(!r.full, "局部编辑重做仍走窗口");
+        assert_eq!(r.html.len(), r.win_new_len as usize);
+        assert!(r.win_from > 0);
+        matches_rebuild(&e);
+
+        // 结构编辑的撤销 / 重做同样 full=true 且 HTML 为空
+        let at = utf16_len(&src[..src.find("para 160").unwrap() + "para 160".len()]) as u32;
+        let mut e = Editor::new(&src);
+        assert!(e.edit(at, at, "\n\n新段").full);
+        let u = e.undo().unwrap();
+        assert_eq!(e.doc.text(), src);
+        assert_eq!(u.block_count, 320);
+        assert!(u.full, "整篇结构编辑撤销也要 full=true");
+        assert!(u.html.is_empty());
+        assert_eq!(u.meta.len(), 320);
+        matches_rebuild(&e);
+        let r = e.redo().unwrap();
+        assert_eq!(r.block_count, 321);
+        assert!(r.full);
+        assert!(r.html.is_empty());
+        assert_eq!(r.meta.len(), 321);
+        matches_rebuild(&e);
+    }
 
 fn matches_rebuild(e: &Editor) {
         let fresh = Document::new(e.doc.text());

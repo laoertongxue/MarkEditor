@@ -54,9 +54,33 @@ pub fn render_block(doc: &Document, block: &Block, defs: &DocDefs) -> String {
     highlight_code_block(&mut html, src, block);
 
     rewrite_sourcepos(&TextIndex::new(src), src, &mut html);
+    if block.kind == BlockKind::CodeBlock {
+        // 块起点被拉回了行首（含缩进），comrak 的 sourcepos 起点却在缩进之后
+        // → 外层元素补回块起点 0，data-src 区间才跟块一致。
+        rebase_codeblock_src(&mut html);
+    }
     // `{width=N}` 不是 CommonMark，会落在图片后面。文件里留着，画面上收进图片宽度。
     apply_image_width_token(&mut html);
     html
+}
+
+/// 代码块外层元素的 `data-src` 起点改回 0（缩进也属于块内源码）。
+fn rebase_codeblock_src(html: &mut String) {
+    let Some(at) = html.find(" data-src=\"") else {
+        return;
+    };
+    let value = at + " data-src=\"".len();
+    let Some(colon) = html[value..].find(':') else {
+        return;
+    };
+    html.replace_range(value..value + colon, "0");
+}
+
+/// 脚注 id / href 里的标签：与 comrak 用同一个 `escape_href`（非 ASCII → `%XX` 大写）。
+fn href_label(label: &str) -> String {
+    let mut out = String::new();
+    let _ = comrak::html::escape_href(&mut out, label, false);
+    out
 }
 
 fn apply_image_width_token(html: &mut String) {
@@ -132,31 +156,46 @@ fn highlight_code_block(html: &mut String, src: &str, block: &Block) {
 /// 拆围栏代码块：`(语言, 代码正文)`。
 ///
 /// 缩进式代码块（四个空格）没有围栏 → 返回 None（不高亮）。
+/// 围栏长度按实际连续字符数（3+）算：4 反引号围栏里内容行写 ` ``` ` 不是闭合围栏。
 fn split_fence(src: &str) -> Option<(String, String)> {
     let nl = src.find('\n')?;
-    let first = &src[..nl];
-    let t = first.trim_start();
-    if !(t.starts_with("```") || t.starts_with("~~~")) {
+    let first = src[..nl].trim_end_matches('\r');
+    // 缩进 ≥ 4 列（制表符算 4）是缩进代码块，哪怕内容以围栏记号开头也不算围栏。
+    if super::defs::indent_cols(first) > 3 {
         return None;
     }
-    let marker = &t[..3];
+    let t = first.trim_start();
+    let ch = t.chars().next().filter(|&c| c == '`' || c == '~')?;
+    let open_len = t.chars().take_while(|&c| c == ch).count();
+    if open_len < 3 {
+        return None;
+    }
+    // 反引号围栏的 info string 不能含反引号（CommonMark）→ 不是围栏。
+    if ch == '`' && t[open_len..].contains('`') {
+        return None;
+    }
     // 语言名 = 信息字符串的第一段（```rust,ignore → rust）
-    let info = t[3..].trim();
+    let info = t[open_len..].trim();
     let lang = info.split(',').next().unwrap_or("").trim().to_string();
     // 正文 = 去掉首行（围栏行）与末尾的闭合围栏行
     let body = &src[nl + 1..];
     let trimmed = body.trim_end_matches(['\r', '\n']);
+    let closing = |line: &str| {
+        let l = line.trim_start();
+        let n = l.chars().take_while(|&c| c == ch).count();
+        n >= open_len && l[n..].trim_matches([' ', '\t']).is_empty()
+    };
     let code = match trimmed.rfind('\n') {
         Some(pos) => {
             let last = &trimmed[pos + 1..];
-            if last.trim_start().starts_with(marker) {
+            if closing(last) {
                 &trimmed[..pos + 1]
             } else {
                 trimmed
             }
         }
         None => {
-            if trimmed.trim_start().starts_with(marker) {
+            if closing(trimmed) {
                 ""
             } else {
                 trimmed
@@ -257,7 +296,7 @@ fn cut_appended(html: &mut String, defs: &DocDefs, block_start: usize, used: &Us
     };
     // 自引用是**最后**拼上去的 → 取脚注区之前的**最后一个**匹配，
     // 免得块内容里也写了同名引用时删错。
-    let needle = format!("<a href=\"#fn-{}\"", d.label);
+    let needle = format!("<a href=\"#fn-{}\"", href_label(&d.label));
     let Some(rel) = html[..section].rfind(&needle) else {
         return;
     };
@@ -276,7 +315,7 @@ fn cut_appended(html: &mut String, defs: &DocDefs, block_start: usize, used: &Us
         if f.label == d.label {
             continue;
         }
-        let needle = format!("id=\"fn-{}\"", f.label);
+        let needle = format!("id=\"fn-{}\"", href_label(&f.label));
         let Some(at) = html.find(&needle) else {
             continue;
         };
@@ -320,7 +359,7 @@ fn patch_footnote_ix(html: &mut String, defs: &DocDefs, used: &UsedDefs) {
         if f.ix == 0 {
             continue;
         }
-        let needle = format!("<a href=\"#fn-{}\"", f.label);
+        let needle = format!("<a href=\"#fn-{}\"", href_label(&f.label));
         let mut from = 0usize;
         while let Some(p) = html[from..].find(&needle) {
             let at = from + p;
@@ -349,9 +388,13 @@ fn patch_footnote_value(html: &mut String, defs: &DocDefs, used: &UsedDefs) {
         if f.ix == 0 {
             continue;
         }
-        let needle = format!("id=\"fn-{}\"", f.label);
+        let needle = format!("id=\"fn-{}\"", href_label(&f.label));
         if let Some(at) = html.find(&needle) {
-            let rep = format!("id=\"fn-{}\" value=\"{}\"", f.label, f.ix);
+            let rep = format!(
+                "id=\"fn-{}\" value=\"{}\"",
+                href_label(&f.label),
+                f.ix
+            );
             html.replace_range(at..at + needle.len(), &rep);
         }
     }
@@ -790,6 +833,40 @@ fn 单块渲染与整篇解析一致_脚注的各种摆法() {
         assert!(split_fence("    indented\n").is_none());
     }
 
+    /// 围栏长度按实际字符数算：4 反引号未闭合时内容行 ` ``` ` 不能被吞掉。
+    #[test]
+    fn 围栏拆分按实际长度且缩进代码块不算围栏() {
+        assert_eq!(
+            split_fence("````\n```\n").unwrap(),
+            (String::new(), "```".to_string())
+        );
+        assert_eq!(
+            split_fence("````\n```\n````").unwrap(),
+            (String::new(), "```\n".to_string())
+        );
+        assert_eq!(
+            split_fence("  ```rust\nfn main() {}\n  ```").unwrap(),
+            ("rust".to_string(), "fn main() {}\n".to_string())
+        );
+        // 4 空格 / 制表符缩进的是缩进代码块，不是围栏
+        assert!(split_fence("    ```rust\ncode\n    ```").is_none());
+        assert!(split_fence("\t```rust\ncode").is_none());
+    }
+
+    /// 未闭合的 4 反引号围栏：内容行 ` ``` ` 必须渲染出来（不能变空代码块）。
+    #[test]
+    fn 四反引号未闭合围栏的末行内容不丢() {
+        let doc = Document::new("````\n```\n");
+        let idx = BlockIndex::build(&doc);
+        let html = render_with_defs(&doc, &idx.blocks[0]);
+        assert_eq!(code_inner(&html), "```", "内容行被吞：{html}");
+        // 闭合的 4 反引号围栏：内容行是代码，不是闭合围栏
+        let doc = Document::new("````\n```\n````\n");
+        let idx = BlockIndex::build(&doc);
+        let html = render_with_defs(&doc, &idx.blocks[0]);
+        assert_eq!(code_inner(&html), "```\n", "{html}");
+    }
+
     /// mermaid / math 的代码块**不能**上语法高亮（前端要接管它们）。
     #[test]
     fn 前端渲染的语言不高亮() {
@@ -872,5 +949,194 @@ fn 单块渲染与整篇解析一致_脚注的各种摆法() {
             "单块渲染 {:.1} µs，超过 1 ms 的验收口径",
             per * 1e6
         );
+    }
+
+    /// 非 ASCII 脚注标签：comrak 的 id/href 会 percent-encode（大写的 `%XX`），
+    /// needle 也必须用同一编码，否则编号、定义锚点、value 与自引用清理全失效。
+    #[test]
+    fn 非ASCII脚注标签编号与定义块正确() {
+        for (label, enc) in [("笔记", "%E7%AC%94%E8%AE%B0"), ("😀", "%F0%9F%98%80")] {
+            let src = format!("甲[^b]\n\n乙[^{label}]\n\n[^b]: B\n\n[^{label}]: 中文\n");
+            let doc = Document::new(&src);
+            let idx = BlockIndex::build(&doc);
+            let defs = DocDefs::scan(&src);
+            assert_eq!(defs.footnote("b").unwrap().ix, 1);
+            assert_eq!(defs.footnote(label).unwrap().ix, 2, "标签 {label}");
+
+            // 引用块：第二个脚注引用应改写为文档级编号 2
+            let ref_src = format!("乙[^{label}]");
+            let ref_block = idx
+                .blocks
+                .iter()
+                .find(|b| b.source(&doc) == ref_src)
+                .expect("找不到引用块");
+            let html = render_block(&doc, ref_block, &defs);
+            assert!(
+                html.contains(&format!("href=\"#fn-{enc}\"")),
+                "{label}: 引用 href 不对：{html}"
+            );
+            assert!(html.contains("data-footnote-ref>2</a>"), "{label}: 编号应为 2：{html}");
+            assert!(!html.contains("data-footnote-ref>1</a>"), "{label}: 编号没改：{html}");
+            assert!(!html.contains("data-sourcepos"), "{label}: {html}");
+
+            // 定义块：锚点带 value=2，自引用段落与回退箭头清掉，不留 data-sourcepos
+            let def_src = format!("[^{label}]: 中文");
+            let def_block = idx
+                .blocks
+                .iter()
+                .find(|b| b.source(&doc) == def_src)
+                .expect("找不到定义块");
+            let dhtml = render_block(&doc, def_block, &defs);
+            assert!(
+                dhtml.contains(&format!("id=\"fn-{enc}\" value=\"2\"")),
+                "{label}: 定义锚点/value 不对：{dhtml}"
+            );
+            assert!(!dhtml.contains("data-sourcepos"), "{label}: 自引用段没切掉：{dhtml}");
+            assert!(!dhtml.contains("fnref"), "{label}: 自引用 sup 残留：{dhtml}");
+            assert!(!dhtml.contains("footnote-backref"), "{label}: 回退箭头残留：{dhtml}");
+            assert!(dhtml.contains("中文"), "{label}: 定义内容丢了：{dhtml}");
+            assert!(!dhtml.contains("></p>"), "{label}: 留下空段：{dhtml}");
+
+            // ASCII 脚注定义块回归
+            let bdef = idx
+                .blocks
+                .iter()
+                .find(|b| b.source(&doc) == "[^b]: B")
+                .expect("找不到 ASCII 定义块");
+            let bhtml = render_block(&doc, bdef, &defs);
+            assert!(bhtml.contains("id=\"fn-b\" value=\"1\""), "{bhtml}");
+            assert!(!bhtml.contains("data-sourcepos"), "{bhtml}");
+            assert!(!bhtml.contains("fnref"), "{bhtml}");
+            assert!(!bhtml.contains("footnote-backref"), "{bhtml}");
+        }
+    }
+
+    /// 非 ASCII 脚注定义里引用另一个脚注：后缀占位 `<li>` 也要按编码后的 id 清掉。
+    #[test]
+    fn 非ASCII脚注定义引用其他脚注时占位项被清掉() {
+        let src = "正文[^甲]\n\n[^甲]: A 里引用了[^乙]\n\n[^乙]: B 的内容\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let defs = DocDefs::scan(src);
+        let def_block = idx
+            .blocks
+            .iter()
+            .find(|b| b.source(&doc).starts_with("[^甲]:"))
+            .expect("找不到定义块");
+        let html = render_block(&doc, def_block, &defs);
+        assert!(
+            html.contains("id=\"fn-%E7%94%B2\" value=\"1\""),
+            "自己的锚点/value 不对：{html}"
+        );
+        assert!(
+            !html.contains("id=\"fn-%E4%B9%99\""),
+            "占位脚注项没删掉：{html}"
+        );
+        assert!(
+            html.contains("href=\"#fn-%E4%B9%99\""),
+            "块里的真引用被误删：{html}"
+        );
+        assert!(
+            html.contains("data-footnote-ref>2</a>"),
+            "乙 应是文档级 2 号：{html}"
+        );
+        assert!(
+            !html.contains("id=\"fnref-%E7%94%B2\""),
+            "自引用 sup 残留：{html}"
+        );
+        assert!(!html.contains("data-sourcepos"), "{html}");
+        assert!(!html.contains("footnote-backref"), "{html}");
+    }
+
+    /// 缩进 1–3 格的围栏：块起点在行首（含缩进），`data-src` 也须从 0 开始，
+    /// 否则块内偏移 0/1 没有元素可挂、光标映射不到 DOM。
+    #[test]
+    #[allow(non_snake_case)]
+    fn 缩进围栏的data_src从块起点开始() {
+        let src = "  ```rust\nfn main() {}\n  ```\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let code = idx
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::CodeBlock)
+            .expect("应该有代码块");
+        assert_eq!(code.start_byte, 0);
+        let html = render_with_defs(&doc, code);
+        let end = code.source(&doc).encode_utf16().count();
+        assert_eq!(end, 28);
+        assert!(
+            html.contains(&format!("data-src=\"0:{end}\"")),
+            "data-src 没对齐块起点：{html}"
+        );
+        assert!(!html.contains("data-src=\"2:"), "还是从缩进后开始：{html}");
+        assert!(html.contains("hl-keyword"), "高亮丢了：{html}");
+
+        // 无缩进围栏回归
+        let doc = Document::new("```rust\nfn main() {}\n```\n");
+        let idx = BlockIndex::build(&doc);
+        let code = idx
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::CodeBlock)
+            .unwrap();
+        let html = render_with_defs(&doc, code);
+        assert!(html.contains("data-src=\"0:24\""), "{html}");
+
+        // 4 空格缩进代码块同样从块起点 0 开始（不是缩进后的 4）
+        let doc = Document::new("    indented code\n");
+        let idx = BlockIndex::build(&doc);
+        let code = idx
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::CodeBlock)
+            .unwrap();
+        let html = render_with_defs(&doc, code);
+        assert!(html.contains("data-src=\"0:17\""), "{html}");
+    }
+
+    /// `[^a b]:` 含空格标签不是脚注定义：该行仍作为普通段落可见，
+    /// 引用退化成字面文本（不能拼出 `href="x"` 的坏链接），合法脚注编号不受影响。
+    #[test]
+    #[allow(non_snake_case)]
+    fn 空格标签脚注不产生坏链接且编号正确() {
+        let src = "甲[^a b] 乙[^b]\n\n[^a b]: 空格标签\n\n[^b]: B\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let defs = DocDefs::scan(src);
+        assert_eq!(defs.footnotes.len(), 1);
+        assert_eq!(defs.footnotes[0].label, "b");
+        assert_eq!(defs.footnotes[0].ix, 1);
+        for w in idx.blocks.windows(2) {
+            assert!(
+                w[0].end_byte <= w[1].start_byte,
+                "块重叠：{:?}",
+                idx.blocks
+            );
+        }
+
+        let first = idx
+            .blocks
+            .iter()
+            .find(|b| b.source(&doc) == "甲[^a b] 乙[^b]")
+            .unwrap();
+        let html = render_block(&doc, first, &defs);
+        assert!(!html.contains("href=\"x\""), "拼出了坏链接：{html}");
+        assert!(html.contains(">^a b</a>"), "应解析成链接定义：{html}");
+        assert!(html.contains("href=\"#fn-b\""), "b 引用没解析：{html}");
+        assert!(
+            html.contains("data-footnote-ref>1</a>"),
+            "b 应是 1 号：{html}"
+        );
+        assert!(!html.contains("data-sourcepos"), "{html}");
+
+        let sp = idx
+            .blocks
+            .iter()
+            .find(|b| b.source(&doc) == "[^a b]: 空格标签")
+            .expect("空格标签行应成为可见的引用定义块");
+        assert_eq!(sp.kind, BlockKind::RefDef);
+        let sp_html = render_block(&doc, sp, &defs);
+        assert!(sp_html.contains("空格标签"), "标签行不可见：{sp_html}");
     }
 }

@@ -283,12 +283,12 @@ pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
     let lines = match b.kind {
         BlockKind::CodeBlock => {
             let src = b.source(doc);
-            let fenced = src.starts_with("```") || src.starts_with("~~~");
             let n = (b.end_line - b.start_line + 1) as u32;
-            if fenced {
-                n.saturating_sub(2)
-            } else {
-                n
+            match fence_state(src) {
+                // 闭合围栏：扣开/闭两行；未闭合围栏只有开围栏一行要扣。
+                Some(true) => n.saturating_sub(2),
+                Some(false) => n.saturating_sub(1),
+                None => n,
             }
         }
         _ => (b.end_line - b.start_line + 1) as u32,
@@ -305,6 +305,33 @@ pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
         u16_start: doc.byte_to_utf16(b.start_byte) as u32,
         start_line: b.start_line as u32,
     }
+}
+
+/// 代码块源码是不是围栏块；是则返回 `Some(是否闭合)`。
+///
+/// 前导缩进 ≤ 3 列才算围栏（4 列/制表符是缩进代码块，哪怕内容以 ```` ``` ```` 开头）；
+/// 末行是同字符、长度不短于开围栏且后面只有空白的围栏才算闭合。
+fn fence_state(src: &str) -> Option<bool> {
+    let first = src.lines().next()?;
+    if super::defs::indent_cols(first) > 3 {
+        return None;
+    }
+    let head = first.trim_start();
+    let ch = head.chars().next().filter(|&c| c == '`' || c == '~')?;
+    let open_len = head.chars().take_while(|&c| c == ch).count();
+    if open_len < 3 {
+        return None;
+    }
+    // 反引号围栏的 info string 不能含反引号（CommonMark）→ 不是围栏。
+    if ch == '`' && head[open_len..].contains('`') {
+        return None;
+    }
+    let last = src.trim_end_matches(['\r', '\n']).rsplit('\n').next()?;
+    let tail = last.trim_start();
+    let close_len = tail.chars().take_while(|&c| c == ch).count();
+    let closed = close_len >= open_len
+        && tail[close_len..].trim_matches([' ', '\t']).is_empty();
+    Some(closed)
 }
 
 #[cfg(test)]
@@ -859,5 +886,56 @@ fn main() {
             let needle = format!("{name}: {code},");
             assert!(ts.contains(&needle), "前端 KIND 表里没有 {needle}");
         }
+    }
+
+    /// 缩进 1–3 格的围栏仍是合法围栏：行数只扣开/闭两行（不是 3 行）。
+    #[test]
+    fn 缩进围栏的行数正确() {
+        for src in [
+            "  ```rust\nfn main() {}\n  ```\n",
+            "   ~~~\ncode\n   ~~~\n",
+            "   ```\ncode\n   ```\n",
+        ] {
+            let doc = Document::new(src);
+            let idx = BlockIndex::build(&doc);
+            let code = idx
+                .blocks
+                .iter()
+                .find(|b| b.kind == BlockKind::CodeBlock)
+                .expect("应该有代码块");
+            assert_eq!(meta_of(&doc, code).lines, 1, "{src:?}");
+        }
+
+        // 未闭合围栏只有开围栏一行要扣（内容行保留）
+        let doc = Document::new(" ```\nunclosed\n");
+        let idx = BlockIndex::build(&doc);
+        let code = idx
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::CodeBlock)
+            .unwrap();
+        assert_eq!(meta_of(&doc, code).lines, 1);
+
+        // 4 列缩进（空格或 tab）是缩进代码块，哪怕内容以围栏记号开头也不能扣围栏行
+        for src in ["    ```rust\n", "\t```rust\n", "    ~~~\n"] {
+            let doc = Document::new(src);
+            let idx = BlockIndex::build(&doc);
+            let code = idx
+                .blocks
+                .iter()
+                .find(|b| b.kind == BlockKind::CodeBlock)
+                .unwrap();
+            assert_eq!(meta_of(&doc, code).lines, 1, "{src:?}");
+        }
+
+        // 4 反引号 opener 里的一行 ``` 不是闭合围栏 → 内容行不能丢
+        let doc = Document::new("````\n```\n");
+        let idx = BlockIndex::build(&doc);
+        let code = idx
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::CodeBlock)
+            .unwrap();
+        assert_eq!(meta_of(&doc, code).lines, 1, "内容行 ``` 不是闭合围栏");
     }
 }

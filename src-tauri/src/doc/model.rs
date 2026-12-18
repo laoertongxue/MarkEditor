@@ -48,9 +48,13 @@ pub struct Document {
 
 impl Document {
     pub fn new(text: &str) -> Self {
-        let (line_starts, line_utf16_starts) = split_lines(text, 0, 0);
+        // comrak 把裸 `\r`（旧 Mac CR-only）也当换行，但行模型只认 `\n`
+        // → 不归一就会让 sourcepos 行号错位、块区间越界/重叠甚至 panic。
+        // 只改孤立 `\r`；`\r\n` 原样保留（Model B 的 CRLF 字节保持）。
+        let text = normalize_bare_cr(text);
+        let (line_starts, line_utf16_starts) = split_lines(&text, 0, 0);
         Self {
-            text: text.to_string(),
+            text: text.into_owned(),
             line_starts,
             line_utf16_starts,
             #[cfg(test)]
@@ -291,6 +295,23 @@ impl Document {
     }
 }
 
+/// 把孤立的 `\r`（不后随 `\n`）规范成 `\n`；`\r\n` 原样保留。
+///
+/// 旧 Mac CR-only 文件因此会在内存里以 LF 表示，保存时写回 LF（接受）；
+/// CRLF 文档仍逐字节保留（Model B）。
+fn normalize_bare_cr(s: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let isolated = |i: usize| bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n');
+    if !(0..bytes.len()).any(isolated) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in s.char_indices() {
+        out.push(if isolated(i) { '\n' } else { ch });
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// 把 `s` 按行切开，返回每行的起始字节偏移与起始 UTF-16 偏移。
 ///
 /// 行的划分与 `str::split('\n')` 一致：`"a\nb"` 是 2 行，行首为 `[0, 2]`。
@@ -500,6 +521,18 @@ mod tests {
         assert_eq!(d.line_count(), 1);
         assert_eq!(d.byte_to_utf16(0), 0);
         assert_eq!(d.utf16_to_byte(0), 0);
+    }
+
+    /// 旧 Mac 裸 `\r` 归一成 `\n` 存进内存；`\r\n` 仍逐字节保留。
+    #[test]
+    fn 裸CR规范成LF而CRLF保持() {
+        assert_eq!(Document::new("a\rb\r\nc\r\r\n").text(), "a\nb\r\nc\n\r\n");
+        assert_eq!(Document::new("a\r\rb\r").text(), "a\n\nb\n");
+        assert_eq!(Document::new("a\r\nb\r\n").text(), "a\r\nb\r\n");
+        // 归一后行首表与 `split('\n')` 口径一致
+        let d = Document::new("a\nb\rc\r\n");
+        assert_eq!(d.line_count(), d.text().split('\n').count());
+        assert_eq!(d.text(), "a\nb\nc\r\n");
     }
 
     fn same_lines(got: &Document, text: &str) {

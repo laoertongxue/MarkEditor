@@ -94,11 +94,17 @@ fn label_ok(label: &str) -> bool {
     !l.is_empty() && !l.contains('[') && !l.contains(['\t', '\r', '\n']) && l.len() <= 999
 }
 
+/// 脚注标签不能含空白（comrak 的脚注定义扫描器排除了空格/制表符等；
+/// 含空白的 `[^a b]:` 会被 comrak 当普通段落，我们也不能当脚注定义）。
+fn footnote_label_ok(label: &str) -> bool {
+    label_ok(label) && !label.chars().any(char::is_whitespace)
+}
+
 /// CommonMark 的缩进宽度（**列**，不是字节）。
 ///
 /// 制表符推进到下一个 4 的倍数（CommonMark 0.30）→ `\t[a]: url` 是**缩进代码块**，
 /// 不是顶层定义；按字节算会把它当成"1 字节缩进"→ 认成定义 → 跟代码块**重叠**。
-fn indent_cols(line: &str) -> usize {
+pub(crate) fn indent_cols(line: &str) -> usize {
     let mut cols = 0usize;
     for ch in line.chars() {
         match ch {
@@ -730,15 +736,24 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
         let mut def: Option<(bool, &str, &str)> = None;
         if cols <= 3 {
             if let Some((label, is_footnote, after)) = parse_def_line(content) {
-                let ok = if is_footnote {
-                    // 脚注定义能打断段落 → 不看上一行。
-                    label_ok(label)
+                if is_footnote && !footnote_label_ok(label) {
+                    // 含空白的 `[^a b]:` 不是脚注定义；comrak 会把它当普通链接
+                    // 引用定义（标签含 `^`）→ 按链接定义收，定义行才不会从块里消失。
+                    let link_label = &content[1..2 + label.len()];
+                    if prev == LineKind::Block && is_link_ref_def(link_label, after) {
+                        def = Some((false, link_label, after));
+                    }
                 } else {
-                    // 链接引用定义不能打断段落 → 上一行必须是"块起始"那一类。
-                    prev == LineKind::Block && is_link_ref_def(label, after)
-                };
-                if ok {
-                    def = Some((is_footnote, label, after));
+                    let ok = if is_footnote {
+                        // 脚注定义能打断段落 → 不看上一行。
+                        true
+                    } else {
+                        // 链接引用定义不能打断段落 → 上一行必须是"块起始"那一类。
+                        prev == LineKind::Block && is_link_ref_def(label, after)
+                    };
+                    if ok {
+                        def = Some((is_footnote, label, after));
+                    }
                 }
             }
         }
@@ -764,7 +779,10 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
                     if indent_cols(next) <= 3 {
                         // 下一个脚注定义 → 结束当前脚注（它自己成一个定义）
                         if let Some((label, true, _)) = parse_def_line(ncontent) {
-                            if !label.is_empty() {
+                            // 标签含空白的不算脚注定义（comrak 也不会在那里断开）
+                            if !label.is_empty()
+                                && !label.chars().any(char::is_whitespace)
+                            {
                                 break;
                             }
                         }
@@ -852,7 +870,9 @@ pub fn used_labels(src: &str) -> UsedDefs {
             if !name.is_empty() {
                 out.footnotes.push(name.to_lowercase());
             }
-        } else if !inner.is_empty() {
+        }
+        // `[^a b]` 这类含空白的标签不是脚注，但可能是标签带 `^` 的链接引用。
+        if !inner.is_empty() {
             out.refs.push(inner.to_lowercase());
         }
         i = i + 1 + close + 1;
@@ -1234,5 +1254,39 @@ mod tests {
         // "[文字][Doc]" → 文字与 Doc 都算；"[折叠][]" → 折叠
         assert!(used.refs.contains(&"doc".to_string()));
         assert!(used.refs.contains(&"折叠".to_string()));
+    }
+
+    /// 脚注标签含空白不是定义（comrak 的脚注扫描器不认）；
+    /// 否则定义行从块里消失、后续脚注编号错、引用被拼成坏链接。
+    #[test]
+    fn 脚注标签含空白不算定义() {
+        for line in [
+            "[^a b]: 空格标签\n",
+            "[^a\tb]: 制表符\n",
+            "[^a\u{3000}b]: 全角空格\n",
+            "[^ ]: 只有空格\n",
+            "[^]: 空标签\n",
+        ] {
+            let defs = DocDefs::scan(line);
+            assert!(
+                defs.footnotes.is_empty(),
+                "{line:?} 不该算脚注定义：{:?}",
+                defs.footnotes
+            );
+            assert!(scan_def_lines(line).iter().all(|d| !d.is_footnote), "{line:?}");
+        }
+
+        // 链接引用定义标签允许空格（不能误伤）
+        let text = "[a b]: http://example.com\n\n正文 [a b]\n";
+        let defs = DocDefs::scan(text);
+        assert_eq!(defs.refs.len(), 1, "带空格的链接标签要认：{:?}", defs.refs);
+        assert_eq!(defs.refs[0].label, "a b");
+
+        // 合法脚注旁边有空格标签：只认合法的那个，编号不错
+        let text = "甲[^a b] 乙[^b]\n\n[^a b]: 空格标签\n\n[^b]: B\n";
+        let defs = DocDefs::scan(text);
+        assert_eq!(defs.footnotes.len(), 1);
+        assert_eq!(defs.footnotes[0].label, "b");
+        assert_eq!(defs.footnotes[0].ix, 1, "空格标签不该占编号");
     }
 }

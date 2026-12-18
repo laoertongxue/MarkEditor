@@ -246,6 +246,34 @@ mod tests {
         assert!(DocSession::open("definitely-not-here-12345.md").is_err());
     }
 
+    /// 旧 Mac CR-only 文件：打开时块索引/meta/按需渲染都不能因越界或重叠 panic；
+    /// 保存时按内存里的 LF 规范写回。
+    #[test]
+    #[allow(non_snake_case)]
+    fn 裸CR文件能打开渲染并按LF保存() {
+        let p = std::env::temp_dir().join(format!(
+            "md_editor_cr_open_test_{}.md",
+            std::process::id()
+        ));
+        std::fs::write(&p, "alpha\rbeta\r\r# 标题\r\r[c]: http://x\r").unwrap();
+        let mut s = DocSession::open(p.to_str().unwrap()).unwrap();
+        let meta = s.meta();
+        assert_eq!(meta.block_count, 3, "块数不对：{:?}", meta.blocks);
+        assert_eq!(meta.blocks[0].kind, kind::PARAGRAPH);
+        assert_eq!(meta.blocks[1].kind, kind::H1);
+        assert_eq!(meta.blocks[2].kind, kind::REFDEF);
+        let htmls = s.blocks_html(0, meta.block_count as usize);
+        assert_eq!(htmls.len(), 3);
+        assert!(htmls.iter().all(|h| !h.contains("data-sourcepos")));
+        assert!(htmls[0].contains("alpha"));
+        s.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "alpha\nbeta\n\n# 标题\n\n[c]: http://x\n"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn 同长度同修改时间的外部改写也会被检测() {
         let p = std::env::temp_dir().join(format!("md_editor_stamp_test_{}.md", std::process::id()));

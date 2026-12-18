@@ -15,7 +15,7 @@ assert.equal(tableAddRow(plain).split('\n').at(-1), '  |  |  ')
 // 合并保留首尾列与数据
 const merged = tableMerge(plain, 0, 0, 0, 1)
 assert.ok(merged.includes('colspan="2">a<'), 'merged header keeps first cell')
-assert.ok(merged.includes('<td>c</td>'), 'merged header keeps last col')
+assert.ok(merged.includes('<th>c</th>'), 'merged header keeps last col as <th>')
 for (const cell of ['1', '2', '3', '5', '6']) assert.ok(merged.includes(`<td>${cell}</td>`), `keeps cell ${cell}`)
 assert.equal(merged.includes('>b<'), false, 'merged-away header cell should disappear')
 // 在首列右侧插列：4 列且原有数据不丢

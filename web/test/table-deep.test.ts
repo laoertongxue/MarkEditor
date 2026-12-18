@@ -1,0 +1,406 @@
+// 2026-12-18 表格语义/交互深挖修复：转义竖线、Tab 光标落点、合并保留内联/对齐、合并后 HTML 表操作、列宽幂等。
+// 纯函数行为测试（不依赖 Rust / DOM）；main.ts 接线另见本文件末尾静态守卫。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import {
+  isHtmlTable,
+  isTable,
+  tableAddRow,
+  tableAlign,
+  tableCellOffset,
+  tableCellStart,
+  tableColIndex,
+  tableColWidths,
+  tableDataIndex,
+  tableDeleteRow,
+  tableDeleteRowAt,
+  tableInsertCol,
+  tableInsertColAt,
+  tableMerge,
+  tableNav,
+  tableRowCount,
+  tableSetColWidth,
+} from '../src/markup-edit.ts'
+
+const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret) + text + src.slice(caret)
+
+// ---------------------------------------------------------------------------
+// 1) 转义竖线 \|（UX-10 / B-14）：奇数反斜杠转义的竖线是格内字面量，\\| 仍是分隔符
+// ---------------------------------------------------------------------------
+{
+  const src = '| 甲 \\| 乙 | 丙 |\n| --- | --- |\n| 1 \\| 2 | 3 |'
+  assert.equal(isTable(src), true)
+  assert.equal(tableRowCount(src), 2, 'escaped pipes: header + 1 data row')
+  assert.equal(tableDataIndex(src, src.indexOf('乙')), 0, 'escaped pipe stays in first cell')
+  assert.equal(tableDataIndex(src, src.indexOf('丙')), 1)
+  assert.equal(tableDataIndex(src, src.indexOf('3')), 3)
+  assert.equal(tableColIndex(src, src.indexOf('甲')), 0)
+  assert.equal(tableColIndex(src, src.indexOf('乙')), 0, 'column after \\| is still col 0')
+  assert.equal(tableColIndex(src, src.indexOf('丙')), 1)
+  assert.equal(tableColIndex(src, src.indexOf('3')), 1)
+
+  // 加行：2 列 → 2 格（旧实现按裸 | 数成 3 列 → 3 格）
+  assert.equal(tableAddRow(src), `${src}\n|  |  |`)
+
+  // 右侧插列：不把「甲 \| 乙」从 \| 处劈开
+  const ins = tableInsertColAt(src, 0)
+  assert.equal(ins, '| 甲 \\| 乙 |  | 丙 |\n| --- | --- | --- |\n| 1 \\| 2 |  | 3 |')
+  // tableInsertCol 用光标所在 cell 定位，光标在转义竖线两侧都属于第 0 列
+  assert.equal(tableInsertCol(src, src.indexOf('乙')), ins)
+  assert.equal(tableInsertCol(src, src.indexOf('丙')), tableInsertColAt(src, 1))
+
+  // 删除行 / 表头保护
+  assert.equal(tableDeleteRowAt(src, 1), '| 甲 \\| 乙 | 丙 |\n| --- | --- |')
+  assert.equal(tableDeleteRowAt(src, 0), src, 'header row must not be deleted')
+  assert.equal(tableDeleteRow(src, src.indexOf('3')), '| 甲 \\| 乙 | 丙 |\n| --- | --- |')
+  assert.equal(tableDeleteRow(src, src.indexOf('甲')), src, 'header row must not be deleted')
+
+  // 对齐不改写含 \| 的格内容
+  assert.equal(
+    tableAlign(src, 'center'),
+    '| 甲 \\| 乙 | 丙 |\n| :---: | :---: |\n| 1 \\| 2 | 3 |',
+  )
+
+  // 合并：第一列垂直合并后内容含字面 |，不丢字、不裂成多列
+  const merged = tableMerge(src, 0, 0, 1, 0)
+  assert.ok(merged.includes('<th rowspan="2">甲 | 乙</th>'), 'merged header keeps literal pipe content')
+  assert.ok(merged.includes('<th>丙</th>'))
+  assert.ok(merged.includes('<td>3</td>'))
+  assert.equal(merged.includes('\\|'), false, 'escape consumed in rendered HTML')
+
+  // 列宽：按 2 列数组记账，不因为 \| 多出第 3 列
+  const sized = tableSetColWidth(src, 1, 200)
+  assert.deepEqual(tableColWidths(sized), [0, 200])
+  assert.ok(sized.includes('<!-- mo-cols: 0,200 -->'))
+  // 加行/插列时保留注释且注释仍在表体之后
+  const added = tableAddRow(sized)
+  assert.ok(added.endsWith('\n|  |  |\n<!-- mo-cols: 0,200 -->'))
+  const insSized = tableInsertColAt(sized, 0)
+  assert.ok(insSized.endsWith('\n<!-- mo-cols: 0,200 -->'))
+  assert.equal(isTable(insSized), true)
+
+  // Tab 导航与 cell 起点
+  assert.equal(tableNav(src, src.indexOf('甲'), 1), src.indexOf('丙'))
+  assert.equal(tableNav(src, src.indexOf('丙'), -1), src.indexOf('甲'))
+  assert.equal(tableNav(src, src.indexOf('3'), 1), 'add')
+  assert.equal(tableCellStart(src, 0, 0), src.indexOf('甲'))
+  assert.equal(tableCellStart(src, 0, 1), src.indexOf('丙'))
+  assert.equal(tableCellStart(src, 1, 0), src.indexOf('1'))
+}
+{
+  // \\| （偶数个反斜杠）仍是分隔符；\\\| 才转义
+  const even = '| a \\\\| b | c |\n| --- | --- |\n| 1 | 2 |'
+  assert.equal(isTable(even), true)
+  assert.equal(tableAddRow(even).split('\n').at(-1), '|  |  |  |', 'even backslashes still split: 3 columns')
+  assert.equal(tableInsertColAt(even, 0).split('\n')[0], '| a \\\\|  | b | c |')
+  const odd3 = '| a \\\\\\| b | c |\n| --- | --- |\n| 1 | 2 |'
+  assert.equal(tableAddRow(odd3).split('\n').at(-1), '|  |  |', 'odd backslashes escape the pipe: 2 columns')
+  assert.equal(tableCellStart(odd3, 0, 0), odd3.indexOf('a'))
+  assert.equal(tableCellStart(odd3, 0, 1), odd3.indexOf('c'))
+}
+
+// ---------------------------------------------------------------------------
+// 2) Tab / 加行加列光标落点（B-13 / B-20 / UX-04）
+// ---------------------------------------------------------------------------
+{
+  const spaced = '|   x |  y |\n| --- | --- |\n|  z | w |'
+  // 内容起点跳过前导空白，不是格区间起点
+  assert.equal(tableCellStart(spaced, 0, 0), spaced.indexOf('x'))
+  assert.equal(tableCellStart(spaced, 0, 1), spaced.indexOf('y'))
+  assert.equal(tableCellStart(spaced, 1, 0), spaced.indexOf('z'))
+  // 旧 tableCellOffset 保留“格结构起点”语义（兼容既有调用/测试），不回归
+  assert.equal(tableCellOffset(spaced, spaced.indexOf('x'), 1), spaced.indexOf('|', spaced.indexOf('x')) + 1)
+
+  // Tab 向右 → 内容起点；Shift+Tab 向左 → 也放内容起点（一致行为）
+  assert.equal(tableNav(spaced, spaced.indexOf('x'), 1), spaced.indexOf('y'))
+  assert.equal(tableNav(spaced, spaced.indexOf('y'), -1), spaced.indexOf('x'))
+  assert.equal(tableNav(spaced, spaced.indexOf('z'), -1), spaced.indexOf('y'))
+  // 首格 Shift+Tab 返回 null，让调用方 preventDefault 留在编辑器（而不是焦点逃逸）
+  assert.equal(tableNav(spaced, spaced.indexOf('x'), -1), null)
+  // 末格 Tab → 'add'，不是绕回表头第一格
+  assert.equal(tableNav(spaced, spaced.indexOf('w'), 1), 'add')
+  // 光标在块尾（尾 | 之后/注释之后）时 Tab 也不该绕回表头
+  assert.equal(tableNav(spaced, spaced.length, 1), 'add')
+  assert.equal(tableNav(spaced, spaced.length, -1), spaced.indexOf('w'))
+
+  // 末格 Tab 加行：新行第一格内容起点；直接输入落在格内而不是尾 | 之外
+  const next = tableAddRow(spaced)
+  const row = tableRowCount(next) - 1
+  const caret = tableCellStart(next, row, 0)
+  assert.ok(caret != null, 'new row first cell caret exists')
+  assert.equal(tableNav(spaced, spaced.indexOf('w'), 1), 'add')
+  let typed = typeAt(next, caret, 'new')
+  assert.equal(tableColIndex(typed, caret), 0, 'typed text belongs to first column')
+  assert.equal(tableDataIndex(typed, caret), 4, 'typed text is inside new row first cell')
+  assert.equal(tableRowCount(typed), 3)
+  const lastLine = typed.split('\n').at(-1)!
+  assert.ok(lastLine.startsWith('|') && lastLine.endsWith('|'), 'new row keeps outer pipes')
+  assert.ok(lastLine.includes('new'), 'typed text visible in row')
+  assert.ok(lastLine.indexOf('new') < lastLine.lastIndexOf('|'), 'typed text is before trailing pipe, inside the cell')
+
+  // 右侧加列（菜单场景）：新列内容起点落在新增空列，输入不会跑到表外
+  const ins = tableInsertColAt(spaced, 0)
+  const c2 = tableCellStart(ins, 0, 1)
+  assert.ok(c2 != null)
+  typed = typeAt(ins, c2, 'k')
+  assert.equal(tableColIndex(typed, c2), 1, 'typed text lands in the new column')
+  assert.equal(isTable(typed), true)
+  assert.equal(tableRowCount(typed), 2)
+  assert.ok(typed.split('\n')[0]!.includes('k'))
+}
+{
+  // 无首尾竖线的表也按内容起点
+  const plain = 'a | b | c\n--- | --- | ---\n1 | 2 | 3'
+  assert.equal(tableNav(plain, 0, 1), plain.indexOf('b'))
+  assert.equal(tableNav(plain, plain.indexOf('b'), -1), 0)
+  assert.equal(tableNav(plain, plain.indexOf('c'), 1), plain.indexOf('1'), 'header last cell Tab goes to next row first cell')
+  assert.equal(tableNav(plain, plain.indexOf('3'), 1), 'add')
+  assert.equal(tableCellStart(plain, 1, 2), plain.indexOf('3'))
+}
+
+// ---------------------------------------------------------------------------
+// 3) 合并保留内联 Markdown / 表头 / 对齐 / 列宽；不输出空 <tr></tr>
+// ---------------------------------------------------------------------------
+{
+  const md =
+    '| **粗体** | `code` | [链接](https://e.com) |\n' +
+    '| :---: | ---: | :--- |\n' +
+    '| 甲 ==高亮== | *斜体* | ~~删~~ |\n' +
+    '| 4 | 5 | 6 |'
+  const merged = tableMerge(md, 0, 0, 0, 1)
+  assert.equal(isTable(merged), false)
+  assert.equal(isHtmlTable(merged), true)
+  // 表头 <th>，合并的左上格带 colspan/rowspan + 对齐
+  assert.ok(
+    merged.includes('<th colspan="2" style="text-align:center"><strong>粗体</strong></th>'),
+    'header th keeps colspan/style/strong',
+  )
+  assert.ok(
+    merged.includes('<th style="text-align:left"><a href="https://e.com">链接</a></th>'),
+    'link rendered as HTML in header th',
+  )
+  // 数据格保留内联格式与各自列对齐
+  assert.ok(merged.includes('<td style="text-align:left"><del>删</del></td>'))
+  assert.ok(merged.includes('<td style="text-align:center">甲 <mark>高亮</mark></td>'))
+  assert.ok(merged.includes('<td style="text-align:right"><em>斜体</em></td>'))
+  assert.ok(merged.includes('<td style="text-align:center">4</td><td style="text-align:right">5</td><td style="text-align:left">6</td>'))
+  // 不再出现字面 Markdown
+  for (const literal of ['**粗体**', '[链接]', '==高亮==', '*斜体*', '~~删~~', '`code`']) {
+    assert.equal(merged.includes(literal), false, `no literal markdown: ${literal}`)
+  }
+  // 被合并的格消失（code 在合并区内）
+  assert.equal(merged.includes('code'), false)
+  assert.ok(merged.includes('<thead>') && merged.includes('<tbody>'))
+  assert.equal(merged.includes('</th></tr>\n<tr><td colspan="2"'), false)
+
+  // 垂直合并保留 rowspan（右侧还有未覆盖列时）
+  const part = '| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |'
+  const pm = tableMerge(part, 1, 0, 2, 0)
+  assert.ok(pm.includes('<th>a</th>') && pm.includes('<th>b</th>') && pm.includes('<th>c</th>'))
+  assert.ok(pm.includes('<td rowspan="2">1</td>'), 'partial vertical merge keeps rowspan')
+  assert.ok(pm.includes('<tr><td>5</td><td>6</td></tr>'), 'row covered only in col 0 still emitted')
+  assert.equal(tableRowCount(pm), 3)
+
+  // 整行宽合并：不为完全被 rowspan 覆盖的行输出空 <tr></tr>，且不残留会吞新行的 rowspan
+  const full = '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |'
+  const fm = tableMerge(full, 1, 0, 2, 1)
+  assert.equal(fm.includes('<tr></tr>'), false, 'no empty <tr></tr> for fully covered row')
+  assert.equal((fm.match(/<tr>/g) ?? []).length, 2, 'header row + one merged body row')
+  assert.equal(tableRowCount(fm), 2)
+  assert.equal(fm.includes('rowspan'), false, 'effective rowspan shrinks when covered rows are dropped')
+  assert.ok(fm.includes('<td colspan="2">1</td>'))
+  // 合并后还能正常“下方加一行”，新行 2 格且光标在第一格
+  const fmAdded = tableAddRow(fm)
+  assert.ok(fmAdded.includes('<tr><td></td><td></td></tr>'), 'HTML add row emits correct td count')
+  assert.equal(tableRowCount(fmAdded), 3)
+  let c = tableCellStart(fmAdded, 2, 0)
+  assert.ok(c != null)
+  c = tableCellStart(fmAdded, tableRowCount(fmAdded) - 1, 0)!
+  const fmTyped = typeAt(fmAdded, c, 'x')
+  assert.ok(fmTyped.includes('<td>x</td><td></td>'), 'typing in new row first cell stays inside td')
+}
+{
+  // 行内 Markdown 细节：<br>、原始 <mark>、转义、实体、代码内字面、图片、双链、强调嵌套
+  const inline =
+    '| a<br>b | <mark>hi</mark> | \\*no\\* | &amp; &#65; |\n' +
+    '| --- | --- | --- | --- |\n' +
+    '| `**x** & <y>` | ~~d~~ | **b** | ![猫](cat.png) |'
+  const im = tableMerge(inline, 1, 0, 1, 0)
+  assert.ok(im.includes('<th>a<br>b</th>'), '<br> preserved in cell')
+  assert.ok(im.includes('<th><mark>hi</mark></th>'), 'raw <mark> preserved')
+  assert.ok(im.includes('<th>*no*</th>'), 'backslash escapes make literal stars, not emphasis')
+  assert.ok(im.includes('<th>&amp; &#65;</th>'), 'HTML entities preserved, not double-escaped')
+  assert.ok(im.includes('<td><code>**x** &amp; &lt;y&gt;</code></td>'), 'code span literal content escaped')
+  assert.ok(im.includes('<td><del>d</del></td>'))
+  assert.ok(im.includes('<td><strong>b</strong></td>'))
+  assert.ok(im.includes('<td><img src="cat.png" alt="猫"></td>'))
+
+  const extra =
+    '| 1 | 2 | 3 |\n| --- | --- | --- |\n' +
+    '| **[l](u)** | ![w](cat.png){width=240} | [[笔记]] |\n' +
+    '| [x](https://e.com/a_(b)) | `a\\|b` | plain |'
+  const em = tableMerge(extra, 1, 0, 1, 0)
+  assert.ok(em.includes('<td><strong><a href="u">l</a></strong></td>'))
+  assert.ok(em.includes('<td><img src="cat.png" alt="w" width="240"></td>'))
+  assert.ok(em.includes('<td>[[笔记]]</td>'), 'wikilink text kept for enhanceWikilinks')
+  assert.ok(em.includes('<td><a href="https://e.com/a_(b)">x</a></td>'), 'balanced parens in link URL')
+  assert.ok(em.includes('<td><code>a\\|b</code></td>'), 'escaped pipe inside code stays literal text')
+}
+{
+  // 安全：危险 scheme / 原始脚本 / 事件属性不得原样进入 HTML
+  const unsafe =
+    '| [x](javascript:alert(1)) | <script>alert(1)</script> | <a href="javascript:alert(1)" onclick="x()">a</a> |\n' +
+    '| --- | --- | --- |\n' +
+    '| ![i](data:text/html;base64,xx) | ![ok](data:image/png;base64,AA) | <img src="cat.png" onerror="x()" width="120"> |'
+  const um = tableMerge(unsafe, 1, 0, 1, 0)
+  assert.equal(/href="javascript:/i.test(um), false, 'javascript href dropped')
+  assert.equal(um.includes('<script'), false, 'raw script escaped')
+  assert.ok(um.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+  assert.equal(um.includes('onerror'), false, 'event handlers stripped')
+  assert.equal(um.includes('onclick'), false)
+  assert.equal(um.includes('data:text/html'), false, 'data:text/html image rejected')
+  assert.ok(um.includes('<img src="data:image/png;base64,AA" alt="ok">'), 'data:image allowed for images')
+  assert.ok(um.includes('<img src="cat.png" alt="" width="120">'))
+  assert.ok(um.includes('<td>x</td>') || um.includes('javascript:alert(1)') === false)
+}
+{
+  // 列宽随合并保留：<colgroup> + 注释；读取兼容 colgroup；设置幂等，不重复累积注释
+  const base = '| a | b |\n| --- | --- |\n| 1 | 2 |'
+  const sized = tableSetColWidth(base, 1, 200)
+  assert.deepEqual(tableColWidths(sized), [0, 200], 'placeholder 0 preserved')
+  const wm = tableMerge(sized, 1, 0, 1, 0)
+  assert.ok(wm.includes('<colgroup><col><col style="width:200px"></colgroup>'), 'colgroup preserves widths')
+  assert.ok(wm.endsWith('<!-- mo-cols: 0,200 -->'), 'mo-cols comment preserved after merge')
+  assert.deepEqual(tableColWidths(wm), [0, 200])
+  // 没有注释时也能从 colgroup 读回
+  const noComment = wm.replace(/\n<!-- mo-cols:[\s\S]*?-->/, '')
+  assert.deepEqual(tableColWidths(noComment), [0, 200], 'read widths from colgroup')
+
+  // HTML 表上继续拖列宽：更新 colgroup 与唯一注释，连续调用幂等
+  const onceHtml = tableSetColWidth(wm, 0, 180)
+  assert.deepEqual(tableColWidths(onceHtml), [180, 200])
+  assert.equal((onceHtml.match(/<!--\s*mo-cols:/g) ?? []).length, 1, 'HTML table keeps single mo-cols comment')
+  assert.equal((onceHtml.match(/<colgroup>/g) ?? []).length, 1)
+  assert.ok(onceHtml.includes('<colgroup><col style="width:180px"><col style="width:200px"></colgroup>'))
+  assert.equal(tableSetColWidth(onceHtml, 0, 180), onceHtml, 'HTML col width set is idempotent')
+  const twiceHtml = tableSetColWidth(onceHtml, 1, 240)
+  assert.deepEqual(tableColWidths(twiceHtml), [180, 240])
+  assert.equal((twiceHtml.match(/<!--\s*mo-cols:/g) ?? []).length, 1)
+
+  // Markdown 表列宽：幂等，且旧稿里重复注释会被收成一条
+  const mdTwice = tableSetColWidth(tableSetColWidth(base, 0, 180), 0, 180)
+  assert.equal(mdTwice, tableSetColWidth(base, 0, 180))
+  assert.equal((mdTwice.match(/<!--\s*mo-cols:/g) ?? []).length, 1)
+  const dup = `${base}\n<!-- mo-cols: 100,0 -->\n<!-- mo-cols: 120,0 -->`
+  const dupFixed = tableSetColWidth(dup, 0, 180)
+  assert.equal((dupFixed.match(/<!--\s*mo-cols:/g) ?? []).length, 1)
+  assert.deepEqual(tableColWidths(dupFixed), [180, 0])
+  assert.ok(tableColWidths(dupFixed).length === 2)
+}
+
+// ---------------------------------------------------------------------------
+// 4) 合并后的 HTML 表：可加行/插列/删行/Tab/列宽；对齐与再合并安全 no-op
+// ---------------------------------------------------------------------------
+{
+  const base3 = '| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |'
+  // 合并首列上两行：header th a 带 rowspan=2；第二行被覆盖第 0 列
+  const merged = tableMerge(base3, 0, 0, 1, 0)
+  assert.equal(isHtmlTable(merged), true)
+  assert.equal(isTable(merged), false)
+  assert.equal(tableRowCount(merged), 3)
+  assert.ok(merged.includes('<th rowspan="2">a</th>'))
+  const atText = (text: string) => merged.indexOf(`>${text}<`) + 1
+  // rowspan 覆盖区不能当独立格；右侧格按视觉列定位
+  assert.equal(tableCellStart(merged, 0, 0), atText('a'))
+  assert.equal(tableCellStart(merged, 0, 1), atText('b'))
+  assert.equal(tableCellStart(merged, 1, 0), null, 'rowspan-covered cell has no own td')
+  assert.equal(tableCellStart(merged, 1, 1), atText('2'))
+  assert.equal(tableCellStart(merged, 2, 0), atText('4'))
+
+  // Tab 导航（HTML 表）：内容起点；首格 Shift+Tab 停在原地；末格 Tab → add
+  assert.equal(tableNav(merged, atText('a'), 1), atText('b'))
+  assert.equal(tableNav(merged, atText('b'), -1), atText('a'))
+  assert.equal(tableNav(merged, atText('a'), -1), null)
+  assert.equal(tableNav(merged, atText('6'), 1), 'add')
+
+  // 加行：列数正确（3），在 </tbody> 前，不追加字面 Markdown
+  const added = tableAddRow(merged)
+  assert.ok(added.includes('<tr><td></td><td></td><td></td></tr>'))
+  assert.equal(added.includes('|  |'), false)
+  assert.ok(added.indexOf('<tr><td></td><td></td><td></td></tr>') < added.indexOf('</tbody>'))
+  assert.equal(tableRowCount(added), 4)
+  const newRow = tableRowCount(added) - 1
+  let caret = tableCellStart(added, newRow, 0)
+  assert.ok(caret != null, 'new HTML row first cell caret exists')
+  assert.ok(caret <= added.lastIndexOf('</tr>'))
+  const typed = typeAt(added, caret, 'x')
+  assert.ok(typed.includes('<tr><td>x</td><td></td><td></td></tr>'), 'typing stays in first new td')
+  assert.equal(tableRowCount(typed), 4)
+
+  // 右侧加列（HTML 表）：点击 a（视觉列 0）→ 边界 1；各行的格按视觉列对齐
+  const ins = tableInsertColAt(merged, 0)
+  assert.ok(ins.includes('<th rowspan="2">a</th><th></th><th>b</th><th>c</th>'), 'header new th after col 0')
+  assert.ok(ins.includes('<tr><td></td><td>2</td><td>3</td></tr>'), 'covered-row new cell starts before col1 cell')
+  assert.ok(ins.includes('<tr><td>4</td><td></td><td>5</td><td>6</td></tr>'), 'data row new cell after col 0')
+  assert.equal((ins.match(/<tr\b/g) ?? []).length, 3)
+  const insCaret = tableCellStart(ins, 0, 1)
+  assert.ok(insCaret != null, 'new HTML column cell caret exists')
+  const insTyped = typeAt(ins, insCaret, 'h')
+  assert.ok(insTyped.includes('<th rowspan="2">a</th><th>h</th><th>b</th><th>c</th>'))
+  // 点击 b（视觉列 1）→ 边界 2
+  const ins2 = tableInsertColAt(merged, 1)
+  assert.ok(ins2.includes('<th rowspan="2">a</th><th>b</th><th></th><th>c</th>'))
+  assert.ok(ins2.includes('<tr><td>2</td><td></td><td>3</td></tr>'))
+  assert.ok(ins2.includes('<tr><td>4</td><td>5</td><td></td><td>6</td></tr>'))
+
+  // 删除行：删掉被 rowspan 覆盖的那行时，上方 rowspan 收缩，余下数据不错位
+  const del = tableDeleteRowAt(merged, 1)
+  assert.equal((del.match(/<tr\b/g) ?? []).length, 2)
+  assert.equal(del.includes('rowspan'), false, 'deleting a spanned row shrinks the rowspan above')
+  assert.ok(del.includes('<tr><td>4</td><td>5</td><td>6</td></tr>'))
+  assert.equal(tableCellStart(del, 1, 0), del.indexOf('>4<') + 1, 'row below realigns to col 0')
+  assert.equal(tableRowCount(del), 2)
+  // 表头行不删
+  assert.equal(tableDeleteRowAt(merged, 0), merged)
+  assert.equal(tableDeleteRow(merged, atText('2')), del.replace('', ''), 'caret-based HTML row delete matches by row')
+  assert.equal(tableDeleteRow(merged, atText('a')), merged, 'HTML header row not deleted')
+
+  // 对齐 / 再合并：安全 no-op（菜单里隐藏）
+  assert.equal(tableAlign(merged, 'center'), merged)
+  assert.equal(tableMerge(merged, 0, 0, 1, 1), merged)
+
+  // 列宽：HTML 表设置后仍然可加行/读取/幂等
+  const sizedMerged = tableSetColWidth(tableSetColWidth(merged, 0, 180), 2, 220)
+  assert.deepEqual(tableColWidths(sizedMerged), [180, 0, 220])
+  assert.ok(sizedMerged.includes('<colgroup><col style="width:180px"><col><col style="width:220px"></colgroup>'))
+  assert.equal((sizedMerged.match(/<!--\s*mo-cols:/g) ?? []).length, 1)
+  const sizedAdded = tableAddRow(sizedMerged)
+  assert.ok(sizedAdded.includes('<tr><td></td><td></td><td></td></tr>'))
+  assert.ok(sizedAdded.endsWith('<!-- mo-cols: 180,0,220 -->'))
+  assert.equal(tableRowCount(sizedAdded), 4)
+}
+{
+  // 合并数据行覆盖到表末（B-15 原例）：不产生空 <tr></tr>，仍可再加行
+  const lastTwo = '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |'
+  const merged = tableMerge(lastTwo, 1, 0, 2, 1)
+  assert.equal(merged.includes('<tr></tr>'), false)
+  assert.ok(merged.includes('<td colspan="2">1</td>'))
+  const added = tableAddRow(merged)
+  assert.ok(added.includes('<tr><td></td><td></td></tr>'))
+  assert.equal(tableRowCount(added), 3)
+  const caret = tableCellStart(added, 2, 0)
+  assert.ok(caret != null)
+  assert.ok(typeAt(added, caret, 'y').includes('<td>y</td><td></td>'))
+}
+
+// ---------------------------------------------------------------------------
+// 5) 既有 tableCellOffset 兼容（p2-editor 仍断言“结构格起点”）
+// ---------------------------------------------------------------------------
+{
+  const plain = 'a | b | c\n--- | --- | ---\n1 | 2 | 3\n4 | 5 | 6'
+  assert.equal(tableCellOffset(plain, 0, 1), 3)
+  assert.equal(tableCellOffset(plain, 44, 1), 'add')
+  assert.equal(tableCellOffset(plain, 4, -1), 0)
+}
+
+console.log('table-deep ok')

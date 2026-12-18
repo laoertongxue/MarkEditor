@@ -1,0 +1,72 @@
+[
+ {
+  "name": "longLink",
+  "src": "段落 [一个很长很长的链接文字](https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long?x=1) 尾巴。",
+  "html": "<p data-src=\"0:110\">段落 <a data-src=\"3:106\" href=\"https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long?x=1\">一个很长很长的链接文字</a> 尾巴。</p>\n"
+ },
+ {
+  "name": "longLinkTitle",
+  "src": "前文 [链接文字](https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long \"标题\") 后文",
+  "html": "<p data-src=\"0:103\">前文 <a data-src=\"3:100\" href=\"https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long\" title=\"标题\">链接文字</a> 后文</p>\n"
+ },
+ {
+  "name": "longImage",
+  "src": "前文 ![示例图片](https://example.com/a/very/long/path/to/some/image/file/that/is/definitely/more/than/64/characters.png) 后文。",
+  "html": "<p data-src=\"0:118\">前文 <img data-src=\"3:114\" src=\"https://example.com/a/very/long/path/to/some/image/file/that/is/definitely/more/than/64/characters.png\" alt=\"示例图片\" /> 后文。</p>\n"
+ },
+ {
+  "name": "entities",
+  "src": "x &copy; y &mdash; z &lt;tag&gt; &nbsp;end &amp; more &#169; &#x1F600;",
+  "html": "<p data-src=\"0:70\">x © y — z &lt;tag&gt;  end &amp; more © 😀</p>\n"
+ },
+ {
+  "name": "escapes",
+  "src": "hello \\*world\\* end \\\\ slash \\_under\\_ \\[x\\] \\`tick\\`",
+  "html": "<p data-src=\"0:53\">hello *world* end \\ slash _under_ [x] `tick`</p>\n"
+ },
+ {
+  "name": "inlineHtml",
+  "src": "前 &lt;b&gt; <b>bold</b> 中 <span style=\"color:red;font-weight:bold;padding:10px;border:1px solid #ccc;background:#eef;display:inline-block;min-width:120px\">红色文字</span> 后",
+  "html": "<p data-src=\"0:168\">前 &lt;b&gt; <b>bold</b> 中 <span style=\"color:red;font-weight:bold;padding:10px;border:1px solid #ccc;background:#eef;display:inline-block;min-width:120px\">红色文字</span> 后</p>\n"
+ },
+ {
+  "name": "mixed",
+  "src": "前缀 [长链接文字](https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long?x=1) 与 ![图](https://example.com/a/very/long/path/to/some/image/file/that/is/definitely/more/than/64/characters.png) 再 &copy; **粗体** 尾",
+  "html": "<p data-src=\"0:229\">前缀 <a data-src=\"3:100\" href=\"https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long?x=1\">长链接文字</a> 与 <img data-src=\"103:211\" src=\"https://example.com/a/very/long/path/to/some/image/file/that/is/definitely/more/than/64/characters.png\" alt=\"图\" /> 再 © <strong data-src=\"221:227\">粗体</strong> 尾</p>\n"
+ },
+ {
+  "name": "inlineCode",
+  "src": "前 `a &copy; \\* b` 后",
+  "html": "<p data-src=\"0:19\">前 <code data-src=\"2:17\">a &amp;copy; \\* b</code> 后</p>\n"
+ },
+ {
+  "name": "autolink",
+  "src": "链接 <https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long?x=1> 尾",
+  "html": "<p data-src=\"0:95\">链接 <a data-src=\"3:93\" href=\"https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long?x=1\">https://example.com/a/very/long/path/that/is/definitely/more/than/64/characters/long?x=1</a> 尾</p>\n"
+ },
+ {
+  "name": "taskLine",
+  "src": "- [ ] 待办 A\n- 普通项",
+  "html": "<ul data-src=\"0:16\">\n<li data-src=\"0:10\"><input type=\"checkbox\" disabled=\"\" /> 待办 A</li>\n<li data-src=\"11:16\">普通项</li>\n</ul>\n"
+ },
+ {
+  "name": "codeBlock",
+  "src": "```js\nconst x = 1\n```",
+  "html": "<pre data-src=\"0:21\"><code class=\"language-js\"><span class=\"hl-keyword\">const</span><span class=\"hl-other\"> </span><span class=\"hl-variable\">x</span><span class=\"hl-other\"> </span><span class=\"hl-keyword\">=</span><span class=\"hl-other\"> </span><span class=\"hl-number\">1</span><span class=\"hl-other\">\n</span></code></pre>\n"
+ },
+ {
+  "name": "footnote",
+  "src": "甲[^b] 后\n\n[^b]: 脚注",
+  "html": "<p data-src=\"0:7\">甲<sup data-src=\"1:5\" class=\"footnote-ref\"><a href=\"#fn-b\" id=\"fnref-b\" data-footnote-ref>1</a></sup> 后</p>\n\n\n<section data-src=\"0:8\" class=\"footnotes\" data-footnotes>\n<ol>\n<li data-src=\"0:8\" id=\"fn-b\" value=\"1\">\n<p data-src=\"6:8\">脚注 </p>\n</li>\n</ol>\n</section>\n"
+ },
+ {
+  "name": "blockquote",
+  "src": "> 引用第一行\n> 第二行",
+  "html": "<blockquote data-src=\"0:13\">\n<p data-src=\"2:13\">引用第一行\n第二行</p>\n</blockquote>\n"
+ },
+ {
+  "name": "setext",
+  "src": "Setext 标题\n===",
+  "html": "<h1 data-src=\"0:13\">Setext 标题</h1>\n"
+ }
+]

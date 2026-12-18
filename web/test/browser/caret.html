@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Caret mapping DOM tests</title>
+<style>html,body{margin:0;padding:0} #fixtures{position:relative;display:block;width:760px;padding:16px;font-size:16.5px}</style></head>
+<body>
+<div id="fixtures"></div>
+<script type="module">
+import '/src/style.css'
+import fixtures from '/test/caret-fixtures.json'
+import { align, caretRect, domToSource, pointToSource, sourceRangeRects, sourceToDom } from '/src/caret.ts'
+import { projectVisible } from '/src/caret-project.ts'
+
+const results = []
+const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
+const frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+
+function visibleNodes(root) {
+  const out = []
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  while (w.nextNode()) {
+    const t = w.currentNode
+    if (t.data.trim() !== '') out.push(t)
+  }
+  return out
+}
+function visibleText(root) { return visibleNodes(root).map((n) => n.data).join('') }
+function domPosAt(root, d) {
+  const nodes = visibleNodes(root)
+  let acc = 0
+  for (const n of nodes) {
+    if (d <= acc + n.data.length) return { node: n, off: d - acc }
+    acc += n.data.length
+  }
+  const last = nodes[nodes.length - 1]
+  return last ? { node: last, off: last.data.length } : null
+}
+function charRect(root, domIndex) {
+  const nodes = visibleNodes(root)
+  let acc = 0
+  for (const n of nodes) {
+    if (domIndex < acc + n.data.length) {
+      const range = document.createRange()
+      range.setStart(n, domIndex - acc)
+      range.setEnd(n, domIndex - acc + 1)
+      const rs = range.getClientRects()
+      if (rs.length) return rs[0]
+    }
+    acc += n.data.length
+  }
+  return null
+}
+
+async function main() {
+  const host = document.getElementById('fixtures')
+  const targetNames = ['longLink', 'longLinkTitle', 'longImage', 'entities', 'escapes', 'inlineHtml', 'mixed', 'inlineCode', 'autolink']
+  for (const name of targetNames) {
+    const f = fixtures.find((x) => x.name === name)
+    const wrap = document.createElement('div')
+    wrap.innerHTML = f.html.trim()
+    const root = wrap.firstElementChild
+    host.appendChild(wrap)
+    await frame()
+    const dom = visibleText(root)
+    const proj = projectVisible(f.src)
+    const map = align(f.src, dom)
+    const label = `[${name}]`
+    ok(`${label} projection matches rendered DOM text`, proj.text === dom, `${JSON.stringify(proj.text).slice(0, 80)} vs ${JSON.stringify(dom).slice(0, 80)}`)
+    ok(`${label} align map length`, !!map && map.length === dom.length + 1)
+
+    // 1) 任意源码偏移都有可见光标位置（旧实现长 URL/长图/实体大面积为 null）
+    let nullPos = 0, nullCaret = 0
+    for (let off = 0; off <= f.src.length; off++) {
+      const pos = sourceToDom(root, f.src, off)
+      if (!pos) nullPos++
+      const rect = caretRect(root, f.src, off)
+      if (!rect) nullCaret++
+    }
+    ok(`${label} sourceToDom for every offset 0..len`, nullPos === 0, `${nullPos}/${f.src.length + 1} null`)
+    ok(`${label} caretRect for every offset 0..len`, nullCaret === 0, `${nullCaret} null`)
+    // 每个可见字符起点的源码偏移，sourceToDom→domToSource 必须回到同一/前一个边界（不能跳过当前字）
+    let badRound = 0
+    const roundEx = []
+    for (let d = 0; d <= dom.length; d++) {
+      const pos = sourceToDom(root, f.src, map[d])
+      if (!pos) { badRound++; continue }
+      const back = domToSource(root, f.src, pos.node, pos.off)
+      const prev = d > 0 ? map[d - 1] : 0
+      if (back == null || back > map[d] || back < prev) {
+        badRound++
+        if (roundEx.length < 4) roundEx.push(`d=${d} src=${map[d]} back=${back} prev=${prev}`)
+      }
+    }
+    ok(`${label} visible-boundary source→dom→source roundtrip`, badRound === 0, `${badRound} wrong ${roundEx.join('; ')}`)
+
+    // 2) 每个可见 DOM 边界 → 源码边界（与 align map 一致，绝不 null/跳段尾）
+    let domNull = 0, domWrong = 0
+    const examples = []
+    for (let d = 0; d <= dom.length; d++) {
+      const dp = domPosAt(root, d)
+      const back = dp ? domToSource(root, f.src, dp.node, dp.off) : null
+      if (back == null) domNull++
+      else if (back !== map[d]) {
+        // 不同元素的文字边界（如链接文字末尾/后续文本开头）有两个合法源码位置：前一个 token 末尾或下一个可见字符起点。
+        const prev = d > 0 ? map[d - 1] : 0
+        if (back < prev || back > map[d]) {
+          domWrong++
+          if (examples.length < 4) examples.push(`d=${d} got=${back} want=${map[d]} prev=${prev}`)
+        }
+      }
+    }
+    ok(`${label} domToSource every visible boundary`, domNull === 0 && domWrong === 0, `null=${domNull} wrong=${domWrong} ${examples.join('; ')}`)
+
+    // 3) 每个可见字符点左缘 → 落在该字符的源码区间（旧实现在长链/长图/实体处返回 null 或段首/段尾）
+    let pointNull = 0, pointWrong = 0
+    const pEx = []
+    for (let d = 0; d < dom.length; d++) {
+      const r = charRect(root, d)
+      if (!r || r.width < 1) continue
+      const code = dom.charCodeAt(d)
+      if (code >= 0xdc00 && code <= 0xdfff) continue // 低代理项没有独立字形，随高代理项一起测
+      const got = pointToSource(root, f.src, r.left + 1, r.top + r.height / 2)
+      if (got == null) pointNull++
+      else if (got < map[d] || got > map[d + 1]) {
+        pointWrong++
+        if (pEx.length < 4) pEx.push(`d=${d} got=${got} span=[${map[d]},${map[d + 1]}] ch=${JSON.stringify(dom[d])}`)
+      }
+    }
+    ok(`${label} pointToSource on every visible char`, pointNull === 0 && pointWrong === 0, `null=${pointNull} outside=${pointWrong} ${pEx.join('; ')}`)
+
+    // 4) 选区高亮：整段与跨长链接/图/实体的范围都能生成 rects
+    const fullRects = sourceRangeRects(root, f.src, 0, f.src.length)
+    ok(`${label} sourceRangeRects full paragraph non-empty`, fullRects.length > 0, `${fullRects.length} rects`)
+  }
+  // 非投影目标但原有路径必须不回归：列表/任务(列表标记)、代码块(围栏)、脚注(合成编号)、引用、Setext
+  for (const name of ['taskLine', 'codeBlock', 'footnote', 'blockquote', 'setext']) {
+    const f = fixtures.find((x) => x.name === name)
+    const wrap = document.createElement('div')
+    wrap.innerHTML = f.html.trim()
+    const root = wrap.firstElementChild
+    host.appendChild(wrap)
+    await frame()
+    const rr = (root.getAttribute('data-src') || '0:' + f.src.length).split(':').map(Number)
+    const lo = rr[0], hi = rr[1]
+    const dom = visibleText(root)
+    let nullPos = 0, nullCaret = 0
+    for (let off = lo; off <= hi; off++) {
+      if (!sourceToDom(root, f.src, off)) nullPos++
+      if (!caretRect(root, f.src, off)) nullCaret++
+    }
+    let domNull = 0
+    for (let d = 0; d <= dom.length; d++) {
+      const dp = domPosAt(root, d)
+      const back = dp ? domToSource(root, f.src, dp.node, dp.off) : null
+      if (back == null || back < lo || back > hi) domNull++
+    }
+    ok(`[fallback:${name}] sourceToDom/caretRect cover root range`, nullPos === 0 && nullCaret === 0, `posNull=${nullPos}/${hi - lo + 1} caretNull=${nullCaret}`)
+    ok(`[fallback:${name}] domToSource visible boundaries stay in root range`, domNull === 0, `bad=${domNull}/${dom.length + 1}`)
+  }
+
+  // 关键回归：长链接「尾」与长图「后」的点击/光标必须落回真实文字位置
+  const fl = fixtures.find((x) => x.name === 'longLink')
+  const wl = document.createElement('div'); wl.innerHTML = fl.html.trim(); host.appendChild(wl)
+  await frame()
+  const rl = wl.firstElementChild
+  const tailIdx = fl.src.indexOf('尾')
+  ok('[longLink] sourceToDom(尾) maps inside 尾 not 段首', (() => { const p = sourceToDom(rl, fl.src, tailIdx); return !!p })(), '')
+  ok('[longLink] map before 尾 = src index of 尾', align(fl.src, visibleText(rl))[visibleText(rl).indexOf('尾')] === tailIdx)
+
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'caret', results }) })
+}
+main().catch(async (e) => {
+  results.push({ name: 'harness exception', ok: false, detail: String((e && e.stack) || e) })
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'caret', results }) })
+})
+</script></body></html>

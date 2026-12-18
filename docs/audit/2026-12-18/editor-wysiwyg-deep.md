@@ -1,11 +1,13 @@
 # 编辑 / 所见即所得 深挖审查（2026-12-18）
 
+> **续报（2026-12-18 第二批）**：已完成 **光标-源码映射专项**（UX-01 / B-08：长 URL、HTML 实体、反斜杠转义、行内 HTML）——修法与验证见 §3「第二批」及 [`verify-caret-mapping.md`](verify-caret-mapping.md)。
+
 > 目标：不是重复旧 81 条，而是把「打字、光标、选区、IME、块结构、表格、代码/公式、虚拟滚动、保存/撤销、渲染与编辑一致性」再往下挖一层，找真正会在日常写作里硌手甚至丢数据/丢字的问题。
 >
 > 基线：`main` @ `27794db`。方法：**5 路独立深挖**（Rust 内核、前端输入/IME/光标、块命令与结构化 Markdown、渲染/排版/导出、真机窗口）+ 主审自己用真实 `comrak`/`Editor` 探针复核关键结论。各路线只读审查，未改仓库；原始报告（含逐条 file:line、最小复现、证据路径）在 [`raw/`](raw/)：
 > [`core.md`](raw/core.md) · [`input-caret.md`](raw/input-caret.md) · [`blocks.md`](raw/blocks.md) · [`ux.md`](raw/ux.md)。真机路线受桌面前台频繁切换影响，只采信约 2 分钟干净窗口，结论按候选/已确认标注。
 >
-> 本轮同时落地第一批「高优先级热修」（见 §3），并用真实 Rust `Editor`、真实浏览器 mock 后端 E2E（`/tmp/audit-input/` 脚本，真 Chrome + 真 `main.ts`）与纯函数/ DOM 测试复核。
+> 本轮落地两批修复（§3）：第一批高优先级热修 + 第二批光标-源码映射专项；用真实 Rust `Editor`、真实浏览器 mock 后端 E2E（`/tmp/audit-input/` 脚本，真 Chrome + 真 `main.ts`）、真实 Rust 渲染输出 fixture + 真 Chrome DOM 测试与纯函数测试复核。
 
 ## 1. 最该先看的问题（按用户可感知严重度）
 
@@ -25,8 +27,9 @@
    - `leaveSourceOnlyState` 把 `activeBlock=-1` 后没人重新激活；proxy 有焦点但光标不显示、输入被 `commitInput` 丢弃，只能点一下正文。修：按源码光标（`srcMode.selectionStart`）定位并 `activateBlock`，空文档走 `beginEmptyEdit`。mock E2E：切回后输入 `XYZ` → 文档 `XYZhello world`。
 4. **分栏下右侧 WYSIWYG 打字后左侧源码基线过期 → 再在左侧打字按旧偏移写错位置**（INPUT P1-3）✅ **已修**
    - 实测 `hello world` 后点左侧末尾输 `!` → 落到 `hello! world`。修：`commitInput` 在 `srcModeOn` 时同步 `t.fullRaw/srcRaw/srcNorm/srcMode.value`（保留源码选区映射）。E2E：`hello world!`、`hello world!??` 正确。
-5. **长 URL / 长行内 HTML / HTML 实体让整段光标/点击/选区失效**（UX-01 = B-08，**未修**）
-   - `caret.ts::align` 贪心跳过 >64 字符就放弃；`deepestSrcEl` 把图片/链接当最深元素但无文本；`&copy;`/`&mdash;`/`\*`/行内 `<b>` 这类源码与可见文本不逐字对应的位置映射整段偏移到段尾。实测长链段落 110 偏移中 7 个 null、点击链接前后 7 字符全 null（`activateAt` 回退 offset 0 → 点尾巴插段首）；长图段落 119 偏移全 null；`x &copy; y` 的 `map=[0,1,10,10,10,10]`。→ 需重做对齐（实体/转义/标签识别 + 长标记容忍），或按渲染节点反向生成 source map。
+5. **长 URL / 长行内 HTML / HTML 实体让整段光标/点击/选区失效**（UX-01 = B-08）✅ **已修（第二批专项）**
+   - `caret.ts::align` 贪心跳过 >64 字符就放弃；`deepestSrcEl` 把图片/链接当最深元素但无文本；`&copy;`/`&mdash;`/`\*`/行内 `<b>` 这类源码与可见文本不逐字对应的位置映射整段偏移到段尾。实测长链段落 110 偏移中 7 个 null、点击链接前后 7 字符全 null（`activateAt` 回退 offset 0 → 点尾巴插段首）；长图段落 119 偏移全 null；`x &copy; y` 的 `map=[0,1,10,10,10,10]`。
+   - 修：新增 `caret-project.ts` 做源码→可见文本投影（实体/转义/行内 HTML/链接/图片/代码跨度/自动链接），`align` 优先精确投影，`sourceToDom` 按 token 区间吸附且失败逐级回退祖先；`deepestSrcEl` 跳过无文本 `<img>`/空锚点。真实 Rust 渲染 fixture + Chrome 全偏移验证：`sourceToDom`/`caretRect` 0 null、每个可见字符 `pointToSource` 命中、边界往返正确（151 条浏览器断言全过）。细节见 §3「第二批」与 [`verify-caret-mapping.md`](verify-caret-mapping.md)。
 6. **结构编辑（Enter 拆段 / 删空行 / 粘贴多行）返回整篇所有块 HTML + meta，前端把整篇挂成 DOM**（CORE-03 = INPUT P2-4）🔧 **本批 Rust 修复**
    - 真实 `Editor` 500 段中段 Enter：`full=false, html=501 块（5.3MB）, meta=501`；前端 `patchBlocks` 给每个未挂载块建 DOM，虚拟滚动失效、onMount 全量跑。44000 块实测单键 0.37ms → 拆段 183ms / 撤销 186ms / 合段 193ms。
    - 修：`EditOut.full` 改为覆盖整篇重建（`win_from==0 && win_old_len==old_n && win_new_len==new_n`）即 `true` 且 `html` 为空，前端 `setBlocks(meta)` 只按视口重取。
@@ -124,6 +127,19 @@
 - **CORE-08**（附带）：`footnote_label_ok` 拒绝含空白脚注标签；含空格 `[^a b]:` 按 RefDef 保留可见/不产生坏链接，链接标签 `[a b]` 不受影响；测试 2 条。
 - **结果**：`cargo test --lib` **269 passed**（251 + 18 新回归）；`cargo rustc --lib -- -D warnings`、`cargo clippy --all-targets -- -D warnings` 通过。CORE-05/06/07/09/10/11/13/14 与部分 CORE-15 仍未修（见 §4）。
 
+### 第二批：光标-源码映射专项（UX-01 / B-08）
+
+- **新增 `web/src/caret-project.ts`**：把源码投影为「可见文本 + 每 UTF-16 unit 的源码区间」。覆盖 253 个 HTML4 命名实体 + 十进制/十六进制数字实体（含 emoji）、反斜杠转义/硬换行、原始 HTML 标签/注释/CDATA/声明（引号内 `>` 支持）、自动链接（`<https://…>` 不误判标签）、行内代码跨度（内部实体/转义保字面）、图片（alt/URL 不可见）、链接（只保留文字，支持嵌套括号/引用/快捷语法）、强调/删除线/高亮标记、代理对原子 span。
+- **`alignSource`**：投影与 DOM 文本完全一致时返回精确 map；不一致（脚注编号/KaTeX/列表标记/Setext 等合成文本）回退旧贪心，且把 >64 字符放弃阈值改为 `max(64, src.length+1)`；单块 >16384 字符跳过投影（病态未配对括号/星号 O(n²) 防护）。
+- **`sourceOffsetToDomExact`**：源码偏移→元素内 DOM 偏移。修正「源码偏移落在最后一个可见字符之后、剩余语法中」时被二分回字符之前的问题；对实体/代理对 token 内部偏移吸附到 token 之前、末尾吸附到之后。
+- **`caret.ts`**：`align` 委托 `alignSource`；`sourceToDom` 优先投影精确映射，失败回退 `align` 二分并逐级向上尝试祖先；`domToSource` 当前元素失败继续走祖先；`deepestSrcEl` 跳过无可见文本的 `[data-src]` 元素（`<img>`/空 `<a>`），保留 root 作为最后候选。
+- **测试**：
+  - `web/test/caret-align.test.ts`（Node，加入 `npm test`）：实体/转义/标签/长链接/长图/代码/自动链接/强调/混合 fixture 投影与精确 map；含 URL 内重复字符防误匹配；合成文本回退不抛错。
+  - `web/test/caret-fixtures.json`：由真实 Rust `render_block` 生成的 14 个 fixture（9 目标 + 5 fallback）。
+  - `web/test/browser/caret.html`（84 条真 Chrome 断言）：9 个目标 fixture × 8 条（投影=DOM、map、全偏移 `sourceToDom` 0 null、全偏移 `caretRect` 0 null、可见边界往返、全 DOM 边界 `domToSource`、每个可见字符 `pointToSource` 命中源码区间、整段 `sourceRangeRects` 非空）；5 个 fallback fixture × 2 条（不回归、不 null）；关键长链「尾」位置断言。
+- **结果**：`npm test` 22 脚本全过；`npm run test:browser` 151 条全过；`tsc --noEmit`、`npm run build` 通过。旧症状（长链 7 null / 长图 119 全 null / 实体错位到段尾 / 转义与标签落点破坏）全部消失。
+- **已知限制/未覆盖**：生僻 HTML5-only 命名实体回退旧贪心；>16384 字符单块不投影；原始 HTML 行内标签无展开标记（点击/打字不再插进标签名，但光标在内容开头 Backspace 仍可能删到 `>`）；脚注/KaTeX 合成文本仍走旧回退，仅保证不回归；真实 Tauri WebKit 中文 IME + 长链接逐键未重跑真机。
+
 ### 自动化验证命令
 
 - `npm test`：**21 个脚本**全过（新增 `list-enter`、`wysiwyg-hotfix`）。
@@ -135,7 +151,7 @@
 ## 4. 建议下一批修复顺序（未做）
 
 1. **数据完整性（Rust）**：CORE-05/06/07（defs 扫描与 comrak 对齐；否则普通正文 `[a]:` 被当链接/多行定义消失）、CORE-10（HTML 结束标记后 defs 陈旧——fuzz 唯一失败类）、CORE-11（scrub 破坏正文 ZWSP）、CORE-12 二次围栏、CORE-14 大纲。
-2. **光标/点击对齐（前端 caret + Rust data-src）**：UX-01/B-08（长 URL/HTML 实体/转义/行内 HTML 标签），这是「所见即所得」根基——点击、选区、复制、格式都依赖它；建议给渲染 HTML 更强 source map 或重写 align（识别实体/转义/标签并允许大跳过）。
+2. **光标-源码映射残余**：原始 HTML 行内标签展开/Backspace 边界、生僻 HTML5 实体、>16k 块投影、脚注/KaTeX 合成文本精确度（本批已修长 URL/HTML4 实体/转义/行内 HTML 的主路径，见 [`verify-caret-mapping.md`](verify-caret-mapping.md)）。
 3. **CJK 输入体验**：LIVE-01 干净复测；P2-7 行内标记展开抖动；B-02 方向键进标记块；B-09 命令后光标落点；P2-5 编辑队列期望值统一；P2-6 双击/三击选词。
 4. **表格语义**：UX-02 列宽注释并块、UX-04 合并保留内联/对齐、UX-09 重渲染后重绑监听、UX-10 `\|` 转义、B-13/B-15。
 5. **导出/排版一致性**：UX-05/06（阅读排版与后处理进导出）、UX-07 估算与标定（引用/callout/列表/表格/长 URL/HTML/字号/缩进围栏）、UX-08 全选视觉。
@@ -143,4 +159,4 @@
 
 ## 5. 结论
 
-旧 81 条修完后，编辑主链路仍存在 **2 个 P0（空文档死态、无换行符 CR 打开崩溃）、约 15 个 P1 级正确性/日常体验问题**；本轮已修其中 **2 个 P0 的前端触发面（空文档）+ 15 个 P1/高频点**（源码切换、分栏同步、结构编辑全量挂载由 Rust 修、CJK 标点格式、表格 Enter、斜杠菜单 Enter、列表 Enter、块拖动、箭头吸顶、边界合并、任务混合列表、跨块选区、源码 IME、命令保护等）。剩余最大风险集中在 **光标-源码映射（长 URL/实体/转义）、defs 扫描与 comrak 对齐、表格合并/列宽、导出与编辑器排版不一致、真机 IME/选区手感**——建议按 §4 顺序继续，不要因自动化测试全绿而认为 WYSIWYG 已无坑。
+旧 81 条修完后，编辑主链路仍存在 **2 个 P0（空文档死态、无换行符 CR 打开崩溃）、约 15 个 P1 级正确性/日常体验问题**；本轮已修其中 **2 个 P0 的前端触发面（空文档）+ 15 个 P1/高频点**（源码切换、分栏同步、结构编辑全量挂载由 Rust 修、CJK 标点格式、表格 Enter、斜杠菜单 Enter、列表 Enter、块拖动、箭头吸顶、边界合并、任务混合列表、跨块选区、源码 IME、命令保护等），并完成 **光标-源码映射专项**（长 URL/HTML4 实体/反斜杠转义/行内 HTML/自动链接/代码跨度/链接图片；真实渲染 fixture + 151 条浏览器断言）。剩余最大风险集中在 **defs 扫描与 comrak 对齐、表格合并/列宽、导出与编辑器排版不一致、真机 IME/选区手感**——建议按 §4 顺序继续，不要因自动化测试全绿而认为 WYSIWYG 已无坑。

@@ -1,3 +1,5 @@
+import { alignSource, projectVisible, sourceOffsetToDomExact } from './caret-project.ts'
+
 /**
  * DOM ↔ 源码偏移的双向映射。
  *
@@ -5,8 +7,10 @@
  * DOM 文本 = 源码文本**去掉 markdown 标记**后的结果（`**`、`*`、`` ` ``、`[]()`…），
  * 所以两者不能直接换算，得先"对齐"。
  *
- * 对齐算法：双指针贪心——对得上就前进，对不上就跳过源码里的一个字符
- * （那一定是标记）。跳过超过 64 个字符就放弃（返回 null），不做无意义的硬猜。
+ * 对齐算法：优先用 caret-project 的「源码 → 可见文本 + 源码区间」投影做精确对齐
+ * （处理 HTML 实体、反斜杠转义、长 URL/图片语法、行内 HTML 标签、代码跨度等）；
+ * 投影与 DOM 文本不一致（脚注合成编号、KaTeX、列表标记等）时回退到双指针贪心。
+ * 贪心兜底不再按 64 字符直接放弃，避免长语法再次让整段映射为 null。
  *
  * 实测口径：纯文本、中英文混排、代码块、表格都精确命中；
  * HTML 实体（`&amp;`）与转义（`\*`）只在实体/转义**内部**有偏差，
@@ -35,38 +39,7 @@ export function srcRange(el: Element): { s: number; e: number } | null {
  * 所以 `map` 是非递减的。
  */
 export function align(src: string, dom: string): Int32Array | null {
-  const map = new Int32Array(dom.length + 1)
-  let s = 0
-  let d = 0
-  let skipped = 0
-  let matched = false
-  while (d < dom.length && s < src.length) {
-    if (src[s] === dom[d]) {
-      map[d] = s
-      s++
-      d++
-      skipped = 0
-      matched = true
-    } else {
-      s++ // 源码里多出来的那个字符 = markdown 标记
-      skipped++
-      if (skipped > 64) return null
-    }
-  }
-  if (!matched) {
-    // DOM 文本跟源码**一个字都对不上** → 这是**合成文本**（脚注编号 "1"、任务列表
-    // 的 "[x]" 之类），源码里没有它 → 整段指到源码区间的**起点**（标记是原子的）。
-    //
-    // 不这么做的后果（实测）：脚注引用 `[^alpha]`（8:16）的 DOM 文本是 "1"，
-    // 对不上 → 映射落到区间末尾 16 → 往返不幂等（光标在 8 和 16 之间漂），
-    // 点脚注编号后光标落错位置，编辑就会改错地方。
-    return map
-  }
-  while (d <= dom.length) {
-    map[d] = s
-    d++
-  }
-  return map
+  return alignSource(src, dom)
 }
 
 /**
@@ -133,6 +106,9 @@ export function deepestSrcEl(root: HTMLElement, offset: number): Element | null 
     const r = srcRange(el)
     if (!r) continue
     if (offset < r.s || offset > r.e) continue
+    // 图片/空锚点/换行等没有可见文本的节点不消费光标：让偏移落到父级（段落）上对齐。
+    // root 本身即使无文本也保留为最后候选（纯图片段落的偏移吸附到 root）。
+    if (el !== root && (el.textContent ?? '').trim() === '') continue
     const len = r.e - r.s
     if (len < bestLen) {
       best = el
@@ -158,33 +134,47 @@ export function sourceToDom(
   src: string,
   offset: number,
 ): DomPos | null {
-  const el = deepest(root, offset)
-  if (!el) return null
-  const r = srcRange(el)
-  if (!r) return null
-  const map = align(src.slice(r.s, r.e), visibleText(el))
-  if (!map) return null
-  // 对齐表是**元素局部**的，偏移要先减去元素起点。
-  const local = offset - r.s
-  // 合成文本（脚注编号 "1" 之类）：源码里没有对应字符 → `align` 返回一张**平的**表
-  // （所有值相同）→ 整段指到标记**起点**，d 取 0。
-  // 不能走下面的二分：二分取的是"最大的 d 使 map[d] <= local"，
-  // 对平表会取到表尾 → 光标落到标记**后面**（与 `align` 的注释相矛盾）。
-  let ans = 0
-  if (map[map.length - 1] !== map[0]) {
-    let lo = 0
-    let hi = map.length - 1
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1
-      if (map[mid] <= local) {
-        ans = mid
-        lo = mid + 1
+  let el: Element | null = deepest(root, offset)
+  while (el) {
+    const r = srcRange(el)
+    if (r) {
+      const elSlice = src.slice(r.s, r.e)
+      const dom = visibleText(el)
+      // 对齐表是**元素局部**的，偏移要先减去元素起点。
+      const local = offset - r.s
+      // 与 caret-project 同样跳过超长病态块（那里也用 16384 上限）；超长走贪心回退。
+      const proj = elSlice.length <= 16384 ? projectVisible(elSlice) : null
+      if (proj && proj.text === dom) {
+        // 精确投影：按 token 区间吸附（含语法间隙/实体/转义/代理对），不把偏移倒回上一个字之前。
+        const pos = domOffsetToNode(el, sourceOffsetToDomExact(proj, local))
+        if (pos) return pos
       } else {
-        hi = mid - 1
+        const map = align(elSlice, dom)
+        if (map) {
+          // 合成文本（脚注编号 "1" 之类）：`align` 返回一张**平的**表（所有值相同）→ 整段指到标记起点。
+          let ans = 0
+          if (map[map.length - 1] !== map[0]) {
+            let lo = 0
+            let hi = map.length - 1
+            while (lo <= hi) {
+              const mid = (lo + hi) >> 1
+              if (map[mid]! <= local) {
+                ans = mid
+                lo = mid + 1
+              } else {
+                hi = mid - 1
+              }
+            }
+          }
+          const pos = domOffsetToNode(el, ans)
+          if (pos) return pos
+        }
       }
     }
+    if (el === root) break
+    el = el.parentElement
   }
-  return domOffsetToNode(el, ans)
+  return null
 }
 
 /** DOM 位置 → 源码偏移（块内 UTF-16）。 */
@@ -200,9 +190,10 @@ export function domToSource(
     const r = srcRange(el)
     if (r) {
       const map = align(src.slice(r.s, r.e), visibleText(el))
-      if (!map) return null
-      const domOff = nodeToDomOffset(el, node, off)
-      return r.s + map[Math.min(domOff, map.length - 1)]
+      if (map) {
+        const domOff = nodeToDomOffset(el, node, off)
+        return r.s + map[Math.min(domOff, map.length - 1)]!
+      }
     }
     if (el === root) break
     el = el.parentElement

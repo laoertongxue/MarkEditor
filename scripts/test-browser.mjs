@@ -70,6 +70,13 @@ try {
     if (!r.ok) failed++
     console.log(`${r.ok ? 'ok' : 'FAIL'}  ui  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
   }
+  // 0) 光标-源码映射：真实渲染 HTML（长链接/长图/实体/转义/行内 HTML）上的点击/光标/选区
+  const ca = await runPage('caret.html', [], 90000)
+  results.pages.caret = ca.results
+  for (const r of ca.results) {
+    if (!r.ok) failed++
+    console.log(`${r.ok ? 'ok' : 'FAIL'}  caret  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
+  }
   // 1a) 真实 DOM 的虚拟滚动器：滚动挂载/卸载、换文档重置（非纯函数）
   const vd = await runPage('virtual.html')
   results.pages.virtual = vd.results

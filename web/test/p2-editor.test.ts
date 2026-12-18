@@ -117,3 +117,21 @@ assert.ok(/data-tauri-drag-region/.test(read('../index.html')), 'drag region mis
 assert.ok(/set_title\(app_display_name\(\)\)/.test(read('../../src-tauri/src/lib.rs')), 'localized window title missing')
 
 console.log('p2-editor ok')
+
+// B-04：块拖动重排规划（单次 edit；下移相邻/到文末、上移、文末换行保留）
+import { planBlockMove } from '../src/block-move.ts'
+const doc3 = 'A\n\nB\n\nC'
+const starts3 = [0, 3, 6]
+assert.deepEqual(planBlockMove(doc3, starts3, 0, 1), { start: 0, end: 6, text: 'B\n\nA\n\n' })
+assert.deepEqual(planBlockMove(doc3, starts3, 0, 2), { start: 0, end: 7, text: 'B\n\nC\n\nA' })
+assert.deepEqual(planBlockMove(doc3, starts3, 2, 0), { start: 0, end: 7, text: 'C\n\nA\n\nB' })
+assert.deepEqual(planBlockMove(doc3, starts3, 1, 0), { start: 0, end: 6, text: 'B\n\nA\n\n' })
+assert.equal(planBlockMove(doc3, starts3, 1, 1), null)
+assert.equal(planBlockMove(doc3, starts3, 0, 9), null)
+// 文末有换行 + CRLF：保留行尾风格与分隔位置
+const crlfDoc = 'A\r\n\r\nB\r\n\r\nC\r\n'
+assert.deepEqual(planBlockMove(crlfDoc, [0, crlfDoc.indexOf('B'), crlfDoc.indexOf('C')], 0, 2), { start: 0, end: crlfDoc.length, text: 'B\r\n\r\nC\r\n\r\nA\r\n' })
+// 富块（含空行的代码块不应被拆）：块起点由 Rust 给出，仅按起点切片
+const rich = '```\ncode\n\nmore\n```\n\npara'
+const richStarts = [0, rich.indexOf('para')]
+assert.deepEqual(planBlockMove(rich, richStarts, 0, 1), { start: 0, end: rich.length, text: 'para\n\n' + '```\ncode\n\nmore\n```' })

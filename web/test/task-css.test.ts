@@ -19,7 +19,10 @@ for (const blk of blocks) {
 }
 // ul 去圆点只允许匹配「直接子 li 含 checkbox」的任务列表，不能用后代 :has(input) 误伤外层普通列表
 assert.equal(/#content\s+ul:has\(input\[type='checkbox'\]\)/.test(css), false, 'broad ul:has(input) still present')
-assert.ok(/#content\s+ul:has\(>\s*li\s*>\s*input\[type='checkbox'\]\)/.test(css), 'task-only ul selector missing')
+// ul 层不再用 :has(...任务) 清圆点/内边距（混合列表里普通项会丢圆点；嵌套 :has 也不合法）。
+// 任务项去圆点由 li:has(> input) 单独负责，普通 li 仍继承 ul 的 disc。
+assert.equal(/#content\s+ul:has\([^)]*input\[type='checkbox'\]/.test(css), false, 'no ul-level task bullet removal (breaks mixed lists)')
+assert.ok(/#content\s+li:has\(>\s*input\[type='checkbox'\]\)\s*\{[^}]*list-style:\s*none/.test(css), 'task li itself must remove its bullet')
 // 勾选框保留为绝对定位标记，文本与嵌套块回到正常流
 assert.ok(/li:has\(>\s*input\[type='checkbox'\]\)[^{]*\{[^}]*position\s*:\s*relative/.test(css))
 assert.ok(/li:has\(>\s*input\[type='checkbox'\]\)[^{]*\{[^}]*padding-left\s*:\s*\d+px/.test(css))

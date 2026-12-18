@@ -36,7 +36,7 @@ async function main() {
   const style = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] || ''
 
   ok('exported html is substantial', html.length > 200_000, `${(html.length / 1024).toFixed(0)} KiB`)
-  ok('inline app CSS (task rules)', /#content ul:has\(> li > input\[type=.checkbox.\]\)/.test(style))
+  ok('inline app CSS (task rules)', /#content li:has\(> input\[type=.checkbox.\]\)/.test(style))
   ok('inline app CSS (title rules)', style.includes('#content .blk') && style.includes('markdown-alert-important'))
   ok('KaTeX CSS included', style.includes('.katex'))
   ok('KaTeX fonts inlined as data URL', /url\("data:font\/woff2;base64,/.test(style) || /url\("data:application\/font-woff/.test(style) || /url\("data:font\/woff/.test(style))

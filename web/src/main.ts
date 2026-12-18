@@ -57,6 +57,7 @@ import {
   withImageWidth,
 } from './markup-edit'
 import { foldEqIn } from './eq-fold'
+import { planBlockMove } from './block-move'
 import { englishMisses, zhMisses } from './spell'
 
 const INLINE_ITEMS: { cmd: InlineCommand; label: string; accel?: string }[] = [
@@ -687,6 +688,8 @@ const library = createLibrary({
 
 const proxy = new Proxy(overlay, {
   onInput: (value, sel, reason) => {
+    // 原生纯文本粘贴/IME 会绕过 span 替换：不能让旧跨块高亮留到下一键按旧偏移删错字。
+    if (spanSel) clearSpan()
     // 短 pending 填 IPC 缝：IME 确认与 ASCII 都先画，等 patch 后再清。
     // 同窗 keepDom 后邻居不再整窗拆挂，叠影风险已低。
     setPendingFromCommit(value)
@@ -1201,8 +1204,9 @@ async function gotoTab(id: string): Promise<void> {
   flushU16(target.blocks, target.u16)
   applyReading(target.reading)
   readingPanel.refresh()
-  v.setBlocks(target.blocks)
+  // 先恢复目标标签滚动位置，再 setBlocks：首轮 update 直接取目标视口（否则 activateBlock 可能找不到目标块）。
   if (switched) scroller.scrollTop = target.scrollY ?? 0
+  v.setBlocks(target.blocks)
   docCharsCache = -1
   lastSavedAt = target.savedAt
   await v.whenSettled()
@@ -2376,10 +2380,22 @@ function wireInput() {
   // 源码模式：整篇文档一个 textarea，改动同样走 edit 命令。
   // textarea 的 value 会被规范成 LF，所以这里存两份：raw（发给 Rust 的偏移用它）
   // 与 norm（textarea 持有它）。
-  srcMode.addEventListener('input', () => {
+  // 源码窗也有中文 IME：组字中间态不能逐键写入 Rust/撤销栈（否则 ⌘Z 会回到拼音）。
+  let srcComposing = false
+  const queueSourceCommit = (value: string) => {
     const tab = tid()
-    const value = srcMode.value
     lastEdit = enqueueTabEdit(tab, () => commitSource(tab, value))
+  }
+  srcMode.addEventListener('compositionstart', () => {
+    srcComposing = true
+  })
+  srcMode.addEventListener('compositionend', () => {
+    srcComposing = false
+    queueSourceCommit(srcMode.value)
+  })
+  srcMode.addEventListener('input', (e) => {
+    if (srcComposing || e.isComposing) return
+    queueSourceCommit(srcMode.value)
   })
   srcMode.addEventListener('keydown', (e) => {
     if (e.key !== 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return
@@ -2950,7 +2966,12 @@ async function activateBlock(
   keepSpan = false,
 ) {
   if (proxy.ime.isComposing) return
-  const blk = v.nodeAt(index)
+  let blk = v.nodeAt(index)
+  if (!blk) {
+    // 切标签/退源码模式时目标块可能还不在旧视口窗口里：先滚过去再挂载。
+    await v.scrollToBlock(index)
+    blk = v.nodeAt(index)
+  }
   if (!blk) return
   if (!keepSpan) clearSpan()
   clearInlineReveal()
@@ -3091,6 +3112,10 @@ function beginEmptyEdit() {
   proxy.setValue('', 0)
   proxy.ta.focus({ preventScroll: true })
   if (shellReady && ui.welcome && !ui.welcome.hidden) updateWelcome(true)
+  // reduced-motion 下 visibility 也参与 0.01ms 过渡：同 tick focus 可能被拒，下一帧再确认焦点。
+  requestAnimationFrame(() => {
+    if (wholeDoc && !proxy.ime.isComposing) proxy.ta.focus({ preventScroll: true })
+  })
 }
 
 /**
@@ -3125,6 +3150,23 @@ async function commitInput(tab: string, block: number, whole: boolean, value: st
     text: inserted,
   })
   if (whole) t.fullRaw = baseRaw.slice(0, localStart) + inserted + baseRaw.slice(localEnd)
+  // 分栏：右侧 WYSIWYG 编辑后，左侧源码窗/全文基线也要同步（否则之后再点左侧输入会按旧全文算偏移写错位置）。
+  if (!whole && tab === curId && srcModeOn) {
+    const baseFull = t.fullRaw
+    if (baseFull) {
+      const rawDelta = inserted.length - (end - start)
+      const s0 = srcMode.selectionStart ?? 0
+      const e0 = srcMode.selectionEnd ?? s0
+      t.fullRaw = baseFull.slice(0, start) + inserted + baseFull.slice(end)
+      srcRaw = t.fullRaw
+      srcNorm = normalizeSource(srcRaw)
+      srcMode.value = srcNorm
+      if (document.activeElement !== srcMode) {
+        const map = (pos: number) => (pos >= end ? Math.min(srcNorm.length, pos + rawDelta) : Math.min(pos, srcNorm.length))
+        srcMode.setSelectionRange(map(s0), map(e0))
+      }
+    }
+  }
   const tInvoke = performance.now()
   applyEdit(out, false, tab, value)
   editTimings.push(tInvoke - now, performance.now() - tInvoke)
@@ -3205,10 +3247,19 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
         foldU16(t.blocks, t.u16, out.win_from + out.win_new_len, out.u16_delta)
       }
       if (!keepCaret) {
-        t.activeBlock = out.caret_block
-        t.activeRaw = out.caret_source
-        t.activeNorm = normalizeSource(out.caret_source)
-        t.caretRaw = out.caret_u16
+        if (out.block_count === 0) {
+          t.activeBlock = -1
+          t.activeRaw = ''
+          t.activeNorm = ''
+          t.caretRaw = 0
+          t.whole = true
+          t.fullRaw = ''
+        } else {
+          t.activeBlock = out.caret_block
+          t.activeRaw = out.caret_source
+          t.activeNorm = normalizeSource(out.caret_source)
+          t.caretRaw = out.caret_u16
+        }
       }
     }
     renderTabBar()
@@ -3250,6 +3301,21 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
     if (selectedImg && !selectedImg.isConnected) clearImageSelection()
   })
   if (keepCaret) {
+    scheduleIdle()
+    return
+  }
+  // 删空全文 / 撤销回 0 块：回到整篇编辑态（与 beginEmptyEdit 一致），否则下一键在 commitInput 里找不到块被静默丢弃。
+  if (out.block_count === 0) {
+    clearInlineReveal()
+    beginEmptyEdit()
+    if (t) {
+      t.dirty = true
+      t.whole = true
+    }
+    applyFocusMark()
+    scheduleDrawCaret()
+    updateDirtyUI()
+    scheduleDocInfo()
     scheduleIdle()
     return
   }
@@ -3476,7 +3542,7 @@ async function placeCaret(block: number, src: string, raw: number, shift: boolea
 
 async function moveToBlock(index: number, dir: -1 | 1, x: number, shift: boolean) {
   if (index < 0 || index >= v.metaCount()) return
-  await v.scrollToBlock(index)
+  await v.ensureBlockVisible(index)
   const src = await sourceOf(index)
   const blk = v.nodeAt(index)
   if (src == null || !blk) return
@@ -3509,7 +3575,7 @@ async function crossVertical(dir: -1 | 1, shift: boolean) {
 async function crossHorizontal(dir: -1 | 1, shift: boolean) {
   const index = activeBlock + dir
   if (index < 0 || index >= v.metaCount()) return
-  await v.scrollToBlock(index)
+  await v.ensureBlockVisible(index)
   const src = await sourceOf(index)
   if (src == null) return
   // 停在块与块的交界上时，两边偏移中间往往只隔着换行，选区画不出来。
@@ -3584,6 +3650,37 @@ function handleArrow(e: KeyboardEvent): boolean {
   return true
 }
 
+/**
+ * 段首 Backspace / 段尾 Delete：删掉两段之间的空行分隔，把相邻普通段落并成一段。
+ * 只处理相邻的普通段落（标题/列表/引用/代码等结构块首尾不猜语义，留给块命令或源码模式）。
+ */
+function tryBlockMerge(dir: -1 | 1): boolean {
+  if (viewMode === 'source' || readOnly || wholeDoc || activeBlock < 0 || spanSel) return false
+  const index = activeBlock
+  const other = index + dir
+  if (other < 0 || other >= v.metaCount()) return false
+  if (blockMeta(curId, index)?.kind !== KIND.PARAGRAPH || blockMeta(curId, other)?.kind !== KIND.PARAGRAPH) return false
+  const pos = proxy.ta.selectionStart ?? 0
+  if (pos !== (proxy.ta.selectionEnd ?? pos)) return false
+  if (dir < 0 ? pos !== 0 : pos !== proxy.ta.value.length) return false
+  const tab = tid()
+  lastEdit = enqueueTabEdit(tab, async () => {
+    if (tid() !== tab || activeBlock !== index) return
+    const curMeta = blockMeta(tab, index)
+    const otherMeta = blockMeta(tab, other)
+    if (!curMeta || !otherMeta) return
+    if (curMeta.kind !== KIND.PARAGRAPH || otherMeta.kind !== KIND.PARAGRAPH) return
+    const curSrc = await sourceOf(index)
+    if (curSrc == null) return
+    const delStart = dir < 0 ? otherMeta.u16_start + (await sourceOf(other))!.length : curMeta.u16_start + curSrc.length
+    const delEnd = dir < 0 ? curMeta.u16_start : otherMeta.u16_start
+    if (delEnd <= delStart) return
+    const out = await invoke<EditOut>('edit', { tab, start: delStart, end: delEnd, text: '' })
+    applyEdit(out, false, tab)
+  })
+  return true
+}
+
 function onKey(e: KeyboardEvent): boolean {
   lastKeyDown = performance.now()
   const mod = e.ctrlKey || e.metaKey
@@ -3596,6 +3693,9 @@ function onKey(e: KeyboardEvent): boolean {
     void cutSelection()
     return true
   }
+  // 普通段落边界：段首 Backspace / 段尾 Delete 删除段间空行并合并（否则 textarea 单块边界按键无反应）。
+  if (!mod && !e.altKey && e.key === 'Backspace' && tryBlockMerge(-1)) return true
+  if (!mod && !e.altKey && e.key === 'Delete' && tryBlockMerge(1)) return true
   if (
     spanSel &&
     !mod &&
@@ -3606,13 +3706,14 @@ function onKey(e: KeyboardEvent): boolean {
     void replaceSpan(text)
     return true
   }
+  // 补全菜单（/ 与 [[）要先于 Enter 拆段处理：否则 Enter 永远选不中候选项。
+  if (!mod && !e.altKey && handleSlashKey(e)) return true
+  if (!mod && !e.altKey && handleWikilinkKey(e)) return true
   // Enter：非组字。组字 Enter 由 ImeGuard preventDefault（选词，不换行）。
   // 用 isEnterKey（看 code）——WebKit+IME 下 e.key 常不是 'Enter'。
   if (isEnterKey(e) && !mod && !e.altKey && !proxy.ime.isComposing) {
     if (handleEnter(e.shiftKey)) return true
   }
-  if (!mod && !e.altKey && handleSlashKey(e)) return true
-  if (!mod && !e.altKey && handleWikilinkKey(e)) return true
   if (!mod && !e.altKey && e.key === 'Tab' && handleTableTab(e.shiftKey)) return true
   if (!mod && !e.altKey && e.key === 'Tab' && handleListTab(e.shiftKey)) return true
   if (
@@ -3654,11 +3755,24 @@ function handleEnter(shift: boolean): boolean {
   const now = performance.now()
   if (now < enterGuardUntil) return true
   let handled = false
+  if (applyTableEnter()) return true
   if (shift) handled = applyHardBreakEnter()
   else if (!wholeDoc && activeBlock >= 0 && applyListEnter()) handled = true
   else handled = applyParagraphEnter()
   if (handled) enterGuardUntil = now + 50
   return handled
+}
+
+/** 表格单元格内 Enter：插入 GFM 单元格可用的 `<br>`，避免把表格行拆成残行/整表降级为段落。 */
+function applyTableEnter(): boolean {
+  if (viewMode === 'source' || readOnly || wholeDoc || activeBlock < 0) return false
+  if (blockMeta(curId, activeBlock)?.kind !== KIND.TABLE || !isTable(activeRaw)) return false
+  const startRaw = normToRaw(activeRaw, proxy.ta.selectionStart ?? 0)
+  const endRaw = normToRaw(activeRaw, proxy.ta.selectionEnd ?? proxy.ta.selectionStart ?? 0)
+  // 不在任何数据格内（例如行尾竖线外）就什么也不做，绝不让默认换行破坏表格。
+  if (tableDataIndex(activeRaw, Math.min(startRaw, activeRaw.length)) < 0) return true
+  const value = proxy.ta.value.slice(0, proxy.ta.selectionStart ?? 0) + '<br>' + proxy.ta.value.slice(proxy.ta.selectionEnd ?? proxy.ta.selectionStart ?? 0)
+  return commitBlockValue(value, (proxy.ta.selectionStart ?? 0) + 4)
 }
 
 /** 列表项内 Enter → 同级续写或空项退出；成功则已提交编辑。 */
@@ -3726,6 +3840,7 @@ function applyHardBreakEnter(): boolean {
 }
 
 async function doUndo() {
+  clearSpan()
   const tab = tid()
   lastEdit = enqueueTabEdit(tab, async () => {
     const out = await invoke<EditOut | null>('undo', { tab })
@@ -3736,6 +3851,7 @@ async function doUndo() {
 }
 
 async function doRedo() {
+  clearSpan()
   const tab = tid()
   lastEdit = enqueueTabEdit(tab, async () => {
     const out = await invoke<EditOut | null>('redo', { tab })
@@ -4068,24 +4184,31 @@ async function loadSourcePane(): Promise<void> {
 }
 
 async function leaveSourceOnlyState(): Promise<void> {
-  const meta = await invoke<DocMeta>('doc_meta', { tab: tid() })
-  v.setBlocks(meta.blocks)
+  const tab = tid()
+  const meta = await invoke<DocMeta>('doc_meta', { tab })
   const t = cur()
   if (t) t.blocks = meta.blocks
-  await v.whenSettled()
-  activeBlock = -1
-  activeRaw = ''
-  activeNorm = ''
-  caretRaw = 0
-  wholeDoc = false
-  if (t) {
-    t.activeBlock = -1
-    t.activeRaw = ''
-    t.activeNorm = ''
-    t.caretRaw = 0
-    t.whole = false
-  }
   docCharsCache = -1
+  if (meta.blocks.length === 0) {
+    v.setBlocks([])
+    await v.whenSettled()
+    beginEmptyEdit()
+    return
+  }
+  // 回到源码光标所在块，而不是把 activeBlock 留成 -1（否则打字全丢进代理框）。
+  const rawOff = normToRaw(srcRaw, srcMode.selectionStart ?? 0)
+  let index = 0
+  for (let i = 0; i < meta.blocks.length; i++) {
+    if ((meta.blocks[i]?.u16_start ?? 0) <= rawOff) index = i
+    else break
+  }
+  const start = meta.blocks[index]?.u16_start ?? 0
+  scroller.scrollTop = (scroller.scrollTop || 0) // no-op; keep scroll from previous view
+  v.setBlocks(meta.blocks)
+  await v.scrollToBlock(index)
+  const src = await invoke<string | null>('get_block_source', { tab, index })
+  if (src !== null) await activateBlock(index, src, Math.max(0, Math.min(src.length, rawOff - start)))
+  else beginEmptyEdit()
 }
 
 async function setViewMode(mode: ViewMode): Promise<void> {
@@ -6251,6 +6374,7 @@ function placeProxySel(raw: string, selStart: number, selEnd: number): void {
 
 async function runInline(cmd: InlineCommand): Promise<void> {
   if (readOnly) return
+  clearSpan()
   if (editingSource()) {
     const tab = tid()
     const norm = srcMode.value
@@ -6285,7 +6409,19 @@ async function runInline(cmd: InlineCommand): Promise<void> {
   if (activeBlock < 0) return
   const tab = tid()
   const index = activeBlock
+  // 刚打完字立刻按 ⌘B 时，等前一笔 edit 落地再读 activeRaw/选区，避免在旧源码偏移上插标记。
+  if (lastEdit) await lastEdit
+  if (activeBlock !== index || tid() !== tab) return
+  const inlineKind = blockMeta(tab, index)?.kind
+  if (inlineKind === KIND.CODE || inlineKind === KIND.HTML) {
+    renderStats('代码块 / HTML 块里不能加行内格式')
+    return
+  }
   const raw = activeRaw
+  if (raw.trim().startsWith('$$') && raw.trim().endsWith('$$')) {
+    renderStats('公式块里不能加行内格式，请直接编辑公式源码')
+    return
+  }
   const a = normToRaw(raw, proxy.ta.selectionStart ?? 0)
   const b = normToRaw(raw, proxy.ta.selectionEnd ?? a)
   const lo = ord && ord.b0 === ord.b1 ? Math.min(ord.r0, ord.r1) : Math.min(a, b)
@@ -6321,6 +6457,11 @@ async function runInlineSpan(
   const tab = tid()
   const jobs: { index: number; src: string; s: number; e: number }[] = []
   for (let i = ord.b0; i <= ord.b1; i++) {
+    // 跨块行内格式只对普通段落安全：列表/标题/引用/代码等块首有结构标记，包上 ** 会直接破块。
+    if (blockMeta(tab, i)?.kind !== KIND.PARAGRAPH) {
+      renderStats('跨块格式只支持普通段落；列表/标题/代码块请逐块选择')
+      return
+    }
     const src = await sourceOf(i)
     if (src == null) continue
     const s = i === ord.b0 ? ord.r0 : 0
@@ -6488,6 +6629,7 @@ async function insertClipboard(html: string, plain: string): Promise<void> {
  */
 async function runBlockCommand(cmd: BlockCommand) {
   if (readOnly) return
+  clearSpan()
   if (editingSource()) {
     const tab = tid()
     const norm = srcMode.value
@@ -6516,16 +6658,28 @@ async function runBlockCommand(cmd: BlockCommand) {
   const index = activeBlock
   const caret = caretRaw
   if (index < 0) return
+  const curKind = blockMeta(tab, index)?.kind
+  // 代码/HTML/公式块里改块类型会把围栏/代码行剥坏；正文类块才允许段落命令。
+  if (curKind === KIND.CODE || curKind === KIND.HTML) {
+    renderStats('代码块 / HTML 块里不能改块类型，请先切回正文')
+    return
+  }
   lastEdit = enqueueTabEdit(tab, async () => {
   const src =
     tab === curId && !wholeDoc && index === activeBlock
       ? activeRaw
       : await invoke<string | null>('get_block_source', { tab, index })
   if (src === null) return
+  if (src.trim().startsWith('$$') && src.trim().endsWith('$$')) {
+    renderStats('公式块里不能改块类型，请直接编辑公式源码')
+    return
+  }
   const meta = blockMeta(tab, index)
   if (!meta) return
+  // 前序输入刚落盘时 activeRaw/caretRaw 已更新；用队列执行时的活值，避免在旧偏移上改错行。
+  const liveCaret = tab === curId && index === activeBlock ? Math.min(caretRaw, src.length) : caret
   // 列表块只改光标所在的那一项（列表是容器，整块改会连别的项一起改）。
-  const target = findTarget(src, caret, meta.kind === KIND.LIST)
+  const target = findTarget(src, liveCaret, meta.kind === KIND.LIST)
   if (!target) return
   const out = await invoke<EditOut>('edit', {
     tab,
@@ -7372,29 +7526,18 @@ function paintCellRange(table: HTMLTableElement): void {
 async function moveBlock(from: number, to: number): Promise<void> {
   if (readOnly || from === to) return
   const tab = tid()
-  const srcMeta = blockMeta(tab, from)
-  const dstMeta = blockMeta(tab, to)
-  if (!srcMeta || !dstMeta) return
-  const text = await invoke<string>('get_document_text', { tab })
-  const next = blockMeta(tab, from + 1)
-  const start = srcMeta.u16_start
-  const end = next ? next.u16_start : text.length
-  const chunk = text.slice(start, end)
-  if (!chunk) return
-  const insertAt = dstMeta.u16_start
   lastEdit = enqueueTabEdit(tab, async () => {
-    if (insertAt <= start) {
-      let out = await invoke<EditOut>('edit', { tab, start, end, text: '' })
-      applyEdit(out, true, tab)
-      out = await invoke<EditOut>('edit', { tab, start: insertAt, end: insertAt, text: chunk })
-      applyEdit(out, false, tab)
-    } else {
-      let out = await invoke<EditOut>('edit', { tab, start: insertAt, end: insertAt, text: chunk })
-      applyEdit(out, true, tab)
-      out = await invoke<EditOut>('edit', { tab, start, end, text: '' })
-      applyEdit(out, false, tab)
-    }
+    // 一次 edit 完成重排：undo 一步恢复原样，不会重复/丢块；块起点以 queue 执行时为准。
+    const n = tab === curId ? v.metaCount() : (tabs.find((x) => x.id === tab)?.blocks.length ?? 0)
+    if (from < 0 || to < 0 || from >= n || to >= n) return
+    const text = await invoke<string>('get_document_text', { tab })
+    const starts = Array.from({ length: n }, (_, i) => blockMeta(tab, i)?.u16_start ?? 0)
+    const plan = planBlockMove(text, starts, from, to)
+    if (!plan || plan.text === text.slice(plan.start, plan.end)) return
+    const out = await invoke<EditOut>('edit', { tab, start: plan.start, end: plan.end, text: plan.text })
+    applyEdit(out, false, tab)
   })
+  await lastEdit
 }
 
 function wireLinkHints(el: HTMLElement): void {
@@ -7793,7 +7936,13 @@ document.addEventListener('paste', (e) => {
     }
   }
   const html = data.getData('text/html')
-  if (!html) return
+  if (!html) {
+    if (spanSel) {
+      e.preventDefault()
+      void replaceSpan(data.getData('text/plain'))
+    }
+    return
+  }
   e.preventDefault()
   const plain = data.getData('text/plain')
   void insertClipboard(html, plain)

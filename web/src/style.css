@@ -4826,7 +4826,6 @@ html[data-printing='1'] #sidebar { display: none !important; }
 }
 
 /* --- 任务列表：勾选框绝对定位，li 保持正常块流（嵌套子列表/多段不横排） --- */
-#content ul:has(> li > input[type='checkbox']) { list-style: none; padding-left: 0; }
 #content li:has(> input[type='checkbox']) { list-style: none; position: relative; margin: 2px 0; padding-left: 23px; }
 #content li:has(> input[type='checkbox']) > input[type='checkbox'] {
   appearance: none;

@@ -127,8 +127,16 @@ async function main() {
   ok('task li stays block flow (not flex)', getComputedStyle(parentLi).display !== 'flex', getComputedStyle(parentLi).display)
   ok('child task checkbox indented under parent', cRect.left > pRect.left + 12, `${pRect.left} -> ${cRect.left}`)
   ok('child task wraps to its own line', cRect.top >= pr.top + 24, `${pr.top} -> ${cRect.top}`)
-  ok('task ul has no bullets; plain ul keeps disc', getComputedStyle(taskUl).listStyleType === 'none' && getComputedStyle(plainUl).listStyleType === 'disc', `${getComputedStyle(taskUl).listStyleType}/${getComputedStyle(plainUl).listStyleType}`)
+  ok('task items have no bullets; plain ul keeps disc', getComputedStyle(parentLi).listStyleType === 'none' && getComputedStyle(plainUl).listStyleType === 'disc', `${getComputedStyle(parentLi).listStyleType}/${getComputedStyle(plainUl).listStyleType}`)
   ok('checkbox hit box stays 15px', Math.round(pRect.width) === 15 && Math.round(pRect.height) === 15, `${pRect.width}x${pRect.height}`)
+  ok('pure task items keep list-style none', getComputedStyle(parentLi).listStyleType === 'none' && getComputedStyle(childTaskUl.querySelector('li')).listStyleType === 'none')
+  // 混合列表：同一 ul 里普通项 + 任务项；普通项必须仍有圆点（旧 CSS 用 ul:has(...任务) 把整层圆点清掉了）
+  const mixed = document.createElement('ul')
+  mixed.innerHTML = '<li class="mixed-normal">普通项</li><li class="mixed-task"><input type="checkbox" disabled> 任务项</li>'
+  fixture.appendChild(mixed)
+  await frame()
+  ok('mixed list keeps bullets on normal item', getComputedStyle(mixed.querySelector('.mixed-normal')).listStyleType !== 'none', getComputedStyle(mixed.querySelector('.mixed-normal')).listStyleType)
+  ok('mixed list task item still has no bullet', getComputedStyle(mixed.querySelector('.mixed-task')).listStyleType === 'none')
 
   const sb = document.createElement('div')
   sb.id = 'statusbar'

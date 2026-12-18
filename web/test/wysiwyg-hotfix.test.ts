@@ -1,0 +1,71 @@
+// 2026-12-18 深挖热修批次的接线守卫（行为测试见 inline-format/list-enter/block-move/browser）。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+const main = read('../src/main.ts')
+const css = read('../src/style.css')
+const virtual = read('../src/virtual.ts')
+
+function between(src: string, a: string, b: string): string {
+  const i = src.indexOf(a)
+  assert.ok(i >= 0, `missing ${a}`)
+  const j = src.indexOf(b, i)
+  assert.ok(j > i, `missing ${b}`)
+  return src.slice(i, j)
+}
+
+// 空文档/删空全文：applyEdit 必须回到整篇空编辑态（否则下一键在 commitInput 找不到块被丢弃）
+const applyEdit = between(main, 'function applyEdit(', '/** 跨块选择状态')
+assert.ok(/out\.block_count === 0/.test(applyEdit) && /beginEmptyEdit\(\)/.test(applyEdit), 'applyEdit must enter empty-doc state when block_count=0')
+assert.ok(/out\.block_count === 0/.test(applyEdit.slice(0, applyEdit.indexOf("if (origin !== curId)"))) === false, 'sanity')
+// 源码切换回 WYSIWYG：leaveSourceOnlyState 必须重新激活块或进入空态
+const leave = between(main, 'async function leaveSourceOnlyState', 'async function setViewMode')
+assert.ok(/activateBlock\(/.test(leave) && /beginEmptyEdit\(\)/.test(leave), 'leaveSourceOnlyState must activate block/empty state')
+// 分栏：WYSIWYG 编辑后必须同步 srcRaw/srcNorm/srcMode.value
+const commitInput = between(main, 'async function commitInput(', 'async function commitSource')
+assert.ok(/srcModeOn/.test(commitInput) && /srcMode\.value = srcNorm/.test(commitInput) && /t\.fullRaw =/.test(commitInput), 'commitInput must keep source pane in sync in split view')
+// gotoTab 先设 scrollTop 再 setBlocks；activateBlock 缺节点时先滚动挂载
+const goto = between(main, 'async function gotoTab(', '/** 关掉标签页。')
+assert.ok(goto.indexOf("scroller.scrollTop = target.scrollY") < goto.indexOf('v.setBlocks(target.blocks)'), 'gotoTab must restore scroll before setBlocks')
+const activate = between(main, 'async function activateBlock(', 'async function activateAt')
+assert.ok(/scrollToBlock\(index\)/.test(activate), 'activateBlock must scroll target into view when unmounted')
+// 欢迎页/空态 focus 下一帧重试（reduced-motion 下 visibility 过渡会让同 tick focus 被拒）
+assert.ok(/requestAnimationFrame\(\(\) => \{\s*if \(wholeDoc && !proxy\.ime\.isComposing\) proxy\.ta\.focus/.test(main), 'beginEmptyEdit needs rAF focus retry')
+// 源码窗 IME 守卫：组字中不提交，compositionend 提交最终值
+const srcInput = between(main, "srcMode.addEventListener('compositionstart'", 'srcMode.addEventListener(\'keydown\'')
+assert.ok(/srcComposing/.test(srcInput) && /srcComposing \|\| e\.isComposing/.test(srcInput) && /compositionend/.test(srcInput), 'source textarea needs IME composition guard')
+// 跨块选区残留：span 输入/粘贴/undo/命令时必须清理或整段替换
+assert.ok(/if \(spanSel\) clearSpan\(\)/.test(between(main, 'onInput: (value, sel, reason) => {', 'onKey: (e) => onKey(e)')))
+assert.ok(/if \(spanSel\) \{\s*e\.preventDefault\(\)\s*void replaceSpan\(data\.getData\('text\/plain'\)\)/.test(main), 'plain paste must replace span')
+assert.ok(/async function doUndo\(\) \{\s*clearSpan\(\)/.test(main) && /async function doRedo\(\) \{\s*clearSpan\(\)/.test(main), 'undo/redo must clear span')
+assert.ok(/async function runBlockCommand[\s\S]{0,80}clearSpan\(\)/.test(main) && /async function runInline[\s\S]{0,80}clearSpan\(\)/.test(main), 'inline/block commands must clear span')
+// 补全菜单 Enter 必须先于拆段处理
+const onKey = between(main, 'function onKey(e: KeyboardEvent): boolean {', 'function handleEnter(shift: boolean): boolean {')
+assert.ok(onKey.indexOf('handleSlashKey(e)') < onKey.indexOf('handleEnter(e.shiftKey)') && onKey.indexOf('handleWikilinkKey(e)') < onKey.indexOf('handleEnter(e.shiftKey)'), 'slash/wikilink key handling must precede Enter split')
+// 表格内 Enter：插 <br>，不再让默认换行破坏表格
+assert.ok(/if \(applyTableEnter\(\)\) return true/.test(main), 'handleEnter must call applyTableEnter')
+const tableEnter = between(main, 'function applyTableEnter(): boolean {', 'function applyListEnter(): boolean {')
+assert.ok(/<br>/.test(tableEnter) && /tableDataIndex\(/.test(tableEnter), 'table Enter must insert <br> inside cell')
+// 普通段落边界 Backspace/Delete 合并；仅段落，不猜结构块
+assert.ok(/e\.key === 'Backspace' && tryBlockMerge\(-1\)/.test(main) && /e\.key === 'Delete' && tryBlockMerge\(1\)/.test(main), 'block boundary merge wiring missing')
+const merge = between(main, 'function tryBlockMerge(', 'function onKey(')
+assert.ok(/KIND\.PARAGRAPH/.test(merge) && /invoke<EditOut>\('edit'/.test(merge), 'merge must be paragraph-only single edit')
+// 代码/HTML/公式块块命令与行内格式保护
+assert.ok(/curKind === KIND\.CODE \|\| curKind === KIND\.HTML/.test(main) && /公式块里不能改块类型/.test(main), 'block command code/html/formula guard')
+assert.ok(/inlineKind === KIND\.CODE \|\| inlineKind === KIND\.HTML/.test(main) && /公式块里不能加行内格式/.test(main), 'inline format guard')
+assert.ok(/await lastEdit/.test(between(main, 'async function runInline(', 'const raw = activeRaw')), 'runInline must drain pending edit before offsets')
+assert.ok(/跨块格式只支持普通段落/.test(main), 'cross-block inline format must reject structural blocks')
+// 拖动重排：一次 edit 计划；不再两次 edit（undo 重复/丢块）
+const move = between(main, 'async function moveBlock(', 'function wireLinkHints')
+assert.ok(/planBlockMove\(/.test(move) && (move.match(/invoke<EditOut>\('edit'/g) || []).length === 1, 'moveBlock must be single edit via planBlockMove')
+// 导航滚动：ensureBlockVisible 而非吸顶 scrollToBlock
+assert.ok(/async ensureBlockVisible\(/.test(virtual), 'Virtualizer.ensureBlockVisible missing')
+assert.ok(/await v\.ensureBlockVisible\(index\)/.test(between(main, 'async function moveToBlock(', 'async function crossVertical')) && /await v\.ensureBlockVisible\(index\)/.test(between(main, 'async function crossHorizontal(', 'async function collapseSpan')), 'arrow navigation must use ensureBlockVisible')
+// 任务列表：不得在 ul 层用 :has(任务) 清圆点/padding（混合列表普通项会丢圆点）
+assert.equal(/#content\s+ul:has\([^)]*input\[type='checkbox'\]/.test(css), false, 'no ul-level task bullet removal')
+assert.ok(/#content\s+li:has\(> input\[type='checkbox'\]\)\s*\{[^}]*list-style:\s*none/.test(css), 'task li removes own bullet')
+// 列表 Enter 模板不再写死 '.' 序号
+const listEnter = read('../src/list-enter.ts')
+assert.ok(/\\d\+\[\.\)\]/.test(listEnter), 'ordered list Enter must accept 1) as well as 1.')
+
+console.log('wysiwyg-hotfix ok')

@@ -759,6 +759,29 @@ export class Virtualizer {
     }
   }
 
+  /**
+   * 导航用：目标块已在可视区内就不滚动；否则最小滚动让它露出来。
+   * 跨块方向键应使用它（而不是 scrollToBlock 把目标钉到视口顶部）。
+   */
+  async ensureBlockVisible(i: number): Promise<void> {
+    if (i < 0 || i >= this.meta.length) return
+    if (!this.nodes.has(i)) {
+      await this.scrollToBlock(i)
+      return
+    }
+    const el = this.nodes.get(i)!
+    const sc = this.scroller.getBoundingClientRect()
+    const r = el.getBoundingClientRect()
+    const pad = 12
+    if (r.top >= sc.top + pad && r.bottom <= sc.bottom - pad) return
+    let dy = 0
+    if (r.top < sc.top + pad) dy = r.top - (sc.top + pad)
+    else if (r.bottom > sc.bottom - pad) dy = r.bottom - (sc.bottom - pad)
+    this.scroller.scrollTop += dy
+    this.update()
+    await this.whenSettled()
+  }
+
   /** 某个块的元数据。平移还叠在 adj 上时，返回的是加上平移后的起点。 */
   metaAt(i: number): BlockMeta | undefined {
     return readU16(this.meta, this.u16, i)

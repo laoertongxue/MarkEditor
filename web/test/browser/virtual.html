@@ -58,6 +58,17 @@ async function main() {
   const tops = [...content.querySelectorAll('.blk')].map((el) => parseFloat(el.style.top))
   ok('mounted block tops increasing', tops.every((t, i) => i === 0 || t >= tops[i - 1]), tops.slice(0, 4).join(','))
 
+  // 导航用 ensureBlockVisible：已在视口内不动；视口外滚过去挂载；已可见再调不滚
+  const beforeNav = scroller.scrollTop
+  await v.ensureBlockVisible(1)
+  ok('ensureBlockVisible keeps already-visible block still', scroller.scrollTop === beforeNav, `${beforeNav} -> ${scroller.scrollTop}`)
+  await v.ensureBlockVisible(55)
+  await settle(v, 160)
+  ok('ensureBlockVisible scrolls to offscreen block + mounts it', scroller.scrollTop > beforeNav && !!v.nodeAt(55), `scrollTop=${Math.round(scroller.scrollTop)}`)
+  const afterNav = scroller.scrollTop
+  await v.ensureBlockVisible(55)
+  ok('ensureBlockVisible no-op when target already visible', scroller.scrollTop === afterNav, `${afterNav} -> ${scroller.scrollTop}`)
+
   // 滚到中间：旧首屏块卸载，中间块挂载
   const midScroll = Math.floor((scroller.scrollHeight - scroller.clientHeight) / 2)
   scroller.scrollTop = midScroll

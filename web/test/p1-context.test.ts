@@ -1,6 +1,6 @@
 // P2-20 组件：行内代码上下文判断。
 import assert from 'node:assert/strict'
-import { clearSpanMarks, createDebouncer, insideInlineCode, spellChunks, spanOrdered } from '../src/editor-context.ts'
+import { clearSpanMarks, createDebouncer, decideRunCmd, insideInlineCode, spellChunks, spanOrdered } from '../src/editor-context.ts'
 
 assert.equal(insideInlineCode('arr[[0', 5), false)
 assert.equal(insideInlineCode('`arr[[0`', 6), true)
@@ -54,5 +54,20 @@ assert.equal(fired, 1, 'cancelled trigger must not run')
 deb.trigger(5)
 await new Promise((r) => setTimeout(r, 25))
 assert.equal(fired, 2, 'debouncer can fire again after cancel/run')
+
+// P1-16：原生菜单加速键保护矩阵（文本控件 / 模态层 / 普通）
+assert.equal(decideRunCmd('select-all', true, false), 'select-all')
+assert.equal(decideRunCmd('select-all', true, true), 'select-all', 'text-entry rule runs before modal')
+assert.equal(decideRunCmd('undo', true, false), 'undo')
+assert.equal(decideRunCmd('redo', true, true), 'redo')
+for (const c of ['close-tab', 'new', 'open', 'find', 'zen']) {
+  assert.equal(decideRunCmd(c, true, false), 'skip', `text entry blocks ${c}`)
+  assert.equal(decideRunCmd(c, false, true), 'skip', `modal blocks ${c}`)
+}
+for (const c of ['undo', 'redo', 'select-all']) assert.equal(decideRunCmd(c, false, true), 'skip', `modal blocks ${c}`)
+assert.equal(decideRunCmd('bold', true, false), 'exec', 'non-blocked native format still dispatches (preserve old semantics)')
+assert.equal(decideRunCmd('save', false, true), 'exec', 'save is not in blocked modal set')
+assert.equal(decideRunCmd('select-all', false, false), 'exec')
+assert.equal(decideRunCmd(undefined, true, true), 'exec')
 
 console.log('editor-context ok')

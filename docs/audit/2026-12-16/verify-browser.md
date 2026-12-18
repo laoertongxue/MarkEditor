@@ -76,3 +76,14 @@
 - **拼写滚动防抖器**：`editor-context.ts` 新增 `createDebouncer(delay,run)`，`main.ts::scheduleSpellSoon` 复用之（`spellDebouncer.trigger(ms)`）；`p1-context.test.ts` 用真实定时器断言连续 trigger 只跑一次、cancel 不执行、结束后可再次触发。滚动/新挂载块调用 `scheduleSpellSoon(420)` 与重算前清旧标记仍由静态守卫覆盖。
 - 本轮全量验证：`npm test` 19 脚本、浏览器 **61** 断言、`cargo test --lib` **251 passed**、`cargo clippy --all-targets -- -D warnings`、`cargo rustc --lib -- -D warnings`、`tsc --noEmit`、`npm run build` 全部通过。`9acd939` 的 CI 已 **success**。
 - 仍未做：`runCmd` 真实键盘事件流 DOM E2E；主入口滚动事件 → `scheduleSpellSoon` 的 DOM 时序；Tauri 原生保存对话框/macOS 打印面板；Windows NSIS/Linux 真机构建实机。
+
+
+## 8. 追加（下一日）：runCmd 保护决策矩阵、草稿恢复/另存为键规划
+
+- **P1-16 原生菜单加速键保护矩阵**：`editor-context.ts` 新抽 `decideRunCmd(cmd, textEntry, modal)`（`'exec' | 'skip' | 'select-all' | 'undo' | 'redo'`），`main.ts::runCmd` 开头改为按返回值执行 `select()` / `execCommand()` / 跳过 / 继续分发；`p1-context.test.ts` 断言矩阵：
+  - 文本控件聚焦：`select-all→select-all`（同时有模态也先走控件）、`undo/redo→undo/redo`、`close-tab/new/open/find/zen→skip`、非保护命令（`bold` 等）保留旧语义 `exec`；
+  - 模态层（设置/对话框）：`close-tab/new/open/find/undo/redo/select-all/zen→skip`，`save→exec`；无保护普通场景 `exec`；`undefined→exec`。
+  - `p1-editor-guards.test.ts` 更新为断言 `runCmd` 实际调用 `decideRunCmd(cmd, textEntryFocused(), modalLayerOpen())` 并消费 `select-all`/`skip`。仍差真实 `KeyboardEvent` 注入主窗口事件流（决策逻辑已行为测试，接线为静态守卫）。
+- **P1-06 草稿恢复目标/另存为退休键规划**：`draft-key.ts` 新抽 `pickReusableUntitledTab(tabs)`（取第一个无路径、不脏、无块的未命名 tab；跳过有路径/脏/有内容）与 `draftKeysToRetire(oldKey, newPath)`（旧 override key 与新路径 FNV key 去重）；`main.ts::openUntitledDraft` 与 `doSaveAs` 复用；`draft-key.test.ts` 断言复用目标选择、无可用返回 undefined、另存为删旧+新键、同键去重。
+- 验证：`npm test` 19 脚本、`npm run test:browser` 61 断言、`cargo test --lib` **251 passed**、`cargo clippy --all-targets -- -D warnings`、`cargo rustc --lib -- -D warnings`、`tsc --noEmit`、`npm run build` 全过。
+- 仍未做：主窗口真实 `KeyboardEvent`/IPC+UI 草稿恢复全链路 E2E；Tauri 原生保存对话框/系统打印面板人工确认；Windows NSIS/Linux 真实构建实机；P3-05/07 逐项人工键盘/读屏走查。

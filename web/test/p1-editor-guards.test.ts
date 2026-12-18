@@ -31,7 +31,8 @@ assert.ok(/remeasure\(/.test(mathBar), 'showMathBar must remeasure after inserti
 const keydown = between("document.addEventListener('keydown', (e) => {\n    if (!(e.ctrlKey || e.metaKey)) return", '/** Ctrl+W 关标签')
 assert.ok(/textEntryFocused\(\)/.test(keydown) && /modalLayerOpen\(\)/.test(keydown), 'keydown lacks foreign/overlay guard')
 const runCmd = between('const runCmd = (cmd: string | undefined): void => {', "      case 'new':")
-assert.ok(/textEntryFocused\(\)/.test(runCmd) && /modalLayerOpen\(\)/.test(runCmd), 'runCmd lacks menu-accelerator guard')
+assert.ok(/decideRunCmd\(cmd, textEntryFocused\(\), modalLayerOpen\(\)\)/.test(runCmd), 'runCmd lacks menu-accelerator guard decision')
+assert.ok(/action === 'select-all'/.test(runCmd) && /action === 'skip'/.test(runCmd), 'runCmd must act on guard decision')
 
 // P1-17: 专注模式在新文档/全选/初次打开时要给当前块或视口块补 .focus，不能全篇一直 0.3
 const focus = between('function applyFocusMark(): void {', 'function toggleFocusMode')

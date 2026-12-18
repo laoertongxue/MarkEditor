@@ -80,3 +80,22 @@ export function createDebouncer(delayMs: number, run: () => void) {
     },
   }
 }
+
+/**
+ * 原生菜单/命令加速键的保护决策（runCmd 开头）：
+ * - 文本控件聚焦：⌘A→控件全选、⌘Z/⇧⌘Z→控件撤销重做；关闭标签/新建/打开/查找/禅不抢；
+ * - 模态层（设置页/对话框）：关闭/新建/打开/查找/撤销/重做/全选/禅都不抢；
+ * - 其余交回命令分发（正文/自定义动作）。
+ */
+export type RunCmdDisposition = 'exec' | 'skip' | 'select-all' | 'undo' | 'redo'
+const TEXT_BLOCK_CMDS = ['close-tab', 'new', 'open', 'find', 'zen']
+const MODAL_BLOCK_CMDS = ['close-tab', 'new', 'open', 'find', 'undo', 'redo', 'select-all', 'zen']
+export function decideRunCmd(cmd: string | undefined, textEntry: boolean, modal: boolean): RunCmdDisposition {
+  if (cmd && textEntry) {
+    if (cmd === 'select-all') return 'select-all'
+    if (cmd === 'undo' || cmd === 'redo') return cmd
+    if (TEXT_BLOCK_CMDS.includes(cmd)) return 'skip'
+  }
+  if (cmd && modal && MODAL_BLOCK_CMDS.includes(cmd)) return 'skip'
+  return 'exec'
+}

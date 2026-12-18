@@ -87,9 +87,9 @@ import { renderMath, runMathSelfTest } from './render-math'
 import { renderDiagrams, runDiagramSelfTest } from './render-diagram'
 import { elementToPng, elementToPngPages, makeExportStage, printHtml, runExportSelfTest } from './exporter'
 import { createLibrary, type NoteCard } from './library'
-import { draftKeyFor, draftKeyForPath } from './draft-key'
+import { draftKeyFor, draftKeyForPath, draftKeysToRetire, pickReusableUntitledTab } from './draft-key'
 import { planCadence } from './save-cadence'
-import { clearSpanMarks, createDebouncer, insideInlineCode, isTextEntryTarget, spellChunks, spanOrdered, type SpanSel } from './editor-context'
+import { clearSpanMarks, createDebouncer, decideRunCmd, insideInlineCode, isTextEntryTarget, spellChunks, spanOrdered, type SpanSel } from './editor-context'
 import { compareSemver, formatCrumb, prepareSettingsForSave, resolveStartupSource } from './shell-flow'
 import { stageDocumentHtml } from './export-html'
 import { UploadQueue, runS3SelfTest, testS3Config } from './s3'
@@ -2471,26 +2471,22 @@ function wireInput() {
   })
   // 更多菜单与原生菜单栏共用一套分发：Rust 侧菜单条目的 id 就是这里的 case 值。
   const runCmd = (cmd: string | undefined): void => {
-    // 原生菜单加速键会绕过 DOM keydown：在这里给文本控件/弹层做第二道保护。
-    if (cmd && textEntryFocused()) {
+    // 原生菜单加速键会绕过 DOM keydown：在这里给文本控件/弹层做第二道保护（决策矩阵见 editor-context）。
+    const action = decideRunCmd(cmd, textEntryFocused(), modalLayerOpen())
+    if (action === 'select-all') {
       const ae = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null
-      if (cmd === 'select-all') {
-        ae?.select?.()
-        return
-      }
-      if (cmd === 'undo' || cmd === 'redo') {
-        try {
-          document.execCommand(cmd)
-        } catch {
-          /* 浏览器不支持时忽略 */
-        }
-        return
-      }
-      if (['close-tab', 'new', 'open', 'find', 'zen'].includes(cmd)) return
-    }
-    if (cmd && modalLayerOpen() && ['close-tab', 'new', 'open', 'find', 'undo', 'redo', 'select-all', 'zen'].includes(cmd)) {
+      ae?.select?.()
       return
     }
+    if (action === 'undo' || action === 'redo') {
+      try {
+        document.execCommand(action)
+      } catch {
+        /* 浏览器不支持时忽略 */
+      }
+      return
+    }
+    if (action === 'skip') return
     switch (cmd) {
       case 'new':
         void newDoc()
@@ -4184,7 +4180,7 @@ async function doSaveAs(): Promise<boolean> {
     updateTitle()
     if (out.scrubbed) await resyncAfterScrub(t)
     // 未命名/旧路径的草稿键随另存为一起 retire，避免欢迎页再冒出旧草稿。
-    for (const key of new Set([oldDraftKey, draftKeyForPath(p)])) {
+    for (const key of draftKeysToRetire(oldDraftKey, p)) {
       void invoke('delete_draft', { key }).catch(() => undefined)
     }
     armSaveCadence()
@@ -6702,7 +6698,7 @@ async function openUntitledDraft(key: string): Promise<void> {
   const draft = await invoke<{ text: string } | null>('read_draft', { key })
   if (!draft?.text) return
   // 复用启动时那个空的「未命名」标签，避免多开一个空标签；恢复后继续写回原 key。
-  let t: Tab | null = tabs.find((x) => !x.path && !x.dirty && x.blocks.length === 0) ?? null
+  let t: Tab | null = pickReusableUntitledTab(tabs) ?? null
   if (t) {
     if (t.id !== curId) await gotoTab(t.id)
   } else {

@@ -22,6 +22,9 @@ assert.equal(entMap[entDom.length], ent.length)
 // 实体字符边界上的点击不落到相邻文字
 assert.equal(entMap[entDom.indexOf('y')], ent.indexOf(' y ') + 1)
 
+assert.equal(projectVisible('**bold *italic***').text, 'bold italic')
+assert.equal(projectVisible('*a **b***').text, 'a b')
+
 // 反斜杠转义：光标不能在 \ 与 * 之间，前边界=反斜杠前，后边界=* 后
 const esc = 'hello \\*world\\* end \\\\ slash \\_under\\_'
 const escDom = 'hello *world* end \\ slash _under_'
@@ -102,16 +105,18 @@ assert.equal(emoMap[3], 4) // 不落进 surrogate 中间；映射到 emoji 结�
 assert.equal(emoMap[4], 4) // after emoji
 assert.equal(emoMap[emoDom.length], emo.length)
 
-// 硬换行（反斜杠 / 两个空格）与 soft break：<br> 不产生可见字符；源码偏移吸附到前后可见字
+// 硬换行（反斜杠 / 两个空格）与 soft break：comrak 输出 `<br />\n`，换行后若还有正文，
+// 浏览器把 `\n` 留在文本节点里（DOM 可见文本含 \n）；投影必须同样保留，否则实体后字符走贪心落段尾。
 const hb = 'a\\\nb' // a\ + newline + b
-assert.equal(projectVisible(hb).text, 'ab')
-const hbMap = align(hb, 'ab')!
+assert.equal(projectVisible(hb).text, 'a\nb')
+const hbMap = align(hb, 'a\nb')!
 assert.equal(hbMap[0], 0)
-assert.equal(hbMap[1], hb.indexOf('b'))
+assert.equal(hbMap[2], hb.indexOf('b'))
+assert.equal(projectVisible(hb.replace('\n', '\r\n')).text, 'a\nb')
 const sp = 'a  \nb'
-assert.equal(projectVisible(sp).text, 'ab')
-const spMap = align(sp, 'ab')!
-assert.equal(spMap[1], sp.indexOf('b'))
+assert.equal(projectVisible(sp).text, 'a\nb')
+const spMap = align(sp, 'a\nb')!
+assert.equal(spMap[2], sp.indexOf('b'))
 assert.equal(projectVisible('a\nb').text, 'a\nb') // soft break 保留换行（DOM 文本节点含 \n）
 assert.equal(projectVisible('a<br>b').text, 'ab')
 assert.equal(projectVisible('a<!-- note -->b').text, 'ab')

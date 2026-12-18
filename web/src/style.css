@@ -894,7 +894,9 @@ html[data-sidebar='0'] #sidebar-split {
   left: 50%;
   z-index: 1;
   transform: translateX(-50%);
-  width: min(calc(var(--md-col-w) + 32px), 100%);
+  /* 窄窗（侧栏开/窗口 <1056）也必须给左侧拖动把手留 22px gutter：
+     否则 left:-20px 的 .blk-grip 出 #scroller 边界被书架盖住点不到（UX2-05）。 */
+  width: min(calc(var(--md-col-w) + 32px), calc(100% - 44px));
   font-family: var(--md-font);
 }
 
@@ -1928,6 +1930,17 @@ html[data-mode='minimal']:has(#settings-panel:not([hidden])) #scroller {
   top: auto;
   /* 每块独立 BFC：静态流里子元素 margin 不再和邻块折叠，h1→h2 等间距与编辑器绝对定位块一致。 */
   display: flow-root;
+  /* 导出台 append 在 #content 里：专注模式/全选 CSS 不能压暗 PNG 导出（EXP-02）。 */
+  opacity: 1 !important;
+}
+
+/* PNG 用 html2canvas 1.4.1：不认 color-mix 的 color(srgb …) → 任意链接（含本轮新增的 wikilink 锚点）
+   会抛 unsupported color function 让导出失败（EXP-01）。导出台链接改纯色。 */
+#content .md-export-stage a {
+  text-decoration-color: var(--accent);
+}
+#content .md-export-stage a.md-wikilink {
+  border-bottom-color: var(--accent);
 }
 
 /* --- 块样式：高度必须与 virtual.ts 的 estimateHeight 对得上 --- */

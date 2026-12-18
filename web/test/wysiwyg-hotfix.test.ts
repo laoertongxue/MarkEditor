@@ -76,3 +76,54 @@ const applyEditFull = between(main, 'const deferDom = proxy.ime.isComposing', '}
 assert.ok(/t\.blocks = out\.meta/.test(applyEditFull) && /t\.u16 = \{ from: 0, bias: 0 \}/.test(applyEditFull), 'full applyEdit must update current tab block table/u16')
 assert.ok(applyEditFull.indexOf('t.blocks = out.meta') < applyEditFull.indexOf('v.setBlocks(out.meta)'), 'update tab table before/with setBlocks')
 console.log('tab-full ok')
+
+
+// 源码模式 ⌘A/菜单全选：必须原生选 srcMode 文本，不能抢成 WYSIWYG wholeDoc 选择
+{
+  const aBranch = main.slice(main.indexOf("if (k === 'a' && !e.shiftKey) {"), main.indexOf("if (k === 'c' && e.shiftKey"))
+  assert.ok(/document\.activeElement === srcMode\) return/.test(aBranch), 'Cmd+A in source mode must fall through to native textarea select')
+  const runCmd = main.slice(main.indexOf('const runCmd = (cmd: string | undefined): void => {'), main.indexOf('const runCmd = (cmd: string | undefined): void => {') + 700)
+  assert.ok(/cmd === 'select-all' && document\.activeElement === srcMode/.test(runCmd) && /srcMode\.select\(\)/.test(runCmd), 'native menu select-all must select source textarea')
+  console.log('source-selectall ok')
+}
+
+
+// 专注模式：activeBlock 不在视口（全选清空后撤销恢复长文）时必须回退视口块，不能整篇 0.3 透明
+{
+  const fm = between(main, 'function applyFocusMark(): void {', 'function toggleFocusMode(): void {')
+  assert.ok(/want >= 0 && !v\?\.nodeAt\(want\)\) want = -1/.test(fm), 'applyFocusMark must fall back when active block not mounted')
+  const mount = between(main, '    (el, i) => {', '      // 前端渲染的重元素')
+  assert.ok(/!v\?\.nodeAt\(want\)\) want = v\?\.viewportBlock/.test(mount), 'onMount focus must fall back to viewport block')
+  console.log('focus-fallback ok')
+}
+
+
+// 全选删除后撤销恢复长文：caret 在文首而 scroll 在文末时必须滚回 caret 块，不能屏幕外打字
+{
+  const ae = between(main, 'function applyEdit(', '/** 跨块选择状态')
+  assert.ok(/!deferDom && !keepCaret && activeBlock >= 0 && activeBlock < v\.metaCount\(\) && !v\.nodeAt\(activeBlock\)/.test(ae), 'any edit must detect offscreen caret block')
+  assert.ok(/v\.scrollToBlock\(idx\)\.then/.test(ae) && /applyFocusMark\(\)/.test(ae.slice(ae.indexOf('v.scrollToBlock(idx)'))), 'full rebuild must scroll caret block into view and refresh focus')
+  console.log('full-scroll-caret ok')
+}
+
+// ---- 第二轮深挖输入/全选/IME/HTML 光标回归守卫 ----
+{
+  const caretTs = read('../src/caret.ts')
+  const select = between(main, 'async function selectAll() {', '/** Esc/方向键退出全选')
+  assert.ok(/proxy\.ta\.focus\(\{ preventScroll: true \}\)/.test(select), 'Cmd+A must focus proxy so typing/Backspace work from unfocused startup')
+  assert.ok(/if \(proxy\.ime\.isComposing\) return/.test(select), 'selectAll must ignore IME composing')
+  const onKeyFn = between(main, 'function onKey(e: KeyboardEvent): boolean {', 'if (mod && !e.altKey && e.key.toLowerCase() === \'c\')')
+  assert.ok(/if \(proxy\.ime\.isComposing\) return false/.test(onKeyFn), 'IME composing keys must not run editor shortcuts')
+  assert.ok(/e\.key === 'Tab'/.test(onKeyFn) && /e\.key === 'Home'/.test(onKeyFn) && /e\.key === 'PageDown'/.test(onKeyFn), 'whole-selection Tab/Home/End/PageUp/PageDown must exit selection')
+  assert.ok(/document\.addEventListener\('focusin'/.test(main) && /if \(!wholeDoc\) return/.test(main), 'focus leaving editor must clear whole-selection state')
+  const docKey = between(main, "document.addEventListener('keydown', (e) => {", "const k = e.key.toLowerCase()")
+  assert.ok(/if \(proxy\.ime\.isComposing\) return/.test(docKey), 'document shortcuts must not run during IME composing')
+  assert.ok(/fallbackCaretElement/.test(main) && /fallbackCaretElement\(blk, off\)/.test(main), 'syncProxyFont must fall back to empty/atom block element font')
+  const act = between(main, 'async function activateAt(index: number, x: number, y: number)', 'async function jumpToFootnote')
+  assert.ok(/pointToSource\(blk, src, x, y\) \?\? visualStartOffset\(src, kind\)/.test(act), 'activateAt must fall back to visible start, never raw 0')
+  const blockCmd = between(main, 'async function runBlockCommand(cmd: BlockCommand)', '/** 右键菜单打开时现组')
+  assert.ok(/if \(nextText === target\.lines\.join\('\\n'\)\)/.test(blockCmd), 'Ctrl+0 on already-body paragraph must not create no-op undo frame')
+  assert.ok(/fallbackCaretElement/.test(caretTs) && /return fallbackCaretRect\(root, offset\)/.test(caretTs), 'caretRect must fall back for no-visible-text blocks/atoms')
+  assert.ok(/fallbackCaretElement/.test(caretTs) && /i === nodes\.length - 1 && domOff === end/.test(caretTs), 'DOM boundary offsets should belong to next text node (proxy font at inline boundary)')
+  console.log('input-round2 ok')
+}

@@ -757,6 +757,24 @@ fn scan_link_title(b: &[u8]) -> Option<usize> {
     None
 }
 
+/// 归一化文本（CRLF→LF）的前 `norm_len` 字节对应原文多少字节。
+fn norm_prefix_raw_len(raw: &str, norm_len: usize) -> usize {
+    let b = raw.as_bytes();
+    let mut ri = 0usize;
+    let mut ni = 0usize;
+    while ri < b.len() && ni < norm_len {
+        if b[ri] == b'\r' && b.get(ri + 1) == Some(&b'\n') {
+            ri += 2;
+            ni += 1;
+        } else {
+            let ch = raw[ri..].chars().next().unwrap();
+            ri += ch.len_utf8();
+            ni += ch.len_utf8();
+        }
+    }
+    ri
+}
+
 /// 单行链接引用定义（容器内的候选；续行暂不支持）。
 fn is_link_ref_def_single(label: &str, after: &str) -> bool {
     if !label_ok(label) {
@@ -978,14 +996,18 @@ pub fn scan_def_lines(text: &str) -> Vec<DefLine<'_>> {
                     continue;
                 } else if prev == LineKind::Block && label_ok(label) {
                     // 链接引用定义：目标 / 标题可以跨行（CORE-05）。
-                    let rest = following_nonblank(&lines, li);
+                    // 扫描前把续行 CRLF 归一成 LF（comrak 口径）；扫描出的 pos 是归一后偏移，
+                    // 必须映射回原文字节算 end（否则 CRLF 每行少 1 字节：截断/落进多字节字符 → panic）。
+                    let rest_raw = following_nonblank(&lines, li);
+                    let rest = rest_raw.replace("\r\n", "\n");
                     if let Some(pos) = scan_ref_def_tail(after, &rest) {
-                        let consumed = pos - after.len();
+                        let consumed = pos.saturating_sub(after.len());
                         let extra = rest[..consumed.min(rest.len())]
                             .matches('\n')
                             .count();
+                        let after_start = byte + indent + (content.len() - after.len());
+                        let end = after_start + norm_prefix_raw_len(&text[after_start..], pos);
                         let start = byte + indent;
-                        let end = start + content.len() + consumed;
                         out.push(DefLine {
                             label,
                             is_footnote: false,
@@ -1184,9 +1206,18 @@ fn container_def_ok(text: &str, block: &super::blocks::Block, start: usize, end:
         for c in node.children() {
             let d = c.data.borrow();
             let sp = d.sourcepos;
-            let hit = matches!(d.value, NodeValue::Paragraph | NodeValue::Heading(_))
-                && sp.start.line <= el
-                && sp.end.line >= sl;
+            // 容器（BlockQuote / List / Item / 脚注定义）自身覆盖候选行但不是“消费”，只看其内部叶块；
+            // CodeBlock/HtmlBlock/Table 等覆盖候选行 → 候选在代码/HTML/表格里，不是定义
+            // （R-06：`>~~~\n>[a]: url\n>~~~` 曾误收假定义）。
+            let container = matches!(
+                d.value,
+                NodeValue::Document
+                    | NodeValue::BlockQuote
+                    | NodeValue::List(_)
+                    | NodeValue::Item(_)
+                    | NodeValue::FootnoteDefinition(_)
+            );
+            let hit = !container && sp.start.line <= el && sp.end.line >= sl;
             if hit || covered(c, sl, el) {
                 return true;
             }

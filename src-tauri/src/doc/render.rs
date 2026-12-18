@@ -46,7 +46,11 @@ pub fn render_block(doc: &Document, block: &Block, defs: &DocDefs) -> String {
     comrak::format_html(root, &opts, &mut html).expect("写 HTML 失败");
 
     // 拼在后面的定义产生的 HTML 要切掉（脚注区 / 自引用）。
-    cut_appended(&mut html, defs, block.start_byte, block.end_byte, &used);
+    // 只有真的拼了定义才可能产生要切的脚注区：源码自带 `<section class="footnotes">`
+    // 的普通 HTML 块不能被截断（R-07 用户内容丢失）。
+    if !suffix.is_empty() || self_ref.is_some() {
+        cut_appended(&mut html, defs, block.start_byte, block.end_byte, &used);
+    }
     // 脚注编号改成**文档级**的（comrak 给的是这次解析里的顺序）。
     patch_footnote_ix(&mut html, defs, &used);
     patch_footnote_value(&mut html, defs, &used);
@@ -61,6 +65,11 @@ pub fn render_block(doc: &Document, block: &Block, defs: &DocDefs) -> String {
     }
     // `{width=N}` 不是 CommonMark，会落在图片后面。文件里留着，画面上收进图片宽度。
     apply_image_width_token(&mut html);
+    // HTML 块（原始 HTML / 合并后的 HTML 表）以前原样输出、没有任何 data-src
+    // → caret.ts 找不到源码区间，点击落到 raw 0、打字把 `<table>`/`<div>` 插坏。
+    if block.kind == BlockKind::HtmlBlock {
+        patch_html_block_src(&mut html, src);
+    }
     html
 }
 
@@ -74,6 +83,162 @@ fn rebase_codeblock_src(html: &mut String) {
         return;
     };
     html.replace_range(value..value + colon, "0");
+}
+
+fn u16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn find_tag_end(src: &str, lt: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if b.get(lt) != Some(&b'<') {
+        return None;
+    }
+    let mut i = lt + 1;
+    let mut quote = 0u8;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = c;
+            i += 1;
+            continue;
+        }
+        if c == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "img" | "hr" | "br" | "input" | "meta" | "link" | "source" | "area" | "base" | "col" | "embed" | "param" | "track" | "wbr"
+    )
+}
+
+/// 找单个顶层根元素：跳过前导空白/注释，要求它之后只剩空白/注释。
+/// 返回 `(根起始字节, 根结束字节, 小写标签名)`；未闭合的根（如被切开的 `<details>` 首块）
+/// 用 `src.trim_end()` 作为结束，至少让可见文字可点可映射。
+fn single_html_root(src: &str) -> Option<(usize, usize, String)> {
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if src[i..].starts_with("<!--") {
+            let e = src[i + 4..].find("-->")?;
+            i += 4 + e + 3;
+            continue;
+        }
+        break;
+    }
+    if b.get(i) != Some(&b'<') {
+        return None;
+    }
+    let mut j = i + 1;
+    let ns = j;
+    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b':') {
+        j += 1;
+    }
+    if j == ns {
+        return None;
+    }
+    let name = src[ns..j].to_ascii_lowercase();
+    let open_end = find_tag_end(src, i)?;
+    let self_closing = src[i..open_end].trim_end().ends_with("/>") || is_void_tag(&name);
+    let mut end = open_end;
+    if !self_closing {
+        let mut depth = 1usize;
+        let mut k = open_end;
+        while k < b.len() {
+            if b[k] != b'<' {
+                k += 1;
+                continue;
+            }
+            if src[k..].starts_with("<!--") {
+                let e = src[k + 4..].find("-->")?;
+                k += 4 + e + 3;
+                continue;
+            }
+            let closing = src[k..].starts_with("</");
+            let ts = k + if closing { 2 } else { 1 };
+            let mut te = ts;
+            while te < b.len() && (b[te].is_ascii_alphanumeric() || b[te] == b'-' || b[te] == b':') {
+                te += 1;
+            }
+            let tag = src[ts..te].to_ascii_lowercase();
+            let Some(tend) = find_tag_end(src, k) else {
+                k += 1;
+                continue;
+            };
+            if tag == name {
+                if closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = tend;
+                        break;
+                    }
+                } else if !src[k..tend].trim_end().ends_with("/>") && !is_void_tag(&tag) {
+                    depth += 1;
+                }
+            }
+            k = tend;
+        }
+        if depth != 0 {
+            // 没有闭合根：把根内全部剩余源码交给这个根（浏览器 innerHTML 会自动闭合）。
+            end = src.trim_end().len();
+        }
+    }
+    // 根之后只允许空白 / 注释；还有可见内容或第二个元素 → 需要包裹整段。
+    let mut t = end;
+    loop {
+        while t < b.len() && b[t].is_ascii_whitespace() {
+            t += 1;
+        }
+        if src[t..].starts_with("<!--") {
+            let e = src[t + 4..].find("-->")?;
+            t += 4 + e + 3;
+            continue;
+        }
+        break;
+    }
+    if t != src.len() {
+        return None;
+    }
+    Some((i, end, name))
+}
+
+/// 给 HTML 块补 `data-src`：单根元素直接加到根标签上；多根/散文本包一层带 data-src 的 div。
+fn patch_html_block_src(html: &mut String, src: &str) {
+    let total = u16_len(src);
+    if let Some((start, end, name)) = single_html_root(src) {
+        let lower = html.to_ascii_lowercase();
+        let pat = format!("<{}", name);
+        if let Some(pos) = lower.find(&pat) {
+            if let Some(tag_end) = find_tag_end(html, pos) {
+                if !html[pos..tag_end].contains("data-src=") {
+                    let s = u16_len(&src[..start]);
+                    let e = u16_len(&src[..end]);
+                    let attr = format!(" data-src=\"{}:{}\"", s, e);
+                    html.insert_str(pos + 1 + name.len(), &attr);
+                    return;
+                }
+            }
+        }
+    }
+    // 多根 HTML / 纯注释块：包一层中立 div（不改变内部标签匹配；CSS 不依赖直接子级）。
+    let wrapped = format!("<div class=\"md-html-block\" data-src=\"0:{total}\">{html}</div>\n");
+    *html = wrapped;
 }
 
 /// 脚注 id / href 里的标签：与 comrak 用同一个 `escape_href`（非 ASCII → `%XX` 大写）。
@@ -290,7 +455,9 @@ fn cut_appended(
     block_end: usize,
     used: &UsedDefs,
 ) {
-    let Some(marker) = html.find("class=\"footnotes\" data-footnotes>") else {
+    // 取**最后**一个脚注区：源码/用户 HTML 里可能自带同样 class 的 section，
+    // 拼接生成的脚注区永远在末尾（否则 rfind 会切掉用户内容/切错位置）。
+    let Some(marker) = html.rfind("class=\"footnotes\" data-footnotes>") else {
         return;
     };
     let Some(section) = html[..marker].rfind("<section") else {
@@ -754,8 +921,8 @@ fn 单块渲染与整篇解析一致_脚注的各种摆法() {
         assert_eq!(idx.len(), 1);
         let html = render_with_defs(&doc, &idx.blocks[0]);
         assert!(
-            html.contains("<div class=\"x\">hello</div>"),
-            "原始 HTML 没渲染出来：{}",
+            html.contains("<div data-src=\"0:26\" class=\"x\">hello</div>"),
+            "原始 HTML 没渲染出来或缺 data-src：{}",
             html
         );
         // 源码始终原样保留（Model B：保存时写回原始字节）
@@ -1145,4 +1312,72 @@ fn 单块渲染与整篇解析一致_脚注的各种摆法() {
         let sp_html = render_block(&doc, sp, &defs);
         assert!(sp_html.contains("空格标签"), "标签行不可见：{sp_html}");
     }
+
+    #[test]
+    fn crlf多行引用定义不因字节偏移落字符中间而panic() {
+        for src in [
+            "[a]:\r\n中",
+            "[a]:\r\nhttp://example.com/a\r\n\r\n正文 [a]\r\n",
+            "[a]:\r\nhttp://x\r\n  \"标题—中\"\r\n\r\n正文 [a]\r\n",
+            "[a]:\r\nhttp://example.com/a\r\n中",
+        ] {
+            let doc = Document::new(src);
+            let idx = BlockIndex::build(&doc);
+            let defs = DocDefs::scan(doc.text());
+            let _ = render_block(&doc, &idx.blocks[0], &defs);
+            let last = idx.blocks.last().unwrap();
+            let _ = render_block(&doc, last, &defs);
+        }
+        let src = "[a]:\r\nhttp://example.com/a\r\n\r\n正文 [a]\r\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let defs = DocDefs::scan(doc.text());
+        let body = render_block(&doc, idx.blocks.last().unwrap(), &defs);
+        assert!(body.contains("href=\"http://example.com/a\""), "CRLF 多行引用定义未生效：{}", body);
+    }
+
+    #[test]
+    fn 用户自带footnotes_section不被cut_appended吞掉() {
+        let src = "<section class=\"footnotes\" data-footnotes>hello</section>\n\nafter\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.blocks.len(), 2);
+        let defs = DocDefs::scan(doc.text());
+        let html = render_block(&doc, &idx.blocks[0], &defs);
+        assert!(html.contains("hello"), "用户 HTML 被切掉：{}", html);
+    }
+
+    #[test]
+    fn 引用容器里的代码围栏不是定义() {
+        let src = ">~~~\n>[a]: http://example.com/a\n>~~~\n\n正文 [a]\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let defs = DocDefs::scan(doc.text());
+        let last = render_block(&doc, idx.blocks.last().unwrap(), &defs);
+        assert!(!last.contains("href=\"http://example.com/a\""), "容器代码围栏里的定义被误收：{}", last);
+        assert!(last.contains("[a]"), "{}", last);
+    }
+
+    #[test]
+    fn html块补data_src且单根不强加包裹() {
+        let src = "<div class=\"x\">hello</div>\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let defs = DocDefs::default();
+        let html = render_block(&doc, &idx.blocks[0], &defs);
+        assert!(html.starts_with("<div data-src=\"0:26\""), "{}", html);
+        let multi = "<div>a</div><div>b</div>\n";
+        let d2 = Document::new(multi);
+        let i2 = BlockIndex::build(&d2);
+        let defs2 = DocDefs::default();
+        let h2 = render_block(&d2, &i2.blocks[0], &defs2);
+        assert!(h2.contains("md-html-block") && h2.contains("data-src=\"0:"), "{}", h2);
+        let table = "<table>\n<tr><td>x</td></tr>\n</table>\n";
+        let d3 = Document::new(table);
+        let i3 = BlockIndex::build(&d3);
+        let defs3 = DocDefs::default();
+        let h3 = render_block(&d3, &i3.blocks[0], &defs3);
+        assert!(h3.starts_with("<table data-src=\"0:"), "{}", h3);
+    }
+
 }

@@ -57,6 +57,20 @@ async function main() {
   const m3 = tableMerge(base3, 0, 0, 1, 0) // 首列上两行合并：header th a rowspan=2
   const t3 = render(m3)
   ok('merged HTML: rowspan header + covered row', t3.rows.length === 3 && t3.rows[0].cells[0].rowSpan === 2 && t3.rows[1].cells.length === 2 && t3.rows[2].cells.length === 3)
+  // 实几何：跨表头 rowspan 不能靠 thead→tbody 跨行组（Chrome 不跨）；row1 的 2/3 必须落在 b/c 两列
+  const hb = t3.rows[0].cells[1].getBoundingClientRect()
+  const r1c = t3.rows[1].cells[0].getBoundingClientRect()
+  ok('cross-header rowspan: row1 cell aligns to column 1 in real layout', Math.abs(r1c.left - hb.left) <= 1.5, `row1.left=${r1c.left.toFixed(1)} col1.left=${hb.left.toFixed(1)}`)
+  // 2x2 跨表头合并（header 第 1 行 + 数据第 1 行）：剩余数据格应落在第 3 列，不能掉到第 1 列
+  const md22 = '| 姓名 | 数值 | 备注 |\n| --- | --- | --- |\n| **甲** | 1 | 第一行 |\n| 乙 | 2 | 第二行 |'
+  const t22 = render(tableMerge(md22, 0, 0, 1, 1))
+  const h22 = t22.rows[0].cells[1].getBoundingClientRect()
+  const d22 = t22.rows[1].cells[0].getBoundingClientRect()
+  ok('2x2 header+body merge: leftover cell lands in column 2', t22.rows[0].cells[0].colSpan === 2 && t22.rows[0].cells[0].rowSpan === 2 && t22.rows[1].cells.length === 1 && Math.abs(d22.left - h22.left) <= 1.5, `d.left=${d22.left.toFixed(1)} col2.left=${h22.left.toFixed(1)} cells=${t22.rows[1].cells.length}`)
+  // 只并表头列（colspan，无跨行 rowspan）仍保留 thead/tbody
+  const thOnly = render(tableMerge(md, 0, 0, 0, 1))
+  ok('header-only col merge keeps thead/tbody structure', !!thOnly.tHead && !!thOnly.tBodies[0])
+  render(m3)
   const atA = m3.indexOf('>a<') + 1
   const atB = m3.indexOf('>b<') + 1
   ok('HTML nav targets content starts', tableNav(m3, atA, 1) === atB && tableNav(m3, atB, -1) === atA && tableNav(m3, atA, -1) === null)

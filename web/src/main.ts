@@ -25,6 +25,7 @@ import {
   caretRect,
   deepestSrcEl,
   domToSource,
+  fallbackCaretElement,
   isInlineMarkEl,
   pointToSource,
   sourceRangeRects,
@@ -64,7 +65,7 @@ import { enhanceWikilinks, finalizeExportStage } from './render-post'
 import { planBlockMove } from './block-move'
 import { isBurstEdit } from './edit-burst'
 import { proxyAnchorFor } from './ime-overlay'
-import { visualEndOffset, visualStartOffset } from './caret-entry'
+import { clampCaretOffset, visualEndOffset, visualStartOffset } from './caret-entry'
 import { englishMisses, zhMisses } from './spell'
 
 const INLINE_ITEMS: { cmd: InlineCommand; label: string; accel?: string }[] = [
@@ -808,7 +809,10 @@ async function main() {
       // 专注模式：重挂当下就标 .focus，避免先以 0.3 透明度上屏再闪亮。
       // 启动/刚打开文档时 activeBlock 可能还是 -1：以视口块作为当前块。
       if (focusMode && !wholeDoc) {
-        const want = activeBlock >= 0 ? activeBlock : (v?.viewportBlock() ?? -1)
+        // activeBlock 可能不在视口（长文全选删除后撤销恢复：caret_block=0 而 scroll 在文末）；
+        // 节点没挂载时回退到视口块，否则没有任何 .focus → 整篇 0.3 透明（真机复现）。
+        let want = activeBlock >= 0 ? activeBlock : (v?.viewportBlock() ?? -1)
+        if (want >= 0 && !v?.nodeAt(want)) want = v?.viewportBlock() ?? -1
         if (i === want) el.classList.add('focus')
       }
       // 前端渲染的重元素（KaTeX / mermaid / 本地图片）：块挂上之后才处理。
@@ -817,10 +821,12 @@ async function main() {
         await renderMath(el)
         await renderDiagrams(el)
         await resolveLocalImages(el, i)
-        enhanceWikilinks(el)
-        wireFrontMatter(el, i)
         const src = i === activeBlock && activeRaw ? activeRaw : await sourceOf(i)
-        if (src && prefs.foldMarks !== false) foldEqIn(el, src)
+        enhanceWikilinks(el, src ?? undefined)
+        wireFrontMatter(el, i)
+        // `==高亮==` 是正式渲染语法，与「标记在光标离开后是否收起」无关；旧门控让 foldMarks=false
+        // 时高亮彻底变成字面 ==高亮==（与 **粗体** 行为不一致）。始终折叠。
+        if (src) foldEqIn(el, src)
         if (src) {
           applyImageWidths(el, src)
           if (isTable(src) || isHtmlTable(src)) {
@@ -1654,7 +1660,16 @@ function relayoutSoon(wait = 30): void {
   }, wait)
 }
 
+let foldMarksApplied: boolean | null = null
 function applyPrefs(): void {
+  const foldNow = prefs.foldMarks !== false
+  if (foldMarksApplied !== null && foldMarksApplied !== foldNow) {
+    // 开关只控制“光标离开后标记是否收起”；已挂载块若正在展开/收起要立即重渲染，
+    // 否则当前屏保持旧状态，滚走再回来才变（UX2-03）。
+    clearInlineReveal()
+    void v?.refreshMounted()
+  }
+  foldMarksApplied = foldNow
   document.documentElement.dataset.sidebar = prefs.showSidebar ? '1' : '0'
   document.documentElement.dataset.sidebarTab = prefs.sidebarTab
   document.documentElement.dataset.statusbar = prefs.showStatusbar ? '1' : '0'
@@ -2525,6 +2540,11 @@ function wireInput() {
   })
   // 更多菜单与原生菜单栏共用一套分发：Rust 侧菜单条目的 id 就是这里的 case 值。
   const runCmd = (cmd: string | undefined): void => {
+    // 原生菜单「全选」：源码 textarea 聚焦时也必须选源码本身（textEntryFocused 豁免了正文代理/源码框）。
+    if (cmd === 'select-all' && document.activeElement === srcMode) {
+      srcMode.select()
+      return
+    }
     // 原生菜单加速键会绕过 DOM keydown：在这里给文本控件/弹层做第二道保护（决策矩阵见 editor-context）。
     const action = decideRunCmd(cmd, textEntryFocused(), modalLayerOpen())
     if (action === 'select-all') {
@@ -2846,6 +2866,8 @@ function wireInput() {
     if (!(e.ctrlKey || e.metaKey)) return
     // 输入框/对话框/设置页里的按键先交给控件本身：否则 ⌘A/⌘W/⌘N/⌘Z 等会误作用正文或关闭标签。
     if (textEntryFocused() || modalLayerOpen()) return
+    // IME 组字中不抢格式/保存/查找等命令（见 onKey 同守卫）。
+    if (proxy.ime.isComposing) return
     const k = e.key.toLowerCase()
     if (k === 'k' && !e.shiftKey && !e.altKey) {
       e.preventDefault()
@@ -2895,6 +2917,9 @@ function wireInput() {
       return
     }
     if (k === 'a' && !e.shiftKey) {
+      // 源码/分栏源码窗聚焦时 ⌘A 是 textarea 原生全选；不能抢成 WYSIWYG 的整篇 wholeDoc 选择
+      // （否则选不中源码、还会把隐藏的 WYSIWYG 代理/选区带置成 wholeDoc 状态）。
+      if (document.activeElement === srcMode) return
       e.preventDefault()
       void selectAll()
       return
@@ -3019,7 +3044,7 @@ async function activateBlock(
   activeRaw = src
   activeNorm = normalizeSource(src)
   paintBaseRaw = src
-  caretRaw = Math.max(0, Math.min(caret, activeRaw.length))
+  caretRaw = clampCaretOffset(activeRaw, v.metaAt(index)?.kind ?? 0, caret)
   wholeDoc = false
   const t = cur()
   if (t) t.whole = false
@@ -3050,7 +3075,10 @@ async function activateAt(index: number, x: number, y: number) {
   if (src === null) return
   const blk = v.nodeAt(index)
   if (!blk) return
-  await activateBlock(index, src, pointToSource(blk, src, x, y) ?? 0)
+  // 点空白/图片/空代码块等无文本位置：不要回退 raw 0（标题/列表/代码/HTML 会插到结构标记前）；
+  // 落到可见内容起点（空围栏/空列表项在标记之后，HTML 在首字或末尾）。
+  const kind = v.metaAt(index)?.kind ?? 0
+  await activateBlock(index, src, pointToSource(blk, src, x, y) ?? visualStartOffset(src, kind))
 }
 
 /**
@@ -3373,7 +3401,9 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   activeBlock = out.caret_block
   activeRaw = out.caret_source
   activeNorm = normalizeSource(activeRaw)
-  caretRaw = out.caret_u16
+  // 空代码模板/HTML 块/表尾注释：Rust 给的 caret 可能在闭围栏/标签/注释之后，夹回可见内容内；
+  // 否则回车后直接打字会把 ``` 追加成 ```x（代码块失闭围栏、整块渲染坏）。
+  caretRaw = clampCaretOffset(activeRaw, v.metaAt(activeBlock)?.kind ?? 0, out.caret_u16)
   if (t) {
     t.activeBlock = activeBlock
     t.activeRaw = activeRaw
@@ -3403,6 +3433,24 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
     }
   }
   applyFocusMark()
+  // 撤销/整篇重建（典型：全选删除后撤销恢复长文）时 caret 可能落在文末/文首而 scroll 还在别处：
+  // activeBlock 未挂载 → 光标不可见、打字改到屏幕外。任何编辑只要 caret 块未挂载，都滚进视口并重刷焦点。
+  // （不能只看 out.full：真机 undo 时 out.full 未必为 true，仍会恢复 321 块而 activeBlock 不在窗口。）
+  if (!deferDom && !keepCaret && activeBlock >= 0 && activeBlock < v.metaCount() && !v.nodeAt(activeBlock)) {
+    const idx = activeBlock
+    const originTab = origin
+    // 换文档后 spacer 新高度在同一任务里还没被 WebKit 布局：立刻 set scrollTop 会按旧 scrollHeight
+    // clamp（撤销恢复长文时实测被夹回 0）。等一帧布局后再滚。
+    requestAnimationFrame(() => {
+      if (originTab !== curId || activeBlock !== idx || !v || v.nodeAt(idx)) return
+      void v.scrollToBlock(idx).then(() => {
+        if (originTab === curId && activeBlock === idx) {
+          applyFocusMark()
+          scheduleDrawCaret()
+        }
+      })
+    })
+  }
   // patch 后下一帧再量，避免 innerHTML 当帧测空导致丢光标。
   scheduleDrawCaret()
   updateDirtyUI()
@@ -3495,6 +3543,20 @@ function syncWholeSelection(): void {
   }
   updateWholeBand()
 }
+
+// 焦点离开编辑器（Tab/点工具栏/输入框）时清掉整篇选区态：不能留下 wholeDoc + 选区带
+// 但输入无效（LIVE/F8）。不抢回焦点，只还原状态。
+document.addEventListener('focusin', (e) => {
+  if (!wholeDoc) return
+  const t = e.target as Node | null
+  if (t && (t === proxy.ta || t === srcMode || content.contains(t))) return
+  wholeDoc = false
+  const tab = cur()
+  if (tab) tab.whole = false
+  clearSpan()
+  applyFocusMark()
+  drawCaret()
+})
 
 scroller.addEventListener(
   'scroll',
@@ -3794,7 +3856,28 @@ function tryBlockMerge(dir: -1 | 1): boolean {
 
 function onKey(e: KeyboardEvent): boolean {
   lastKeyDown = performance.now()
+  // 组字期间按键交还输入法/原生 textarea：Cmd+Z/Cmd+B/Tab 若在这里改文档会与未提交预编辑
+  // 互相踩（提交后旧文字复活/格式丢失，F6）。
+  if (proxy.ime.isComposing) return false
   const mod = e.ctrlKey || e.metaKey
+  if (wholeDoc && !mod && !e.altKey && e.key === 'Tab') {
+    // 全选态 Tab 不得把焦点抛到工具栏而把整个选区带/wholeDoc 卡住（F8）：先退出整篇选择。
+    e.preventDefault()
+    void exitWholeSelection('viewport')
+    return true
+  }
+  if (
+    wholeDoc &&
+    !mod &&
+    !e.altKey &&
+    (e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown')
+  ) {
+    // Home/End/PageUp/PageDown 同方向键：退出全选并落文首/文末（否则 proxy 只把选区缩成 0 点，
+    // wholeDoc/选区带仍在，下一键把整篇标题插坏 F8）。
+    e.preventDefault()
+    void exitWholeSelection(e.key === 'End' || e.key === 'PageDown' ? 'end' : 'start')
+    return true
+  }
   if (!mod && !e.altKey && e.key === 'Escape' && wholeDoc) {
     e.preventDefault()
     void exitWholeSelection()
@@ -4058,7 +4141,7 @@ function syncProxyFont(blk: HTMLElement, src: string, off: number): void {
     const n: Node = pos.node
     host = n.nodeType === Node.TEXT_NODE ? n.parentElement : n instanceof Element ? n : null
   }
-  if (!host) host = deepestSrcEl(blk, off) ?? blk
+  if (!host) host = fallbackCaretElement(blk, off) ?? deepestSrcEl(blk, off) ?? blk
   const cs = getComputedStyle(host)
   const font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize}/${cs.lineHeight} ${cs.fontFamily}`
   proxy.ta.style.font = font
@@ -5206,8 +5289,6 @@ async function preparePrintStage(): Promise<{ stage: HTMLElement; cleanup: () =>
   head.textContent = title
   stage.prepend(head)
   const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() }).catch(() => [] as OutlineItem[])
-  // 与编辑器/PNG 同一套后处理：==高亮== → <mark>、[[双链]] → 可读安全链接、[[toc]] → 目录 nav。
-  finalizeExportStage(stage, { sources, toc: items })
   content.appendChild(stage)
   document.documentElement.dataset.printing = '1'
   const cleanup = () => {
@@ -5219,6 +5300,9 @@ async function preparePrintStage(): Promise<{ stage: HTMLElement; cleanup: () =>
     await renderDiagrams(stage)
     await resolveLocalImages(stage)
     await waitImages(stage)
+    // 与编辑器 onMount 同一顺序：先把公式/图表渲染完，再跑 ==高亮==/[[双链]]/[[toc]] 后处理；
+    // 否则 `$a == b, c == d$` 会先被折成 mark（公式丢 `==`）、`$[[x]]$` 被转成双链（丢方括号）。
+    finalizeExportStage(stage, { sources, toc: items })
     await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
   } catch (e) {
     cleanup()
@@ -5305,14 +5389,14 @@ async function exportDocumentPngPages(): Promise<Uint8Array[]> {
   const sources = await exportBlockSources(htmls.length)
   const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() }).catch(() => [] as OutlineItem[])
   const stage = makeExportStage(htmls)
-  // PNG 之前漏了后处理：补上与 HTML/打印相同的 mark/双链/[[toc]]。
-  finalizeExportStage(stage, { sources, toc: items })
   content.appendChild(stage)
   try {
     await renderMath(stage)
     await renderDiagrams(stage)
     await resolveLocalImages(stage)
     await waitImages(stage)
+    // PNG 之前漏了后处理；顺序与打印/编辑态一致：公式/图表先渲染，再 mark/双链/[[toc]]。
+    finalizeExportStage(stage, { sources, toc: items })
     return await elementToPngPages(stage)
   } finally {
     stage.remove()
@@ -5856,6 +5940,7 @@ async function saveSettings(s: Settings, docTags: { path: string; tags: string[]
 
 /** Ctrl+A：选中**全部源码**（不是 DOM）——直接输入就替换整个文档。 */
 async function selectAll() {
+  if (proxy.ime.isComposing) return
   clearSpan()
   const text = await invoke<string>('get_document_text', { tab: tid() })
   wholeDoc = true
@@ -5874,6 +5959,9 @@ async function selectAll() {
   }
   proxy.setValue(activeNorm, activeNorm.length)
   proxy.ta.setSelectionRange(0, activeNorm.length)
+  // 启动首屏/菜单触发时 activeElement 可能还是 BODY：不聚焦代理框的话全选带出现了，
+  // 但普通字符/Backspace 落在 BODY 上全无效（LIVE2-01）。
+  proxy.ta.focus({ preventScroll: true })
   applyFocusMark()
   // 旧光标停在全选前的位置会继续闪：wholeDoc 分支会把它隐藏。
   drawCaret()
@@ -5896,8 +5984,12 @@ async function exitWholeSelection(edge: 'viewport' | 'start' | 'end' = 'viewport
   }
   const idx = edge === 'start' ? 0 : edge === 'end' ? n - 1 : Math.max(0, Math.min(n - 1, v.viewportBlock()))
   const src = await sourceOf(idx)
-  if (src != null) await activateBlock(idx, src, edge === 'end' ? src.length : 0)
-  else beginEmptyEdit()
+  if (src != null) {
+    // 与大纲/跨块入口一致：不要停在 `## ` / `- ` / `> ` / 代码围栏前，否则退出全选后一打字/IME 就插到标记前。
+    const kind = v.metaAt(idx)?.kind ?? 0
+    const at = edge === 'end' ? visualEndOffset(src, kind) : visualStartOffset(src, kind)
+    await activateBlock(idx, src, at)
+  } else beginEmptyEdit()
 }
 
 /** 写剪贴板：剪贴板 API 在窗口失焦 / 没授权时会失败 → 退回老办法。 */
@@ -5979,6 +6071,9 @@ function applyFocusMark(): void {
   // activeBlock 为 -1（刚开始打开/刚全选）时不能一个 .focus 都没有，否则整篇 0.3 透明；
   // 专注模式下回退到视口中的块，用户点正文后由 activeBlock 接管。
   let want = focusMode && !wholeDoc ? activeBlock : -1
+  // 全选删除→撤销恢复长文时 activeBlock=caret_block=0 但 scroll 仍在文末，nodeAt(0) 未挂载；
+  // 不过滤会一个 .focus 都不标 → 整篇 0.3 透明（真机复现）。不在视口就回退视口块。
+  if (focusMode && !wholeDoc && want >= 0 && !v?.nodeAt(want)) want = -1
   if (focusMode && !wholeDoc && want < 0 && (v?.metaCount() ?? 0) > 0) {
     want = v?.viewportBlock() ?? 0
   }
@@ -6851,11 +6946,18 @@ async function runBlockCommand(cmd: BlockCommand) {
   // 列表块只改光标所在的那一项（列表是容器，整块改会连别的项一起改）。
   const target = findTarget(src, liveCaret, meta.kind === KIND.LIST)
   if (!target) return
+  const nextText = rewrite(cmd, target.lines)
+  // 已经是目标类型（Ctrl+0 对普通段落 / 重复套同类型）时不要发空编辑：
+  // 之前会压一层 no-op 撤销帧，Cmd+Z 第一次看起来没反应（F9）。
+  if (nextText === target.lines.join('\n')) {
+    if (tab === curId) proxy.ta.focus({ preventScroll: true })
+    return
+  }
   const out = await invoke<EditOut>('edit', {
     tab,
     start: meta.u16_start + target.start,
     end: meta.u16_start + target.end,
-    text: rewrite(cmd, target.lines),
+    text: nextText,
   })
   applyEdit(out, false, tab)
   await syncSourceView(tab)

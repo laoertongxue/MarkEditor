@@ -82,10 +82,13 @@ type MdRow = { line: string; lineStart: number; cells: { start: number; end: num
 function mdRows(src: string, includeSep: boolean): MdRow[] {
   const rows: MdRow[] = []
   let lineStart = 0
+  let pipeRows = 0
   for (const line of src.split('\n')) {
-    const sep = isSep(line)
-    if (!MO_COLS_LINE.test(line) && line.includes('|') && (includeSep || !sep)) {
-      rows.push({ line, lineStart, cells: rowCellRanges(line), sep })
+    if (!MO_COLS_LINE.test(line) && line.includes('|')) {
+      // 分隔行只可能是表头后的第 2 个表格行；正文里的 `| --- | --- |` 是全破折号数据行（F-03）。
+      const sep = pipeRows === 1 && isSep(line)
+      pipeRows++
+      if (includeSep || !sep) rows.push({ line, lineStart, cells: rowCellRanges(line), sep })
     }
     lineStart += line.length + 1
   }
@@ -238,12 +241,11 @@ export function tableAddRow(src: string): string {
   const lines = src.replace(/\r?\n$/, '').split(/\r?\n/)
   let at = lines.length
   while (at > 0 && MO_COLS_LINE.test(lines[at - 1]!)) at--
-  const header = lines.slice(0, at).find((l) => l.includes('|') && !isSep(l))
+  const header = lines.slice(0, at).find((l) => l.includes('|') && !MO_COLS_LINE.test(l))
   if (!header) return src
   const cols = Math.max(1, rowCellRanges(header).length)
-  const outer = outerPipes(header)
-  const bordered = outer.left || outer.right
-  const row = bordered ? `|${'  |'.repeat(cols)}` : Array(cols).fill('  ').join('|')
+  // 无外竖线表的新空行若写成 `  |  `，comrak 会判成表外段落；带一次外竖线仍属同一张表（F-04）。
+  const row = `|${'  |'.repeat(cols)}`
   lines.splice(at, 0, row)
   return lines.join(eol)
 }
@@ -256,18 +258,24 @@ export function tableDeleteRow(src: string, at: number): string {
     if (!info || !row || row.index === 0) return src
     return removeHtmlRow(src, info, row)
   }
-  const lines = src.split('\n')
+  const eol = eolOf(src)
+  const lines = src.split(/\r?\n/)
   let pos = 0
   let seen = 0
+  let pipeRows = 0
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
     const end = pos + line.length
-    if (line.includes('|') && !isSep(line) && !MO_COLS_LINE.test(line)) {
-      if (seen > 0 && at >= pos && at <= end) {
-        lines.splice(i, 1)
-        return lines.join('\n')
+    if (line.includes('|') && !MO_COLS_LINE.test(line)) {
+      const sep = pipeRows === 1 && isSep(line)
+      pipeRows++
+      if (!sep) {
+        if (seen > 0 && at >= pos && at <= end) {
+          lines.splice(i, 1)
+          return lines.join(eol)
+        }
+        seen++
       }
-      seen++
     }
     pos = end + 1
   }
@@ -291,9 +299,11 @@ export function tableInsertColAt(src: string, col: number): string {
   const width = Math.max(1, ...rowIdxs.map((i) => rowCellRanges(lines[i]!).length))
   const req = Number.isFinite(col) ? Math.floor(col) : 0
   const target = Math.max(0, Math.min(width - 1, req))
+  let pipeRows = 0
   for (const idx of rowIdxs) {
     const line = lines[idx]!
-    const sep = isSep(line)
+    const sep = pipeRows === 1 && isSep(line)
+    pipeRows++
     const raw = rowCellRanges(line).map((r) => line.slice(r.start, r.end))
     const trail = line.endsWith('\r') ? '\r' : ''
     if (raw.length && raw[raw.length - 1]!.endsWith('\r')) raw[raw.length - 1] = raw[raw.length - 1]!.slice(0, -1)
@@ -303,7 +313,18 @@ export function tableInsertColAt(src: string, col: number): string {
     const outer = outerPipes(line)
     lines[idx] = `${outer.left ? '|' : ''}${raw.join('|')}${outer.right ? '|' : ''}${trail}`
   }
-  return lines.join('\n')
+  let out = lines.join('\n')
+  const widths = tableColWidths(src)
+  if (widths.length) {
+    // 插列必须同步移动列宽（新空列占 0，原宽度随原列右移），否则 180px 落到新空列（F-08）。
+    widths.splice(Math.min(target + 1, widths.length), 0, 0)
+    const eol = eolOf(src)
+    const hadNl = /\r?\n$/.test(src)
+    out = out.replace(/\r?\n?<!--\s*mo-cols:[\s\S]*?-->[ \t]*(?:\r?\n)?$/, '')
+    out = out.replace(/[ \t\r\n]+$/, '')
+    out += `${eol}<!-- mo-cols: ${widths.join(',')} -->${hadNl ? eol : ''}`
+  }
+  return out
 }
 
 /** 在光标所在列的右侧加一列。整张表仍是一块。 */
@@ -336,11 +357,18 @@ export function tableDeleteRowAt(src: string, rowIndex: number): string {
  */
 export function tableAlign(src: string, align: 'left' | 'center' | 'right'): string {
   if (isHtmlTable(src)) return src
-  return src
-    .split('\n')
-    .map((line) => {
-      if (!isSep(line)) return line
-      return line.replace(/:?-{3,}:?/g, (m) => {
+  const lines = src.split('\n')
+  let pipeRows = 0
+  const sepIdx = lines.findIndex((line) => {
+    if (!line.includes('|') || MO_COLS_LINE.test(line)) return false
+    const hit = pipeRows === 1 && isSep(line)
+    pipeRows++
+    return hit
+  })
+  return lines
+    .map((line, idx) => {
+      if (idx !== sepIdx) return line
+      return line.replace(/:?-+:?/g, (m) => {
         const n = Math.max(3, m.replace(/:/g, '').length)
         const dash = '-'.repeat(n)
         if (align === 'center') return `:${dash}:`
@@ -352,7 +380,10 @@ export function tableAlign(src: string, align: 'left' | 'center' | 'right'): str
 }
 
 function isSep(line: string): boolean {
-  return line.includes('|') && /:?-{3,}:?/.test(line) && !/[A-Za-z0-9\u4e00-\u9fff]/.test(line.replace(/[-:|\s]/g, ''))
+  if (!line.includes('|')) return false
+  const cells = rowCellRanges(line).map((r) => line.slice(r.start, r.end).trim())
+  // GFM 分隔格允许 1 个及以上 `-`（含对齐冒号）；每格都必须匹配，不能只看行里出现过 `---`（F-02）。
+  return cells.length > 0 && cells.every((t) => /^:?-+:?$/.test(t))
 }
 
 // --- 合并后的 HTML 表：解析与操作（不引第三方依赖，只认表格结构标签） --------------
@@ -468,14 +499,8 @@ function parseHtmlTable(src: string): HtmlTableInfo | null {
 }
 
 function removeHtmlRow(src: string, info: HtmlTableInfo, row: HtmlRowInfo): string {
-  let a = row.start
-  while (a > 0 && (src[a - 1] === ' ' || src[a - 1] === '\t')) a--
-  let b = row.end
-  if (src[b] === '\r') b++
-  if (src[b] === '\n') b++
-  let out = src.slice(0, a) + src.slice(b)
-  // 上方行里有 rowspan 跨过被删行的单元格：收缩 rowspan，否则它会把下一行吃掉。
   const edits: { start: number; end: number; text: string }[] = []
+  // 1) 上方跨过被删行的 rowspan 收缩（删“被覆盖的行”）。
   for (const r of info.rows) {
     if (r.index >= row.index) continue
     for (const c of r.cells) {
@@ -489,7 +514,32 @@ function removeHtmlRow(src: string, info: HtmlTableInfo, row: HtmlRowInfo): stri
       edits.push({ start: c.start, end: c.openEnd, text: nextTag })
     }
   }
-  edits.sort((x, y) => y.start - x.start)
+  // 2) 被删行自己拥有 rowspan>1 的单元格：下方原本被它覆盖的行会少格左移（F-07）。
+  //    在被覆盖的每个后续行、对应视觉列前补空 `<td></td>`；覆盖列数 = colspan，逐列补。
+  for (const c of row.cells) {
+    if (c.rowspan <= 1) continue
+    const lastCovered = Math.min(info.rows.length - 1, row.index + c.rowspan - 1)
+    for (let rr = row.index + 1; rr <= lastCovered; rr++) {
+      const tr = info.rows[rr]!
+      const target = tr.cells.find((x) => x.col >= c.col)
+      let at: number
+      if (target) at = target.start
+      else if (tr.cells.length) {
+        const lastCell = tr.cells[tr.cells.length - 1]!
+        at = lastCell.col + lastCell.colspan <= c.col ? lastCell.end : tr.openEnd
+      } else at = tr.openEnd
+      edits.push({ start: at, end: at, text: '<td></td>'.repeat(c.colspan) })
+    }
+  }
+  // 3) 删除整行（含行尾换行；保留前后空白结构）
+  let a = row.start
+  while (a > 0 && (src[a - 1] === ' ' || src[a - 1] === '\t')) a--
+  let b = row.end
+  if (src[b] === '\r') b++
+  if (src[b] === '\n') b++
+  edits.push({ start: a, end: b, text: '' })
+  edits.sort((x, y) => y.start - x.start || y.end - x.end)
+  let out = src
   for (const e of edits) out = out.slice(0, e.start) + e.text + out.slice(e.end)
   return out
 }
@@ -542,6 +592,27 @@ function htmlInsertCol(src: string, col: number): string {
   inserts.sort((a, b) => b.at - a.at)
   let out = src
   for (const ins of inserts) out = out.slice(0, ins.at) + ins.html + out.slice(ins.at)
+  // 列宽（colgroup + mo-cols 注释）随新列平移：新空列占 0，原宽度留给原列（F-08）。
+  const existingWidths = tableColWidths(src)
+  const cgRe = /<colgroup\b[^>]*>([\s\S]*?)<\/colgroup\s*>/i
+  const cg = cgRe.exec(out)
+  if (cg) {
+    const inner = cg[1] ?? ''
+    const colMatches = [...inner.matchAll(/<col\b[^>]*>/gi)]
+    const atCol = Math.min(boundary, colMatches.length)
+    const pos = atCol < colMatches.length ? colMatches[atCol]!.index! : inner.length
+    const newInner = inner.slice(0, pos) + '<col>' + inner.slice(pos)
+    out = out.slice(0, cg.index) + `<colgroup>${newInner}</colgroup>` + out.slice(cg.index + cg[0].length)
+  }
+  if (existingWidths.length) {
+    const widths = [...existingWidths]
+    widths.splice(Math.min(boundary, widths.length), 0, 0)
+    const eol = eolOf(src)
+    const hadNl = /\r?\n$/.test(src)
+    out = out.replace(/\r?\n?<!--\s*mo-cols:[\s\S]*?-->[ \t]*(?:\r?\n)?$/, '')
+    out = out.replace(/[ \t\r\n]+$/, '')
+    out += `${eol}<!-- mo-cols: ${widths.join(',')} -->${hadNl ? eol : ''}`
+  }
   return out
 }
 
@@ -1018,20 +1089,34 @@ export function tableSetColWidth(src: string, col: number, px: number): string {
   const w = Math.max(48, Math.min(1200, Math.round(px)))
   if (isHtmlTable(src)) return htmlSetColWidth(src, col, w)
   const c = Math.max(0, Number.isFinite(col) ? Math.floor(col) : 0)
-  const sep = src.split('\n').find((line) => isSep(line))
-  const sepCols = sep ? [...sep.matchAll(/:?-{3,}:?/g)].length : 0
+  const sepLines = src.split('\n')
+  let pipeRows = 0
+  let sep = ''
+  for (const line of sepLines) {
+    if (!line.includes('|') || MO_COLS_LINE.test(line)) continue
+    if (pipeRows === 1 && isSep(line)) {
+      sep = line
+      break
+    }
+    pipeRows++
+  }
+  const sepCols = sep ? [...sep.matchAll(/:?-+:?/g)].length : 0
   const rows = mdRows(src, false)
   const cols = Math.max(sepCols, c + 1, ...rows.map((r) => r.cells.length))
   const current = tableColWidths(src)
   const widths = Array.from({ length: Math.max(cols, c + 1) }, (_, i) => current[i] || 0)
   widths[c] = w
   const eol = eolOf(src)
+  let pRows = 0
   const body = src
     .replace(/\r?\n?<!--\s*mo-cols:[\s\S]*?-->/g, '')
     .split('\n')
     .map((line) => {
-      if (!isSep(line)) return line
-      return line.replace(/:?-{3,}:?/g, (m) => {
+      if (!line.includes('|') || MO_COLS_LINE.test(line)) return line
+      const hit = pRows === 1 && isSep(line)
+      pRows++
+      if (!hit) return line
+      return line.replace(/:?-+:?/g, (m) => {
         const left = m.startsWith(':')
         const right = m.endsWith(':')
         return `${left ? ':' : ''}---${right ? ':' : ''}`
@@ -1051,9 +1136,12 @@ export function tableMerge(src: string, r0: number, c0: number, r1: number, c1: 
   if (isHtmlTable(src)) return src
   const rows: string[][] = []
   let sepCells: string[] = []
+  let pipeRows = 0
   for (const line of src.split('\n')) {
     if (!line.includes('|') || MO_COLS_LINE.test(line)) continue
-    if (isSep(line)) {
+    const sep = pipeRows === 1 && isSep(line)
+    pipeRows++
+    if (sep) {
       if (!sepCells.length) sepCells = rowCellTexts(line)
       continue
     }
@@ -1106,14 +1194,29 @@ export function tableMerge(src: string, r0: number, c0: number, r1: number, c1: 
     }).join('')
     html += `<colgroup>${colsHtml}</colgroup>${nl}`
   }
-  html += `<thead>${nl}<tr>${rowHtml(0, 'th')}</tr>${nl}</thead>${nl}`
-  let body = ''
-  for (let r = 1; r < rows.length; r++) {
-    const cells = rowHtml(r, 'td')
-    // 整行都被 rowspan 覆盖时不输出空 <tr></tr>
-    if (cells) body += `<tr>${cells}</tr>${nl}`
+  // 跨 thead→tbody 的 rowspan 在浏览器里**不会跨行组生效**（实测 Chrome）：表头合并行若带
+  // rowspan 进入数据行，下一行的剩余格会掉到第 0 列、压在合并格下面，整列错位。
+  // 合并范围触及表头且 colspan/rowspan 跨入数据行时，改用单个 <tbody>：表头行保留 <th>，
+  // 所有行在同一行组里，rowspan 才真正跨行（CSS 按 #content th 选择，不依赖 thead）。
+  const fullWidth = left === 0 && right === cols - 1
+  const crossHeaderRowspan = top === 0 && bottom >= 1 && !fullWidth
+  if (crossHeaderRowspan) {
+    html += `<tbody>${nl}<tr>${rowHtml(0, 'th')}</tr>${nl}`
+    for (let r = 1; r < rows.length; r++) {
+      const cells = rowHtml(r, 'td')
+      if (cells) html += `<tr>${cells}</tr>${nl}`
+    }
+    html += `</tbody>${nl}`
+  } else {
+    html += `<thead>${nl}<tr>${rowHtml(0, 'th')}</tr>${nl}</thead>${nl}`
+    let body = ''
+    for (let r = 1; r < rows.length; r++) {
+      const cells = rowHtml(r, 'td')
+      // 整行都被 rowspan 覆盖时不输出空 <tr></tr>
+      if (cells) body += `<tr>${cells}</tr>${nl}`
+    }
+    if (body) html += `<tbody>${nl}${body}</tbody>${nl}`
   }
-  if (body) html += `<tbody>${nl}${body}</tbody>${nl}`
   html += '</table>'
   if (widths.length) html += `${nl}<!-- mo-cols: ${widths.join(',')} -->`
   return html

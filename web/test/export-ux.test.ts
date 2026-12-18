@@ -39,7 +39,7 @@ assert.ok(/display:\s*flow-root/.test(printBlk) && /padding:\s*0 16px/.test(prin
 // ---- UX-06：后处理进三端 ----
 assert.ok(/export function enhanceWikilinks/.test(post) && /export function fillStageToc/.test(post) && /export function finalizeExportStage/.test(post))
 assert.ok(/foldEqIn\(el, src \?\? ''\)/.test(post), 'finalizeExportStage folds == even when src unavailable')
-assert.ok(/enhanceWikilinks\(el\)/.test(post) && /fillStageToc\(stage, opts\.toc\)/.test(post))
+assert.ok(/enhanceWikilinks\(el, src \?\? ''\)/.test(post) && /fillStageToc\(stage, opts\.toc, opts\.sources\)/.test(post))
 assert.ok(!/^function enhanceWikilinks/m.test(main) && /import \{ enhanceWikilinks, finalizeExportStage \} from '\.\/render-post'/.test(main), 'editor imports shared enhanceWikilinks')
 const prepPrint = between(main, 'async function preparePrintStage', 'function rememberedPage')
 assert.ok(/finalizeExportStage\(stage, \{ sources, toc: items \}\)/.test(prepPrint), 'print/PDF stage runs finalizeExportStage')
@@ -47,7 +47,10 @@ assert.ok(!/querySelectorAll<HTMLElement>\('\.blk'\)\.forEach/.test(prepPrint), 
 const pngExport = between(main, 'async function exportDocumentPngPages', 'async function exportDocumentPng()')
 assert.ok(/finalizeExportStage\(stage, \{ sources, toc: items \}\)/.test(pngExport), 'PNG stage runs finalizeExportStage (includes TOC)')
 assert.ok(/exportBlockSources/.test(main) && /get_document_text/.test(between(main, 'async function exportBlockSources', 'async function preparePrintStage')))
-assert.ok(/if \(at >= 0\)/.test(eq), 'foldEqIn still renders <mark> when src mismatch/missing')
+assert.ok(/scanEqSpans/.test(eq) && /dataSrcRange/.test(eq) && /spans\[si\]/.test(eq), 'foldEqIn maps marks via source-aware scan')
+assert.ok(/if \(!spans\.length\) return/.test(eq), 'foldEqIn keeps literal == when source has no real highlight (escaped/entity)')
+assert.ok(!/prefs\.foldMarks !== false\) foldEqIn/.test(main), 'foldMarks pref must not disable == highlight rendering')
+assert.ok(/foldMarksApplied/.test(main) && /void v\?\.refreshMounted\(\)/.test(between(main, 'function applyPrefs(): void {', 'function applySidebarPanels')), 'toggling foldMarks remounts/refreshes immediately')
 
 // ---- UX-07：估算字段/公式/校准接线 ----
 assert.ok(/est_chars\?: number/.test(virtual) && /list_items\?: number/.test(virtual) && /list_depth\?: number/.test(virtual) && /table_cols\?: number/.test(virtual) && /max_cell_chars\?: number/.test(virtual), 'BlockMeta declares optional Rust estimator fields')

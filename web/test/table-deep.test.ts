@@ -78,7 +78,9 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
   const added = tableAddRow(sized)
   assert.ok(added.endsWith('\n|  |  |\n<!-- mo-cols: 0,200 -->'))
   const insSized = tableInsertColAt(sized, 0)
-  assert.ok(insSized.endsWith('\n<!-- mo-cols: 0,200 -->'))
+  // F-08：在 col0 右侧插新列 → 新空列占 0，原 col1 的 200 右移到 col2
+  assert.ok(insSized.endsWith('\n<!-- mo-cols: 0,0,200 -->'), JSON.stringify(insSized.slice(-60)))
+  assert.deepEqual(tableColWidths(insSized), [0, 0, 200])
   assert.equal(isTable(insSized), true)
 
   // Tab 导航与 cell 起点
@@ -481,3 +483,74 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
 }
 
 console.log('table-deep ok')
+
+
+// 新 bug：跨 thead→tbody 的 rowspan 在 Chrome 不会跨行组；触及表头且 rowspan 进入数据行时改单 tbody。
+{
+  const md = '| 姓名 | 数值 | 备注 |\n| --- | --- | --- |\n| 甲 | 1 | 第一行 |\n| 乙 | 2 | 第二行 |'
+  const m = tableMerge(md, 0, 0, 1, 1)
+  assert.ok(m.includes('<tbody>') && !m.includes('<thead>'), 'cross-header merge must use a single tbody')
+  assert.ok(m.includes('<th colspan="2" rowspan="2">'), 'header cell keeps th + spans')
+  const hOnly = tableMerge(md, 0, 0, 0, 1)
+  assert.ok(hOnly.includes('<thead>') && hOnly.includes('<tbody>'), 'header-only colspan still uses thead/tbody')
+  const bodyOnly = tableMerge(md, 1, 0, 2, 1)
+  assert.ok(bodyOnly.includes('<thead>') && bodyOnly.includes('<tbody>'), 'body-row merge still uses thead/tbody')
+  // 单 tbody 里 <th> 仍是首行；后续 HTML 表操作（加行/插列/删行/列宽）仍可用
+  const added = tableAddRow(m)
+  assert.ok((added.match(/<tr>/g) || []).length === 4, 'add row after single-section merge')
+  assert.ok(added.includes('<tr><td></td><td></td><td></td></tr>'), 'new row has full td count')
+}
+
+// ---- 第二轮深挖表格回归（F-02/03/04/05/07/08） ----
+{
+  // F-02：1~2 个 `-` 的合法 GFM 分隔行
+  const short = '| a | b |\n| - | - |\n| 1 | 2 |'
+  assert.equal(isTable(short), true)
+  assert.equal(tableRowCount(short), 2)
+  assert.ok(tableAddRow(short).endsWith('|  |  |'))
+  assert.equal(tableDeleteRowAt(short, 1), '| a | b |\n| - | - |')
+  assert.equal(tableNav(short, short.indexOf('1'), 1), short.indexOf('2'))
+  assert.ok(tableMerge(short, 1, 0, 1, 1).startsWith('<table>'))
+  assert.equal(isTable('| - | - |'), false, 'delimiter alone is not a table')
+
+  // F-03：数据行全是 --- 时不是分隔行（只有表头后的第 2 个表格行才是）
+  const dash = '| a | b |\n| --- | --- |\n| --- | --- |\n| 3 | 4 |'
+  assert.equal(tableRowCount(dash), 3)
+  const dashData = dash.lastIndexOf('--- | ---')
+  assert.equal(tableCellStart(dash, 1, 0), dashData)
+  assert.equal(tableNav(dash, dash.indexOf('3'), 1), dash.indexOf('4'))
+  assert.equal(tableDeleteRowAt(dash, 2), '| a | b |\n| --- | --- |\n| --- | --- |')
+  const dm = tableMerge(dash, 1, 0, 2, 1)
+  assert.ok(dm.includes('colspan="2"') && dm.includes('>---<'), dm)
+
+  // F-04：无首尾竖线表加行仍保持一行合法表格行
+  const bl = 'a | b\n--- | ---\n1 | 2'
+  const blAdded = tableAddRow(bl)
+  assert.equal(blAdded.split('\n').at(-1), '|  |  |')
+  assert.equal(isTable(blAdded), true)
+
+  // F-05：CRLF 删末行不留下孤立 \r / 多空行
+  const crlf = '| a | b |\r\n| --- | --- |\r\n| 1 | 2 |\r\n'
+  assert.equal(tableDeleteRowAt(crlf, 1), '| a | b |\r\n| --- | --- |\r\n')
+  assert.ok(!tableDeleteRowAt(crlf, 1).includes('\r\r'))
+
+  // F-07：删除拥有 rowspan 的数据行 → 下方被覆盖行在对应列补空 td，不再左移
+  const rs = '<table>\n<thead><tr><th>A</th><th>B</th><th>C</th></tr></thead>\n<tbody>\n<tr><td rowspan="2">X</td><td>1</td><td>2</td></tr>\n<tr><td>3</td><td>4</td></tr>\n</tbody>\n</table>'
+  const rsDel = tableDeleteRowAt(rs, 1)
+  assert.ok(rsDel.includes('<tr><td></td><td>3</td><td>4</td></tr>'), rsDel)
+  assert.ok(!rsDel.includes('rowspan="2"'))
+  assert.equal((rsDel.match(/<tr>/g) || []).length, 2)
+
+  // F-08：HTML 合并表插列同步 colgroup/注释；Markdown 表插列同步宽度数组
+  const hm = '<table>\n<colgroup><col><col style="width:180px"><col></colgroup>\n<thead><tr><th colspan="2">AB</th><th>C</th></tr></thead>\n<tbody><tr><td>1</td><td>2</td><td>3</td></tr></tbody>\n</table>\n<!-- mo-cols: 0,180,0 -->'
+  const hi = tableInsertColAt(hm, 0)
+  assert.equal((hi.match(/<col\b/g) || []).length, 4, hi.slice(0, 120))
+  assert.ok(hi.includes('<colgroup><col><col><col style="width:180px"><col></colgroup>'), hi.slice(0, 160))
+  assert.deepEqual(tableColWidths(hi), [0, 0, 180, 0])
+  const mdW = tableSetColWidth('| a | b |\n| --- | --- |\n| 1 | 2 |', 1, 180)
+  const mdIns = tableInsertColAt(mdW, 0)
+  assert.deepEqual(tableColWidths(mdIns), [0, 0, 180])
+  assert.ok(mdIns.includes('| a |  | b |\n| --- | --- | --- |'), mdIns)
+  assert.ok(mdIns.endsWith('\n<!-- mo-cols: 0,0,180 -->'), mdIns)
+  console.log('table-round2 ok')
+}

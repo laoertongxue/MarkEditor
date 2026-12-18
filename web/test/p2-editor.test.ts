@@ -11,7 +11,7 @@ assert.equal(tableCellOffset(plain, 4, 1), 7) // c 前
 assert.equal(tableCellOffset(plain, 44, 1), 'add')
 assert.equal(tableCellOffset(plain, 4, -1), 0)
 // 加行补足 3 列
-assert.equal(tableAddRow(plain).split('\n').at(-1), '  |  |  ')
+assert.equal(tableAddRow(plain).split('\n').at(-1), '|  |  |  |')
 // 合并保留首尾列与数据
 const merged = tableMerge(plain, 0, 0, 0, 1)
 assert.ok(merged.includes('colspan="2">a<'), 'merged header keeps first cell')

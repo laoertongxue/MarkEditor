@@ -71,9 +71,14 @@ function visibleText(el: Element): string {
 function domOffsetToNode(el: Element, domOff: number): DomPos | null {
   const nodes = visibleTextNodes(el)
   let acc = 0
-  for (const t of nodes) {
-    if (domOff <= acc + t.data.length) return { node: t, off: domOff - acc }
-    acc += t.data.length
+  for (let i = 0; i < nodes.length; i++) {
+    const t = nodes[i]!
+    const end = acc + t.data.length
+    // 边界归属后一个文本节点：`\`code\`尾` 光标在 4（代码后、尾前）应归“尾”所在父级，
+    // 否则行内元素边界处代理字体/预编辑被前一个 strong/code 带走（F7）。
+    // 末节点末尾仍归末节点。
+    if (domOff < end || (i === nodes.length - 1 && domOff === end)) return { node: t, off: domOff - acc }
+    acc = end
   }
   const last = nodes[nodes.length - 1]
   return last ? { node: last, off: last.data.length } : null
@@ -118,6 +123,42 @@ export function deepestSrcEl(root: HTMLElement, offset: number): Element | null 
   return best
 }
 
+/** 没有可见文本的块/原子（空代码块、空标题/列表项、纯图段落）兜底定位元素：含该偏移的最深 [data-src]。 */
+export function fallbackCaretElement(root: HTMLElement, offset: number): Element | null {
+  let best: Element | null = null
+  let bestLen = Infinity
+  for (const el of [root, ...Array.from(root.querySelectorAll('[data-src]'))]) {
+    const r = srcRange(el)
+    if (!r || offset < r.s || offset > r.e) continue
+    const len = r.e - r.s
+    if (len < bestLen) {
+      best = el
+      bestLen = len
+    }
+  }
+  return best
+}
+
+function fallbackCaretRect(root: HTMLElement, offset: number): DOMRect | null {
+  let el = fallbackCaretElement(root, offset)
+  while (el) {
+    const r = el.getBoundingClientRect()
+    if (r.width > 0 || r.height > 0) {
+      const cs = getComputedStyle(el)
+      const padL = parseFloat(cs.paddingLeft) || 0
+      const padT = parseFloat(cs.paddingTop) || 0
+      const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 15) * 1.5
+      const atom = el.tagName === 'IMG' || el.tagName === 'HR' || el.tagName === 'SVG'
+      const x = atom ? r.left : r.left + Math.min(padL, Math.max(0, r.width - 1))
+      const y = atom ? r.top : r.top + Math.min(padT, Math.max(0, r.height - 1))
+      const h = atom ? Math.max(12, r.height) : Math.max(12, Math.min(lh, Math.max(lh, r.height)))
+      return new DOMRect(x, y, 0, h)
+    }
+    el = el.parentElement
+  }
+  return null
+}
+
 /** @deprecated 内部旧名 */
 function deepest(root: HTMLElement, offset: number): Element | null {
   return deepestSrcEl(root, offset)
@@ -135,13 +176,37 @@ export function sourceToDom(
   offset: number,
 ): DomPos | null {
   let el: Element | null = deepest(root, offset)
+  let targetOff = offset
+  if (!el) {
+    // 偏移落在所有 data-src 区间之外（块源尾部换行 / 占位 ZWSP / mo-cols 注释区）：
+    // 选距离最近且最深的区间并把偏移夹进其末端——撤销后 caretRaw=块源长度（含尾部换行）时
+    // 若直接 null，drawCaret 会永久隐藏光标（真机复现）。
+    let best: Element | null = null
+    let bestScore = Infinity
+    let bestLen = Infinity
+    for (const cand of [root, ...Array.from(root.querySelectorAll('[data-src]'))]) {
+      const rr = srcRange(cand)
+      if (!rr) continue
+      const clamped = Math.max(rr.s, Math.min(offset, rr.e))
+      const dist = Math.abs(clamped - offset)
+      const len = rr.e - rr.s
+      if (dist < bestScore || (dist === bestScore && len < bestLen)) {
+        best = cand
+        bestScore = dist
+        bestLen = len
+        targetOff = clamped
+      }
+    }
+    if (!best) return null
+    el = best
+  }
   while (el) {
     const r = srcRange(el)
-    if (r) {
+    if (r && targetOff >= r.s && targetOff <= r.e) {
       const elSlice = src.slice(r.s, r.e)
       const dom = visibleText(el)
       // 对齐表是**元素局部**的，偏移要先减去元素起点。
-      const local = offset - r.s
+      const local = targetOff - r.s
       // 与 caret-project 同样跳过超长病态块（那里也用 16384 上限）；超长走贪心回退。
       const proj = elSlice.length <= 16384 ? projectVisible(elSlice) : null
       if (proj && proj.text === dom) {
@@ -189,9 +254,17 @@ export function domToSource(
   while (el && root.contains(el)) {
     const r = srcRange(el)
     if (r) {
-      const map = align(src.slice(r.s, r.e), visibleText(el))
+      const slice = src.slice(r.s, r.e)
+      const dom = visibleText(el)
+      const proj = slice.length <= 16384 ? projectVisible(slice) : null
+      const domOff = Math.max(0, Math.min(nodeToDomOffset(el, node, off), dom.length))
+      if (proj && proj.text === dom) {
+        // 原始 HTML 块/实体/属性：按投影精确反查，避免 align 贪心在标签/属性字符里错配。
+        if (domOff >= dom.length) return r.e
+        return r.s + proj.starts[domOff]!
+      }
+      const map = align(slice, dom)
       if (map) {
-        const domOff = nodeToDomOffset(el, node, off)
         return r.s + map[Math.min(domOff, map.length - 1)]!
       }
     }
@@ -271,7 +344,7 @@ export function caretRect(
   allowMutate = true,
 ): DOMRect | null {
   const pos = sourceToDom(root, src, offset)
-  if (!pos) return null
+  if (!pos) return fallbackCaretRect(root, offset)
 
   const fromPrevChar = (): DOMRect | null => {
     if (pos.node.nodeType !== Node.TEXT_NODE || pos.off <= 0) return null
@@ -358,5 +431,5 @@ export function caretRect(
     const atStart = pos.node.nodeType === Node.TEXT_NODE && pos.off === 0
     return new DOMRect(atStart ? rect.left : rect.right, rect.top, 0, rect.height)
   }
-  return rect
+  return rect ?? fallbackCaretRect(root, offset)
 }

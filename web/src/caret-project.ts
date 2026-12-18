@@ -215,8 +215,10 @@ function findParenClose(src: string, openIdx: number, to: number): number {
     }
     if (quote) {
       if (c === quote) quote = ''
-    } else if (c === '"' || c === "'") quote = c
-    else if (c === '(') depth++
+    } else if ((c === '"' || c === "'") && i > openIdx + 1 && /\s/.test(src[i - 1]!)) {
+      // 只有空白后的引号才是链接 title 的开始；URL 里的 it's 不能当引号（否则找不到闭合 paren）
+      quote = c
+    } else if (c === '(') depth++
     else if (c === ')') {
       depth--
       if (depth === 0) return i
@@ -268,7 +270,32 @@ function findEmphasisClose(src: string, from: number, to: number, c: string, n: 
     if (ch === c) {
       let k = 0
       while (i + k < to && src[i + k] === c) k++
+      // CommonMark：下划线不能作 word 内部的闭合（`_foo_bar_` 只有最后一个 `_` 能闭合）
+      if (c === '_' && i > 0 && i + k < to && /[A-Za-z0-9]/.test(src[i - 1]!) && /[A-Za-z0-9]/.test(src[i + k]!)) {
+        i += k
+        continue
+      }
       if (k === n) return i
+      if (k > n) {
+        // 嵌套：`**bold *italic***` 的尾 run 同时关闭内层 `*` 与外层 `**`。
+        // 若内层（from..i）已有长度为 k-n 的同字符未闭 run，把前 k-n 个留给内层，外层用最后 n 个。
+        const need = k - n
+        let j = from
+        while (j < i) {
+          if (src[j] === '\\') {
+            j += 2
+            continue
+          }
+          if (src[j] === c) {
+            let r = 0
+            while (j + r < i && src[j + r] === c) r++
+            if (r === need) return i + need
+            j += r
+            continue
+          }
+          j++
+        }
+      }
       i += k
       continue
     }
@@ -315,17 +342,83 @@ export function projectVisible(src: string): VisibleProjection {
     }
   }
 
+  // 块级语法不参与可见文本（DOM 里标题没有 `## `、列表项没有 `- `、任务没有 `[ ] `）。
+  // 不做这层：`# 标题 &copy; 尾` 投影成 `# 标题 © 尾`，与 DOM 失配后退回贪心，实体后字符全落段尾。
+  let scanFrom = 0
+  let scanTo = src.length
+  let blockList = false
+  const atx = /^ {0,3}#{1,6}[ \t]+/.exec(src)
+  if (atx) {
+    scanFrom = atx[0].length
+    const closeHash = /[ \t]+#+[ \t]*$/.exec(src)
+    if (closeHash && closeHash.index > scanFrom) scanTo = closeHash.index
+  } else {
+    const firstList = /^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/.exec(src)
+    if (firstList) {
+      blockList = true
+      scanFrom = firstList[0].length
+    } else {
+      const setext = /^([^\n]+)\r?\n {0,3}(?:=+|-+)[ \t]*(?:\r?\n)?$/.exec(src)
+      if (setext && !setext[1]!.startsWith('#')) scanTo = setext[1]!.length
+    }
+  }
+
   const scan = (from: number, to: number): void => {
     let i = from
     while (i < to) {
       const ch = src[i]!
 
-      // 硬换行：行末两个以上空格 + 换行 → 换行被 <br> 吃掉；先吞掉空格和换行
+      // 硬换行：行末两个以上空格 + 换行 → 行内 <br> 后仍有一个换行文本节点（DOM 可见 \n）。
       if (ch === ' ' && src[i + 1] === ' ') {
         let j = i
         while (j < to && src[j] === ' ') j++
         if (j < to && src[j] === '\n') {
+          push('\n', i, j + 1)
           i = j + 1
+          continue
+        }
+        if (j < to && src[j] === '\r' && src[j + 1] === '\n') {
+          push('\n', i, j + 2)
+          i = j + 2
+          continue
+        }
+      }
+
+      // CRLF：DOM 文本节点归一成 \n（列表项间换行仍不可见，由下面 blockList 处理）
+      if (ch === '\r' && src[i + 1] === '\n') {
+        if (blockList) {
+          let j = i + 2
+          while (j < to && /[ \t\r\n]/.test(src[j]!)) j++
+          const m = /^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/.exec(src.slice(j, to))
+          if (m) {
+            i = j + m[0].length
+            continue
+          }
+          let only = i + 2
+          while (only < to && /[ \t\r\n]/.test(src[only]!)) only++
+          if (only >= to) {
+            i = to
+            continue
+          }
+        }
+        push('\n', i, i + 2)
+        i += 2
+        continue
+      }
+
+      // 列表项之间/嵌套标记与换行不产生可见文本（块级列表）。
+      if (blockList && ch === '\n') {
+        let j = i + 1
+        while (j < to && /[ \t\r\n]/.test(src[j]!)) j++
+        const m = /^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/.exec(src.slice(j, to))
+        if (m) {
+          i = j + m[0].length
+          continue
+        }
+        let only = i + 1
+        while (only < to && /[ \t\r\n]/.test(src[only]!)) only++
+        if (only >= to) {
+          i = to
           continue
         }
       }
@@ -333,7 +426,13 @@ export function projectVisible(src: string): VisibleProjection {
       // 反斜杠转义 / 硬换行
       if (ch === '\\') {
         if (i + 1 < to && src[i + 1] === '\n') {
+          push('\n', i, i + 2)
           i += 2
+          continue
+        }
+        if (i + 2 < to && src[i + 1] === '\r' && src[i + 2] === '\n') {
+          push('\n', i, i + 3)
+          i += 3
           continue
         }
         if (i + 1 < to && asciiPunct(src[i + 1]!)) {
@@ -394,7 +493,10 @@ export function projectVisible(src: string): VisibleProjection {
           }
           for (let k = cs; k < ce; k++) {
             const c = src[k]!
-            if (c === '\n') push(' ', k, k + 1)
+            if (c === '\r' && k + 1 < ce && src[k + 1] === '\n') {
+              push(' ', k, k + 2)
+              k++
+            } else if (c === '\n') push(' ', k, k + 1)
             else push(c, k, k + 1)
           }
           i = close + n
@@ -432,10 +534,13 @@ export function projectVisible(src: string): VisibleProjection {
       if (ch === '*' || ch === '_' || ch === '~' || ch === '=') {
         let n = 0
         while (i + n < to && src[i + n] === ch) n++
+        const intraWordUnderscore =
+          ch === '_' && i > 0 && i + n < to && /[A-Za-z0-9]/.test(src[i - 1]!) && /[A-Za-z0-9]/.test(src[i + n]!)
         const valid =
-          (ch === '=' && n === 2) ||
+          !intraWordUnderscore &&
+          ((ch === '=' && n === 2) ||
           (ch === '~' && n >= 2) ||
-          ((ch === '*' || ch === '_') && n >= 1 && n <= 3)
+          ((ch === '*' || ch === '_') && n >= 1 && n <= 3))
         if (valid) {
           const close = findEmphasisClose(src, i + n, to, ch, n)
           if (close > i + n) {
@@ -467,7 +572,7 @@ export function projectVisible(src: string): VisibleProjection {
     }
   }
 
-  scan(0, src.length)
+  scan(scanFrom, scanTo)
   return { text, starts, ends }
 }
 

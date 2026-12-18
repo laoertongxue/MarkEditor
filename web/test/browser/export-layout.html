@@ -9,6 +9,8 @@ import 'katex/dist/katex.min.css'
 import { makeExportStage } from '/src/exporter.ts'
 import { stageDocumentHtml } from '/src/export-html.ts'
 import { finalizeExportStage } from '/src/render-post.ts'
+import { domToSource } from '/src/caret.ts'
+import { renderMath } from '/src/render-math.ts'
 
 const results = []
 const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
@@ -270,13 +272,125 @@ async function main() {
     varChecks: ['--md-line-h:calc(var(--md-font-size) * 2.2)', '--md-col-w:680px', '--md-body-font:Georgia, serif'],
   })
   await selectAllCss()
+  await extraPostTests()
+}
+
+async function extraPostTests() {
+  // [[toc]] 只能替换真正的目录占位段落；代码块/行内代码里的 [[toc]] 必须保留
+{
+  const ts = makeExportStage([
+    '<p data-src="0:7">[[toc]]</p>',
+    '<pre data-src="0:15"><code>[[toc]]\n</code></pre>',
+    '<p data-src="0:19">示例 <code>[[toc]]</code> 结束</p>',
+  ])
+  document.getElementById('content').appendChild(ts)
+  finalizeExportStage(ts, { sources: ['[[toc]]', '```\n[[toc]]\n```', '示例 `[[toc]]` 结束'], toc: [{ level: 1, text: '标题' }] })
+  const blks = [...ts.querySelectorAll('.blk')]
+  ok('TOC placeholder replaced by nav', !!blks[0].querySelector('nav.toc-live') && (blks[0].textContent || '').includes('标题'), blks[0].innerHTML.slice(0, 120))
+  ok('code block containing only [[toc]] is not replaced by TOC', !!blks[1].querySelector('pre code') && (blks[1].textContent || '').includes('[[toc]]') && !blks[1].querySelector('nav.toc-live'), blks[1].innerHTML.slice(0, 120))
+  ok('inline code [[toc]] inside paragraph stays literal', !!blks[2].querySelector('code') && blks[2].querySelector('code').textContent === '[[toc]]' && !blks[2].querySelector('nav.toc-live'), blks[2].innerHTML.slice(0, 120))
+  ts.remove()
+}
+// 表格列宽（mo-cols）在导出舞台也生效，和编辑器拖出来的宽度一致
+{
+  const ws = makeExportStage([
+    '<p data-src="0:13">段落</p>',
+    '<table data-src="0:33"><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>\n<!-- mo-cols: 180,240 -->',
+  ])
+  document.getElementById('content').appendChild(ws)
+  finalizeExportStage(ws, { sources: ['段落', '| a | b |\n| --- | --- |\n| 1 | 2 |\n<!-- mo-cols: 180,240 -->'], toc: [] })
+  const tb = ws.querySelector('table')
+  const ths = tb ? [...tb.querySelectorAll('th')] : []
+  ok('export applies mo-cols table widths to cells', !!tb && tb.style.tableLayout === 'fixed' && ths[0]?.style.width === '180px' && ths[1]?.style.width === '240px', ths.map((e) => e.style.width).join(','))
+  ws.remove()
+}
+// foldEqIn 源感知：代码/URL/属性里先出现同名 ==x== 时，真高亮的 data-src 仍指真实高亮
+{
+  const cases = [
+    { src: '前 `==x==` 和 ==x== 后', html: '前 <code data-src="2:9">==x==</code> 和 ==x== 后', at: 12, inner: 14 },
+    { src: '前 [a](https://e.com/==x==) 和 ==x== 后', html: '前 <a data-src="2:26" href="https://e.com/==x==">a</a> 和 ==x== 后', at: 29, inner: 31 },
+    { src: '前 <span title="==x==">==x==</span> 后', html: '前 <span title="==x==">==x==</span> 后', at: 22, inner: 24 },
+  ]
+  for (const c of cases) {
+    const fs = makeExportStage([`<p data-src="0:${c.src.length}">${c.html}</p>`])
+    document.getElementById('content').appendChild(fs)
+    finalizeExportStage(fs, { sources: [c.src], toc: [] })
+    const mark = fs.querySelector('mark')
+    const ds = mark?.getAttribute('data-src') || ''
+    const [s, e] = ds.split(':').map(Number)
+    ok('fold source-aware keeps mark data-src inside real highlight', !!mark && s >= c.at && s <= c.inner && e >= c.inner + 1 && mark.textContent === 'x', ds + ' expected around ' + c.inner)
+    if (mark?.firstChild) {
+      const mapped = domToSource(fs.querySelector('p'), c.src, mark.firstChild, 0)
+      ok('fold source-aware click maps mark to highlight source offset', mapped === c.inner, `mapped=${mapped} want=${c.inner}`)
+    }
+    fs.remove()
+  }
+  const escSrc = '前 \\=\\=x\\=\\= 后'
+  const es = makeExportStage([`<p data-src="0:${escSrc.length}">前 ==x== 后</p>`])
+  document.getElementById('content').appendChild(es)
+  finalizeExportStage(es, { sources: [escSrc], toc: [] })
+  ok('escaped == stays literal (no mark)', es.querySelectorAll('mark').length === 0 && es.textContent.includes('==x=='), es.innerHTML)
+  es.remove()
+  const entSrc = '前 ==a &amp; b== 后'
+  const en = makeExportStage([`<p data-src="0:${entSrc.length}">前 ==a &amp; b== 后</p>`])
+  document.getElementById('content').appendChild(en)
+  finalizeExportStage(en, { sources: [entSrc], toc: [] })
+  const em = en.querySelector('mark')
+  ok('entity highlight maps mark to raw ==a &amp; b== span', !!em && em.textContent === 'a & b' && em.getAttribute('data-src') === `2:${2 + '==a &amp; b=='.length}`, em?.getAttribute('data-src') + ' | ' + en.innerHTML)
+  en.remove()
+}
+// PNG 导出：专注模式下导出台块不得 0.3 透明；链接着色不能是 html2canvas 不认的 color(srgb…)
+{
+  const host = document.getElementById('content')
+  host.classList.add('focus-mode')
+  const ps = document.createElement('div')
+  ps.className = 'md-export-stage'
+  ps.innerHTML = '<div class="blk" data-index="0"><p>正文 <a href="https://e.com">链接</a> <a class="md-wikilink" href="#">双链</a></p></div>'
+  host.appendChild(ps)
+  const blk = ps.querySelector('.blk')
+  const a = ps.querySelector('a')
+  ok('PNG export stage keeps blocks opaque under focus-mode', getComputedStyle(blk).opacity === '1', getComputedStyle(blk).opacity)
+  const dc = getComputedStyle(a).textDecorationColor
+  ok('PNG export stage link color is html2canvas-parseable (not color(srgb))', !dc.includes('color(') && !dc.includes('color-mix'), dc)
+  ps.remove()
+  host.classList.remove('focus-mode')
+}
+// 转义 wikilink / 原生 kbd 里的字面 [[x]] 不得变成可点双链
+{
+  const ws = makeExportStage([
+    '<p data-src="0:18">前 [[不是双链]] 后</p>',
+    '<p data-src="0:13">前 <kbd>[[x]]</kbd> 后</p>',
+    '<p data-src="0:11">前 [[真双链]] 后</p>',
+  ])
+  document.getElementById('content').appendChild(ws)
+  finalizeExportStage(ws, { sources: ['前 \\[\\[不是双链\\]\\] 后', '前 <kbd>[[x]]</kbd> 后', '前 [[真双链]] 后'], toc: [] })
+  const bs = [...ws.querySelectorAll('.blk')]
+  ok('escaped wikilink stays literal (no anchor)', !bs[0].querySelector('a.md-wikilink') && bs[0].textContent.includes('[[不是双链]]'), bs[0].innerHTML)
+  ok('native kbd [[x]] stays literal (no anchor)', !bs[1].querySelector('a.md-wikilink') && bs[1].querySelector('kbd').textContent === '[[x]]', bs[1].innerHTML)
+  ok('real wikilink still becomes anchor', !!bs[2].querySelector('a.md-wikilink'), bs[2].innerHTML)
+  ws.remove()
+}
+// 公式不被导出后处理破坏：raw math 的 == / [[ ]] 必须原样交给 KaTeX
+{
+  const ms = makeExportStage([
+    '<p data-src="0:22"><span data-math-style="inline">a == b, c == d</span></p>',
+    '<p data-src="0:7"><span data-math-style="inline">[[x]]</span></p>',
+  ])
+  document.getElementById('content').appendChild(ms)
+  finalizeExportStage(ms, { sources: ['a == b, c == d', '[[x]]'], toc: [] })
+  ok('export postprocess leaves raw math untouched before renderMath', ms.querySelectorAll('[data-math-style]').length === 2 && ms.querySelector('[data-math-style]').textContent === 'a == b, c == d' && !ms.querySelector('[data-math-style] a.md-wikilink') && ms.querySelectorAll('[data-math-style] mark').length === 0, ms.innerHTML.slice(0, 180))
+  await renderMath(ms)
+  const texs = [...ms.querySelectorAll('.md-math')].map((e) => e.textContent.replace(/\s+/g, '') )
+  ok('export math keeps == and [[ ]] after renderMath', texs.length === 2 && texs[0].includes('==') && texs[0].includes('a==b,c==d') && texs[1].includes('[x]'), texs.join(' | '))
+  ms.remove()
+}
 }
 
 main().then(async () => {
   await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'export-layout', results }) })
 }).catch(async (e) => {
   results.push({ name: 'harness exception', ok: false, detail: String(e && e.stack || e) })
-  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'export-layout', results }) })
+await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'export-layout', results }) })
 })
 </script>
 </body>

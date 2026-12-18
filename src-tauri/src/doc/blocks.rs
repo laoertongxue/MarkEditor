@@ -374,8 +374,14 @@ pub(crate) fn overlaps_sorted(blocks: &[Block], start: usize, end: usize) -> boo
 }
 
 /// 字节偏移 → 1-based 行号（小块/定义用，轻量）。
+/// 偏移偶尔来自规范化扫描的估算（CRLF/转义）；落到字符中间时向下取整到字符边界，
+/// 不能让切片 panic（R-01 真机：`[a]:\r\n中`）。
 fn idx_line_of_byte(text: &str, byte: usize) -> usize {
-    1 + text[..byte.min(text.len())].matches('\n').count()
+    let mut at = byte.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    1 + text[..at].matches('\n').count()
 }
 
 /// comrak 的 sourcepos → 切片内的字节区间（start 含，end 不含）。
@@ -436,9 +442,9 @@ pub fn kind_code(k: BlockKind) -> u8 {
 pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
     // 代码块的两个围栏行（``` / ~~~）**不渲染成代码行**，
     // 算高度时必须扣掉，否则每个代码块都高估 2 行（实测约 44 px）。
+    let src = b.source(doc);
     let lines = match b.kind {
         BlockKind::CodeBlock => {
-            let src = b.source(doc);
             let n = (b.end_line - b.start_line + 1) as u32;
             match fence_state(src) {
                 // 闭合围栏：扣开/闭两行；未闭合围栏只有开围栏一行要扣。
@@ -447,6 +453,19 @@ pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
                 None => n,
             }
         }
+        // 列宽注释并进 Table 后扩了 end_line，但注释不是表格行；估算器按 lines-2 算数据行，
+        // 不扣掉会让每张拖过列宽的表 +1 行（EST-01：实际 141px / 估 180.7px）。
+        BlockKind::Table => {
+            let n = (b.end_line - b.start_line + 1) as u32;
+            let comments = src
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("<!--") && t.contains("mo-cols")
+                })
+                .count() as u32;
+            n.saturating_sub(comments)
+        }
         _ => (b.end_line - b.start_line + 1) as u32,
     };
     // callout 的第一行是 `[!type]` 标记行（渲染成标题，不算正文行）→ 减掉。
@@ -454,7 +473,6 @@ pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
         BlockKind::Alert => (b.end_line.saturating_sub(b.start_line)) as u32,
         _ => lines,
     };
-    let src = b.source(doc);
     let (list_items, list_depth) = if b.kind == BlockKind::List {
         list_metrics(src)
     } else {

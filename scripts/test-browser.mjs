@@ -84,6 +84,13 @@ try {
     if (!r.ok) failed++
     console.log(`${r.ok ? 'ok' : 'FAIL'}  virtual  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
   }
+  // 1c) 表格：合并 HTML 在真实 DOM 中的结构、合并后增删行列与光标落点、colgroup 宽度
+  const tb = await runPage('table.html')
+  results.pages.table = tb.results
+  for (const r of tb.results) {
+    if (!r.ok) failed++
+    console.log(`${r.ok ? 'ok' : 'FAIL'}  table  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
+  }
   // 1b) 系统减弱动效（Chrome emulation；若该 runner 不支持模拟则在页内标记 skip）
   const mo = await runPage('motion.html', ['--force-prefers-reduced-motion'])
   for (const r of mo.results) {

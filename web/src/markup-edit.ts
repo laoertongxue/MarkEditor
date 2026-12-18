@@ -198,10 +198,44 @@ export function tableCellStart(src: string, row: number, col: number): number | 
   return contentStart(src, r.lineStart + range.start, r.lineStart + range.end)
 }
 
+/** 按 DOM 子格序号取内容起点（HTML 表 row=`<tr>` 序号、cell=行内子格序号；Markdown 表回退为列号）。 */
+export function tableCellStartAtIndex(src: string, row: number, cell: number): number | null {
+  if (isHtmlTable(src)) {
+    const info = parseHtmlTable(src)
+    const c = info?.rows[row]?.cells[cell]
+    return c ? contentStart(src, c.contentStart, c.contentEnd) : null
+  }
+  return tableCellStart(src, row, cell)
+}
+
+/** 光标所在单元格（row=表行序号，cell=行内子格序号）；用于合并后的 HTML 表高亮，Markdown 表同语义。 */
+export function tableCaretCell(src: string, at: number): { row: number; cell: number } | null {
+  if (isHtmlTable(src)) {
+    const info = parseHtmlTable(src)
+    if (!info) return null
+    for (const r of info.rows) {
+      for (const c of r.cells) {
+        if (at >= c.contentStart && at <= c.contentEnd) return { row: r.index, cell: c.cellIndex }
+      }
+    }
+    return null
+  }
+  const rows = mdRows(src, false)
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r]!
+    for (let c = 0; c < row.cells.length; c++) {
+      const range = row.cells[c]!
+      if (at >= row.lineStart + range.start && at <= row.lineStart + range.end) return { row: r, cell: c }
+    }
+  }
+  return null
+}
+
 /** 追加一行：Markdown 加在表体末尾（列宽注释之前）；合并后的 HTML 表加在 `</tbody>`/`</table>` 前，列数正确。 */
 export function tableAddRow(src: string): string {
   if (isHtmlTable(src)) return htmlAddRow(src)
-  const lines = src.replace(/\n$/, '').split('\n')
+  const eol = eolOf(src)
+  const lines = src.replace(/\r?\n$/, '').split(/\r?\n/)
   let at = lines.length
   while (at > 0 && MO_COLS_LINE.test(lines[at - 1]!)) at--
   const header = lines.slice(0, at).find((l) => l.includes('|') && !isSep(l))
@@ -210,9 +244,8 @@ export function tableAddRow(src: string): string {
   const outer = outerPipes(header)
   const bordered = outer.left || outer.right
   const row = bordered ? `|${'  |'.repeat(cols)}` : Array(cols).fill('  ').join('|')
-  const cr = lines.some((l) => l.endsWith('\r')) ? '\r' : ''
-  lines.splice(at, 0, `${row}${cr}`)
-  return lines.join('\n')
+  lines.splice(at, 0, row)
+  return lines.join(eol)
 }
 
 /** 删除光标所在数据行；表头行不删。 */
@@ -474,8 +507,9 @@ function htmlAddRow(src: string): string {
   const at = last ? info.openEnd + last.index : info.closeStart
   const before = src.slice(0, at)
   const after = src.slice(at)
-  const sep = before.endsWith('\n') ? '' : '\n'
-  return `${before}${sep}${row}\n${after}`
+  const nl = eolOf(src)
+  const sep = before.endsWith('\n') ? '' : nl
+  return `${before}${sep}${row}${nl}${after}`
 }
 
 function htmlInsertCol(src: string, col: number): string {
@@ -532,7 +566,7 @@ function htmlSetColWidth(src: string, col: number, w: number): string {
     body = body.replace(cgRe, group)
   } else {
     const at = info.openEnd
-    body = `${body.slice(0, at)}\n${group}${body.slice(at)}`
+    body = `${body.slice(0, at)}${eolOf(src)}${group}${body.slice(at)}`
   }
   return `${body}${eolOf(src)}<!-- mo-cols: ${widths.join(',')} -->`
 }
@@ -738,6 +772,8 @@ function mdInlineToHtml(s: string): string {
       }
       if (found >= 0) {
         let code = s.slice(i + n, found).replace(/\n/g, ' ')
+        // GFM 表格里代码跨度内的字面竖线也必须写成 \|（否则先被分格）；渲染时还原为 |。
+        code = code.replace(/\\\|/g, '|')
         if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) code = code.slice(1, -1)
         out += `<code>${escHtml(code)}</code>`
         i = found + n
@@ -1060,25 +1096,26 @@ export function tableMerge(src: string, r0: number, c0: number, r1: number, c1: 
     }
     return out
   }
-  let html = '<table>\n'
+  const nl = eolOf(src)
+  let html = `<table>${nl}`
   if (widths.length) {
     const total = Math.max(cols, widths.length)
     const colsHtml = Array.from({ length: total }, (_, i) => {
       const w = widths[i] || 0
       return w ? `<col style="width:${w}px">` : '<col>'
     }).join('')
-    html += `<colgroup>${colsHtml}</colgroup>\n`
+    html += `<colgroup>${colsHtml}</colgroup>${nl}`
   }
-  html += `<thead>\n<tr>${rowHtml(0, 'th')}</tr>\n</thead>\n`
+  html += `<thead>${nl}<tr>${rowHtml(0, 'th')}</tr>${nl}</thead>${nl}`
   let body = ''
   for (let r = 1; r < rows.length; r++) {
     const cells = rowHtml(r, 'td')
     // 整行都被 rowspan 覆盖时不输出空 <tr></tr>
-    if (cells) body += `<tr>${cells}</tr>\n`
+    if (cells) body += `<tr>${cells}</tr>${nl}`
   }
-  if (body) html += `<tbody>\n${body}</tbody>\n`
+  if (body) html += `<tbody>${nl}${body}</tbody>${nl}`
   html += '</table>'
-  if (widths.length) html += `\n<!-- mo-cols: ${widths.join(',')} -->`
+  if (widths.length) html += `${nl}<!-- mo-cols: ${widths.join(',')} -->`
   return html
 }
 

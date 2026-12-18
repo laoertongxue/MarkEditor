@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Table parse / merged HTML DOM test</title>
+<style>html,body{margin:0;padding:0}#host{width:900px;padding:20px}</style></head>
+<body>
+<div id="host"></div>
+<script type="module">
+import {
+  isHtmlTable,
+  isTable,
+  tableAddRow,
+  tableAlign,
+  tableCellStart,
+  tableCellStartAtIndex,
+  tableColIndex,
+  tableColWidths,
+  tableDeleteRowAt,
+  tableInsertColAt,
+  tableMerge,
+  tableNav,
+  tableRowCount,
+  tableSetColWidth,
+} from '/src/markup-edit.ts'
+
+const results = []
+const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
+const host = document.getElementById('host')
+const render = (html) => {
+  host.innerHTML = html
+  const table = host.querySelector('table')
+  return table
+}
+const texts = (row) => [...row.cells].map((c) => c.textContent)
+const typeAt = (src, caret, text) => src.slice(0, caret) + text + src.slice(caret)
+
+async function main() {
+  // 1) 合并：真实浏览器解析生成的内联 HTML、表头、对齐、colgroup
+  const md =
+    '| **粗体** | `code` | [链接](https://e.com) |\n' +
+    '| :---: | ---: | :--- |\n' +
+    '| 甲 ==高亮== | *斜体* | ~~删~~ |\n' +
+    '| 4 | 5 | 6 |'
+  const merged = tableMerge(md, 0, 0, 0, 1)
+  const t = render(merged)
+  ok('merged HTML parses to one <table>', !!t && isHtmlTable(merged) && !isTable(merged))
+  ok('header row is <thead> with <th>', t.tHead?.rows.length === 1 && t.tHead.rows[0].cells.length === 2 && [...t.tHead.rows[0].cells].every((c) => c.tagName === 'TH'))
+  ok('merged header has colspan=2', t.tHead.rows[0].cells[0].colSpan === 2)
+  ok('inline strong rendered (no literal **)', t.querySelector('strong')?.textContent === '粗体' && !t.textContent.includes('**'))
+  ok('inline link rendered with href', t.querySelector('a')?.getAttribute('href') === 'https://e.com' && t.querySelector('a')?.textContent === '链接')
+  ok('inline mark rendered (no literal ==)', t.querySelector('mark')?.textContent === '高亮' && !t.textContent.includes('=='))
+  ok('inline em/del rendered', t.querySelector('em')?.textContent === '斜体' && t.querySelector('del')?.textContent === '删')
+  const r1 = t.tBodies[0].rows[0]
+  ok('column alignment survives as inline style', r1.cells[0].style.textAlign === 'center' && r1.cells[1].style.textAlign === 'right' && r1.cells[2].style.textAlign === 'left', [r1.cells[0].style.textAlign, r1.cells[1].style.textAlign, r1.cells[2].style.textAlign].join(','))
+  ok('body cells are <td>', [...t.tBodies[0].rows].every((r) => [...r.cells].every((c) => c.tagName === 'TD')))
+
+  // 2) 合并后的 HTML 表：加行 / 插列 / 删行在真实 DOM 中结构正确且光标落在新增格内
+  const base3 = '| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |'
+  const m3 = tableMerge(base3, 0, 0, 1, 0) // 首列上两行合并：header th a rowspan=2
+  const t3 = render(m3)
+  ok('merged HTML: rowspan header + covered row', t3.rows.length === 3 && t3.rows[0].cells[0].rowSpan === 2 && t3.rows[1].cells.length === 2 && t3.rows[2].cells.length === 3)
+  const atA = m3.indexOf('>a<') + 1
+  const atB = m3.indexOf('>b<') + 1
+  ok('HTML nav targets content starts', tableNav(m3, atA, 1) === atB && tableNav(m3, atB, -1) === atA && tableNav(m3, atA, -1) === null)
+  ok('HTML row count / cell start', tableRowCount(m3) === 3 && tableCellStart(m3, 1, 1) === m3.indexOf('>2<') + 1 && tableCellStart(m3, 1, 0) === null)
+
+  const added = tableAddRow(m3)
+  const ta = render(added)
+  ok('HTML add row: 3 tds, last row', ta.rows.length === 4 && ta.rows[3].cells.length === 3 && [...ta.rows[3].cells].every((c) => c.tagName === 'TD' && c.textContent === ''))
+  ok('add row does not append literal markdown', !added.includes('|  |') && added.trimEnd().endsWith('</table>'))
+  let caret = tableCellStartAtIndex(added, tableRowCount(added) - 1, 0)
+  ok('add-row caret is inside new first td', caret != null && added.slice(caret, caret + 5) === '</td>', `caret=${caret} tail=${added.slice(caret ?? 0, (caret ?? 0) + 8)}`)
+  let typed = typeAt(added, caret, 'x')
+  let tt = render(typed)
+  ok('typing at add-row caret lands in new row first td', tt.rows[3].cells[0].textContent === 'x' && tt.rows[3].cells.length === 3)
+
+  const ins = tableInsertColAt(m3, 0)
+  const ti = render(ins)
+  ok('HTML insert col after col 0: header 4 cells with th', ti.rows[0].cells.length === 4 && [...ti.rows[0].cells].every((c) => c.tagName === 'TH'))
+  ok('HTML insert col: covered row new cell precedes col1 cell', texts(ti.rows[1]).join('|') === '|2|3', texts(ti.rows[1]).join('|'))
+  ok('HTML insert col: data row aligned', texts(ti.rows[2]).join('|') === '4||5|6', texts(ti.rows[2]).join('|'))
+  const ins2 = tableInsertColAt(m3, 1)
+  const ti2 = render(ins2)
+  ok('HTML insert col after col 1 aligns all rows', texts(ti2.rows[0]).join('|') === 'a|b||c' && texts(ti2.rows[1]).join('|') === '2||3' && texts(ti2.rows[2]).join('|') === '4|5||6', [texts(ti2.rows[0]), texts(ti2.rows[1]), texts(ti2.rows[2])].join(' / '))
+  // 点击第 1 行第 2 格（视觉列 1）插列：新格在 header 视觉列 2；模拟 main 的 caret 目标
+  const insCaret = tableCellStart(ins, 0, 1)
+  typed = typeAt(ins, insCaret, 'h')
+  tt = render(typed)
+  ok('typing at insert-col caret puts h in new header th', tt.rows[0].cells[1].textContent === 'h' && tt.rows[0].cells.length === 4)
+
+  const del = tableDeleteRowAt(m3, 1)
+  const td = render(del)
+  ok('HTML delete spanned row shrinks rowspan above', td.rows.length === 2 && td.rows[0].cells[0].rowSpan === 1 && texts(td.rows[1]).join('|') === '4|5|6', `${td.rows.length} rs=${td.rows[0].cells[0].rowSpan} ${texts(td.rows[1])}`)
+  ok('HTML header row protected', tableDeleteRowAt(m3, 0) === m3)
+  ok('HTML align/merge are safe no-ops', tableAlignNoop(m3) && tableMerge(m3, 0, 0, 1, 1) === m3)
+
+  // 3) 整行宽合并：不产生空 <tr>，加行后新行不被残留 rowspan 吃掉
+  const full = '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |'
+  const fm = tableMerge(full, 1, 0, 2, 1)
+  const tf = render(fm)
+  ok('full-width merge has no empty row', tf.rows.length === 2 && [...tf.rows].every((r) => r.cells.length > 0), `rows=${tf.rows.length}`)
+  const fAdded = tableAddRow(fm)
+  const tfa = render(fAdded)
+  ok('full-width merge add row renders 2 tds after merged row', tfa.rows.length === 3 && texts(tfa.rows[2]).join('|') === '|' && tfa.rows[2].cells.length === 2, `rows=${tfa.rows.length} cells=${tfa.rows[2]?.cells.length}`)
+  const fc = tableCellStartAtIndex(fAdded, 2, 0)
+  typed = typeAt(fAdded, fc, 'y')
+  ok('full-width merge add-row caret types into new first td', render(typed).rows[2].cells[0].textContent === 'y')
+
+  // 4) 列宽：colgroup 在真实 DOM 生效、读回一致、注释不重复
+  const base = '| a | b |\n| --- | --- |\n| 1 | 2 |'
+  const sized = tableSetColWidth(base, 1, 200)
+  const wm = tableMerge(sized, 1, 0, 1, 0)
+  const tw = render(wm)
+  const cols = [...tw.querySelectorAll('colgroup col')]
+  ok('merged table keeps colgroup widths in DOM', cols.length === 2 && cols[1].style.width === '200px' && cols[0].style.width === '', cols.map((c) => c.style.width).join(','))
+  ok('widths read back incl. zero placeholder', tableColWidths(wm).join(',') === '0,200')
+  const once = tableSetColWidth(wm, 0, 180)
+  const twice = tableSetColWidth(once, 0, 180)
+  ok('HTML col width set idempotent + single comment', once === twice && (once.match(/<!--\s*mo-cols:/g) || []).length === 1)
+  const tw2 = render(twice)
+  const cols2 = [...tw2.querySelectorAll('colgroup col')]
+  ok('HTML col width updates colgroup in DOM', cols2[0].style.width === '180px' && cols2[1].style.width === '200px' && tw2.querySelectorAll('colgroup').length === 1)
+
+  // 5) 转义竖线表在真实 DOM 里加行/插列仍是 2 列，不劈坏单元格
+  const escSrc = '| 甲 \\| 乙 | 丙 |\n| --- | --- |\n| 1 \\| 2 | 3 |'
+  ok('escaped pipe col count', tableColIndex(escSrc, escSrc.indexOf('乙')) === 0 && tableColIndex(escSrc, escSrc.indexOf('3')) === 1)
+  ok('escaped pipe insert col does not split', tableInsertColAt(escSrc, 0) === '| 甲 \\| 乙 |  | 丙 |\n| --- | --- | --- |\n| 1 \\| 2 |  | 3 |')
+}
+
+// 单独拆一个函数只是为了让 “no-op” 断言读起来明确
+function tableAlignNoop(src) {
+  return tableAlign(src, 'center') === src
+}
+
+main().then(async () => {
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'table', results }) })
+}).catch(async (e) => {
+  results.push({ name: 'harness exception', ok: false, detail: String(e && e.stack || e) })
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'table', results }) })
+})
+</script></body></html>

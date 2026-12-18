@@ -7,8 +7,10 @@ import {
   isTable,
   tableAddRow,
   tableAlign,
+  tableCaretCell,
   tableCellOffset,
   tableCellStart,
+  tableCellStartAtIndex,
   tableColIndex,
   tableColWidths,
   tableDataIndex,
@@ -86,6 +88,7 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
   assert.equal(tableCellStart(src, 0, 0), src.indexOf('甲'))
   assert.equal(tableCellStart(src, 0, 1), src.indexOf('丙'))
   assert.equal(tableCellStart(src, 1, 0), src.indexOf('1'))
+  assert.deepEqual(tableCaretCell(src, src.indexOf('乙')), { row: 0, cell: 0 }, 'caret cell map stays in first cell across escaped pipe')
 }
 {
   // \\| （偶数个反斜杠）仍是分隔符；\\\| 才转义
@@ -156,6 +159,19 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
   assert.equal(tableNav(plain, plain.indexOf('c'), 1), plain.indexOf('1'), 'header last cell Tab goes to next row first cell')
   assert.equal(tableNav(plain, plain.indexOf('3'), 1), 'add')
   assert.equal(tableCellStart(plain, 1, 2), plain.indexOf('3'))
+}
+{
+  // CRLF 文档：加行/插列/列宽都保持 CRLF，不混入裸 LF
+  const crlf = '| a | b |\r\n| --- | --- |\r\n| 1 | 2 |'
+  assert.equal(tableAddRow(crlf), '| a | b |\r\n| --- | --- |\r\n| 1 | 2 |\r\n|  |  |')
+  const sized = tableSetColWidth(crlf, 1, 200)
+  assert.ok(sized.endsWith('\r\n<!-- mo-cols: 0,200 -->'))
+  assert.equal(tableAddRow(sized), '| a | b |\r\n| --- | --- |\r\n| 1 | 2 |\r\n|  |  |\r\n<!-- mo-cols: 0,200 -->')
+  assert.equal(tableCellStart(crlf, 0, 1), crlf.indexOf('b'))
+  assert.equal(tableNav(crlf, crlf.indexOf('a'), 1), crlf.indexOf('b'))
+  const mergedCrlf = tableMerge(crlf, 1, 0, 1, 0)
+  assert.equal(/(?<!\r)\n/.test(mergedCrlf), false, 'merge keeps CRLF in CRLF docs')
+  assert.equal(tableAddRow(mergedCrlf).includes('\r\n<tr><td></td><td></td></tr>\r\n'), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +260,7 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
   assert.ok(em.includes('<td><img src="cat.png" alt="w" width="240"></td>'))
   assert.ok(em.includes('<td>[[笔记]]</td>'), 'wikilink text kept for enhanceWikilinks')
   assert.ok(em.includes('<td><a href="https://e.com/a_(b)">x</a></td>'), 'balanced parens in link URL')
-  assert.ok(em.includes('<td><code>a\\|b</code></td>'), 'escaped pipe inside code stays literal text')
+  assert.ok(em.includes('<td><code>a|b</code></td>'), 'escaped pipe inside code renders as literal pipe, not a split cell')
 }
 {
   // 安全：危险 scheme / 原始脚本 / 事件属性不得原样进入 HTML
@@ -316,6 +332,9 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
   assert.equal(tableCellStart(merged, 1, 0), null, 'rowspan-covered cell has no own td')
   assert.equal(tableCellStart(merged, 1, 1), atText('2'))
   assert.equal(tableCellStart(merged, 2, 0), atText('4'))
+  assert.deepEqual(tableCaretCell(merged, atText('b')), { row: 0, cell: 1 })
+  assert.deepEqual(tableCaretCell(merged, atText('2')), { row: 1, cell: 0 })
+  assert.equal(tableCellStartAtIndex(merged, 1, 0), atText('2'), 'DOM child-index start skips the rowspan-covered column')
 
   // Tab 导航（HTML 表）：内容起点；首格 Shift+Tab 停在原地；末格 Tab → add
   assert.equal(tableNav(merged, atText('a'), 1), atText('b'))
@@ -378,6 +397,10 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
   assert.ok(sizedAdded.includes('<tr><td></td><td></td><td></td></tr>'))
   assert.ok(sizedAdded.endsWith('<!-- mo-cols: 180,0,220 -->'))
   assert.equal(tableRowCount(sizedAdded), 4)
+  // 删行后列宽状态仍在
+  const sizedDel = tableDeleteRowAt(sizedMerged, 1)
+  assert.deepEqual(tableColWidths(sizedDel), [180, 0, 220])
+  assert.ok(sizedDel.includes('<colgroup>') && sizedDel.endsWith('<!-- mo-cols: 180,0,220 -->'))
 }
 {
   // 合并数据行覆盖到表末（B-15 原例）：不产生空 <tr></tr>，仍可再加行
@@ -401,6 +424,60 @@ const typeAt = (src: string, caret: number, text: string) => src.slice(0, caret)
   assert.equal(tableCellOffset(plain, 0, 1), 3)
   assert.equal(tableCellOffset(plain, 44, 1), 'add')
   assert.equal(tableCellOffset(plain, 4, -1), 0)
+}
+
+// ---------------------------------------------------------------------------
+// 6) main.ts 接线守卫（UX-09 重渲染重绑、右键保留选区、Timing/caret、菜单降级）
+// ---------------------------------------------------------------------------
+{
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+  const between = (src: string, a: string, b: string): string => {
+    const i = src.indexOf(a)
+    assert.ok(i >= 0, `missing anchor: ${a}`)
+    const j = src.indexOf(b, i)
+    assert.ok(j > i, `missing anchor: ${b}`)
+    return src.slice(i, j)
+  }
+  // 重渲染后重绑：按实际 <table> 元素身份（WeakSet），不再在 .blk 上留 dataset.tableWired 早退
+  assert.ok(/const wiredTables = new WeakSet<HTMLTableElement>\(\)/.test(main), 'table wiring must use WeakSet identity')
+  const wire = between(main, 'function wireTable(', 'function tableCellGridPos(')
+  assert.equal(/dataset\.tableWired/.test(wire), false, 'no stale tableWired flag on block element')
+  assert.ok(/wiredTables\.has\(table\)/.test(wire) && /wiredTables\.add\(table\)/.test(wire))
+  assert.ok(/if \(cellRange && !cellRange\.table\.isConnected\) cellRange = null/.test(wire), 'stale range cleared after rerender')
+  // 右键 pointerdown 不清框选；左键/Shift 左键才改 cellRange
+  assert.ok(/if \(e\.button !== 0\) return/.test(wire), 'right-button pointerdown must not reset cell selection')
+  assert.ok(/cellRange\?\.table === table/.test(wire), 'cellRange keyed by actual table identity')
+  // 挂载：Markdown 表和合并后的 HTML 表都加宽/接线
+  assert.ok(/isTable\(src\) \|\| isHtmlTable\(src\)/.test(main), 'onMount must wire both md and HTML tables')
+  assert.ok(/wireTable\(el, i, src\)/.test(main))
+  // 切换标签/文档时清空选区
+  assert.ok(/clearCellRange\(\)/.test(between(main, 'async function gotoTab(', '/** 关掉标签页。')), 'gotoTab must clear cellRange')
+  assert.ok(/clearCellRange\(\)/.test(between(main, 'async function activateBlock(', 'async function activateAt')), 'activating another block clears stale range')
+  // Tab：统一 tableNav（内容起点），末格加行后 caret 回调落到新行首格；首格 Shift+Tab 返回 true 吞键
+  const tab = between(main, 'function handleTableTab(', 'function mutateBlock(')
+  assert.ok(/tableNav\(activeRaw, caretRaw, shift \? -1 : 1\)/.test(tab), 'handleTableTab uses tableNav')
+  assert.ok(/tableCellStartAtIndex\(next, tableRowCount\(next\) - 1, 0\)/.test(tab), 'add-row Tab puts caret in new row first cell')
+  assert.ok(/return true\s*\}\s*\n\s*\/\*\*/.test(tab), 'first-cell Shift+Tab path returns true (preventDefault, stay in editor)')
+  // mutateBlock caret 回调：编辑落地后设置光标并定位代理选区
+  const mutate = between(main, 'function mutateBlock(', 'function selectImage(')
+  assert.ok(/caret\?: \(next: string\) => number \| null/.test(mutate), 'mutateBlock accepts caret callback')
+  assert.ok(/placeProxySel\(activeRaw, at, at\)/.test(mutate), 'mutateBlock places caret after edit')
+  // 右键：未选区重置为当前格、选区内保留（且 Shift 可扩选）
+  const ctx = between(main, "document.addEventListener(\n    'contextmenu',", '// 源码模式：整篇文档一个 textarea')
+  assert.ok(/cellRange\.table === table/.test(ctx) && /clearCellRange\(\)/.test(ctx), 'contextmenu preserves/resets cell range')
+  assert.ok(/cellRange = \{ index, table, r0: hit\.r, c0: hit\.c, r1: hit\.r, c1: hit\.c \}/.test(ctx), 'unselected right-click resets to current cell')
+  // 菜单：HTML 表隐藏对齐/合并；加行/插列/删行都带 caret 回调
+  const menu = between(main, 'function showEditorContextMenu(', '// --- M5 图片')
+  assert.ok(/if \(!htmlTable\) \{/.test(menu), 'HTML table hides md-only align/merge entries')
+  assert.ok(/!htmlTable &&\s*\n\s*cellRange/.test(menu), 'merge entry hidden for HTML table')
+  assert.ok(/tableInsertColAt\(src, clickedCol/.test(menu) && /tableDeleteRowAt\(src, clickedRow/.test(menu), 'menu uses clicked row/col')
+  assert.ok(/tableCellStartAtIndex\(/.test(menu), 'menu caret target uses cell-index helper')
+  assert.ok(/clickedCellIndex \+ 1/.test(menu), 'HTML insert-col caret lands in inserted cell')
+  // 宽度：HTML 表按 colgroup 设宽；高亮：合并表按表内位置标 md-cell
+  const widths = between(main, 'function applyTableWidths(', 'const wiredTables')
+  assert.ok(/querySelectorAll\('colgroup col'\)/.test(widths), 'applyTableWidths handles colgroup')
+  const paint = between(main, 'function paintTableCell(', 'function announceSelection')
+  assert.ok(/isHtmlTable\(activeRaw\)/.test(paint) && /tableCaretCell\(/.test(paint), 'paintTableCell supports merged HTML table')
 }
 
 console.log('table-deep ok')

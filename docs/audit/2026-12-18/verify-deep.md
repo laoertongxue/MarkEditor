@@ -85,7 +85,21 @@
 普…` 结构正确。
 - **撤销 burst 合并（真机）**：在段落 `普` 后输入 `xyz`（截图 `live-undo-burst-before.png` 显示 `普xyz`，42 字），按一次 Cmd+Z → 截图/草稿变回 `普`（39 字，`live-undo-burst-after.png`），三个字符一帧撤销。注：从 ZWSP 占位段开始输入的第一个字属于"替换占位"帧，不与后续纯输入合并；这是预期（`isBurstEdit` 只合并纯单字符插入/删除）。
 - **真实中文 IME**：见上（`ime-active.png` / `ime-committed.png`，Sogou `xiufu` → 候选选 `修复` → `## 第修复四节：表格` 落盘）。
-- **未完成真机项**：长文结构编辑后 DOM 数量（未在真实 WebView 注入 JS 量测；依赖 Rust 295 tests/fuzz + 前端 `full→setBlocks` 守卫）、双长文标签切换（后台 postToPid 鼠标点击标签未生效，未抢前台测试）、真机表格 Enter/拖动手柄拖动/右键加行/列宽（未在真机操作；真 Chrome 表格 DOM/纯函数覆盖）。**`LIVE-01` 此次干净复测通过，旧 bug 不再复现（可能由前批 full/Enter/光标修复顺带消除）。**
+- **LIVE-01 此处干净复测通过，旧 bug 不再复现**（可能由前批 full/Enter/光标修复顺带消除）。
+
+### 真机 WebView 注入探针 E2E（RPC，不抢前台）
+
+用临时 Vite 配置（`/tmp/verify-deep/vite-probe.config.mjs`，不进仓库）把探针注入真实 debug `Mo`（真实 WKWebView + 真实 Rust 后端；isolated HOME）；通过本地 RPC `eval` 读取/驱动 DOM 与 `window.__md*` 调试钩子，键盘仍用 `CGEvent.postToPid`（前台始终是用户应用）。验证并发现一个真 bug：
+
+- **长文结构编辑后 DOM 数量**：`deep-long1.md` 321 块；`scrollToBlock(160)` 后挂载 **29** 块；真实点击段中（selection=6）按 Enter 拆段 → `metaCount` **321→322**、焦点块 161、源码 `第 160 \n\n段：…`、DOM 挂载 **30** 块（不是 322）；编辑耗时 invoke≈20ms / apply≈1ms。CORE-03 `full → setBlocks` 真实链路成立，虚拟滚动保持视口挂载。
+- **双长文标签切换（顺带发现并修复 tab-full 真 bug）**：
+  - 首轮：长文 1 中 Enter 后 `meta=322`；切到长文 2（321 块，滚动 8241，焦点 110）再切回长文 1 → **`meta` 却回到 321、源码 322 块**，焦点块仍 161 但 proxy 内容是 `段：…`；随后输入 `Z` 按旧块表 `u16_start` 落到错误位置（测试盘文件在段 161 产生错位 `Z`）。根因：`applyEdit` 当前标签 `out.full` 分支只 `v.setBlocks(out.meta)`，没把 **`t.blocks`/`t.u16`** 换成新数组，切走/切回恢复旧块表。
+  - 修复（`main.ts::applyEdit` full 分支）：`t.blocks = out.meta; t.u16 = { from:0, bias:0 }`，再/与 `v.setBlocks` 同步；`wysiwyg-hotfix.test.ts` 增加针对性静态守卫。
+  - 复测（重置长文后）：长文 1 Enter → 322 块；切到长文 2 正常；切回长文 1 → **meta 322、源码 28915 含拆段、焦点 110、scrollTop 8217 恢复、proxy 是长文 1 内容、caret=block**；`postToPid` 输入 `Z` → 长文 1 在正确位置 `第 110 Z段：…`；再切长文 2 → 源码完全未变、无 Z。跨标签串写/旧块表问题消失。
+- **真机表格 Enter**：打开主稿，找到第 4 节表格块（index 9）；点击首数据格「甲」左侧（selection 39）→ Enter；源码行变 `| <br>甲 | 1 | 第一行 |`；块仍为 `<table>`（`isTable=true`）、`td` 文本仍 `['甲','1','第一行','乙','2','第二行']`、`meta` 仍 13、无残行/整表降级。`<br>` 插入在点击映射的字符边界（点击字符左缘=字符前）。
+- **真机全选视觉**：专注模式下 Cmd+A → `#content/#scroller.whole-selected=true`；overlay 出现 `.md-sel.whole-sel`（rect x324.5 y117 w776 h739，背景 accent 24%，pointer-events none）；所有块 opacity **1**（非 0.3）、`.md-caret display:none`、状态栏「已选中全文」+「已选 842 字」；Esc 后 class/选区带移除、caret 恢复、非焦点块回 0.3。截图 `evidence/live-selectall.png`（标签栏可见 deep-main/deep-long1/deep-long2 三标签）。
+- **真机块拖动 + 单次撤销**：`deep-long2.md` 顶部块 0（标题）用合成 HTML5 DragEvent `dragstart→dragover→drop` 拖到块 2 上 → 源码前缀由 `# 长文标签 2\n\n第 1 段…` 变 `第 1 段…`（标题移到第 2 段后）；`meta` 321、挂载 30；**一次 Cmd+Z** 后源码与拖动前逐字节相同（`srcUndo===srcBefore`）。验证 `moveBlock` 单次 edit/单 undo 真实生效。
+- **真机仍未覆盖**：真实中文 IME 在行内粗体/代码/源码模式、真机右键加列/合并/列宽拖动、真实长文滚动大跳变下的重排观感；这些由真 Chrome DOM/纯函数/Rust 测试覆盖，不等同真机证明。
 
 ## 5. 本轮未完成 / 已知限制
 
@@ -93,5 +107,5 @@
 - 表格 HTML 合并表不支持对齐/二次合并；内联 Markdown 转换是轻量实现；合并后 Enter 默认软换行；跨列表头格列宽语义；未做真机表格手测。
 - 导出：独立 wikilink 不能真正打开笔记（`href="#"`）；front matter 导出展开不折叠；内联固定高度 HTML 估算仍偏；`deriveCharsPerLine` 短段/末行不满会低估 cpl；打印宽度随纸张收缩（非始终 colW）。
 - 全选：点击正文列外空白不退选（既有行为）；无真机 WebView 全选测试。
-- **真机未重跑**：拖动重排/表格 Enter/长文结构编辑后 DOM 数量/双长文标签切换/真实中文 IME 在行内粗体或代码处；桌面用户活跃切换前台，未继续抢占焦点。列表 Enter/LIVE-01/撤销 burst/标题 IME 已按上面后台 postToPid 或短时前台 gated 方式验证；其余由 Rust 295 tests/fuzz、28 个 Node 脚本、338 条真 Chrome 断言覆盖；这属于验证缺口，不等于已真机证明。
+- **真机未重跑**：真实中文 IME 在行内粗体/代码/源码模式；真机右键加行/列宽拖动/合并操作。列表 Enter/LIVE-01/撤销 burst/标题 IME/长文 DOM 数量/双长文标签/表格 Enter/拖动重排/全选视觉已用后台 postToPid 或注入探针在真实 Tauri WebView + Rust 验证；其余由 Rust 295 tests/fuzz、28 个 Node 脚本、338 条真 Chrome 断言覆盖；这属于验证缺口，不等于已真机证明。
 - 本轮新增 Rust 与前端集成在真实 Tauri 上只做了启动/大纲/点击标题/IME 真机验证；长文结构编辑 DOM 数量未在真实 WebView 量测（Rust `full` + 前端 `setBlocks` 两侧单测 + mock）。

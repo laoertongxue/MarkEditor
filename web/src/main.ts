@@ -3319,6 +3319,12 @@ function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?
   if (out.full) {
     // 整篇重建：块表整体替换，HTML 由虚拟滚动器按视口重新取
     // （Rust 端不再为 4 万块逐块渲染——那要 5 秒）。
+    // 标签页的 blocks 必须指向新数组：否则切走再切回会用旧块表（块数/起点全部错位），
+    // 下一键按旧 meta 的 u16_start 写进错误位置（真机长文两标签复现）。
+    if (t) {
+      t.blocks = out.meta
+      t.u16 = { from: 0, bias: 0 }
+    }
     if (deferDom) deferredPatch = out
     else v.setBlocks(out.meta)
   } else {

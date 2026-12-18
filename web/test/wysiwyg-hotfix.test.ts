@@ -69,3 +69,10 @@ const listEnter = read('../src/list-enter.ts')
 assert.ok(/\\d\+\[\.\)\]/.test(listEnter), 'ordered list Enter must accept 1) as well as 1.')
 
 console.log('wysiwyg-hotfix ok')
+
+// 回归：整篇重建（out.full）后当前标签的 t.blocks/t.u16 必须换成新数组/归零。
+// 否则切走再切回用旧块表：长文 Enter 后 meta 321 vs 源 322 块，下一键按旧 u16_start 写错位。
+const applyEditFull = between(main, 'const deferDom = proxy.ime.isComposing', '} else {\n    // 块表与索引平移')
+assert.ok(/t\.blocks = out\.meta/.test(applyEditFull) && /t\.u16 = \{ from: 0, bias: 0 \}/.test(applyEditFull), 'full applyEdit must update current tab block table/u16')
+assert.ok(applyEditFull.indexOf('t.blocks = out.meta') < applyEditFull.indexOf('v.setBlocks(out.meta)'), 'update tab table before/with setBlocks')
+console.log('tab-full ok')

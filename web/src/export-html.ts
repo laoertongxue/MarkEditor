@@ -45,6 +45,22 @@ export async function inlineCssAssets(css: string): Promise<string> {
 
 let pageCssPromise: Promise<string> | null = null
 
+/**
+ * 当前根节点上内联设置的排版变量（`applyReading` 写在 `document.documentElement.style`）。
+ * 独立导出文档/打印 iframe 只有样式表里的默认 `:root`，必须把这些变量重新写回去。
+ * 不只收集硬编码的几项：本次实际设置的全部 `--md-*` 都保留（字号/行高/段距/字体/版心等）。
+ */
+export function readingVarsStyle(root: HTMLElement = document.documentElement): string {
+  const out: string[] = []
+  for (let i = 0; i < root.style.length; i++) {
+    const name = root.style[i]
+    if (!name || !name.startsWith('--md-')) continue
+    const value = root.style.getPropertyValue(name).trim()
+    if (value) out.push(`${name}:${value}`)
+  }
+  return out.join(';')
+}
+
 /** 把当前页加载的全部样式表拼成文本并内联同源资产（缓存一次，同页多次导出复用）。 */
 export async function pageStyleText(): Promise<string> {
   if (!pageCssPromise) {
@@ -61,7 +77,10 @@ export async function pageStyleText(): Promise<string> {
     }
     pageCssPromise = inlineCssAssets(collect()).catch(() => collect())
   }
-  return pageCssPromise
+  const base = await pageCssPromise
+  // 每次导出时现取当前根内联排版变量（缓存样式表时不带它们，否则改设置后会导出旧值）。
+  const vars = readingVarsStyle()
+  return vars ? `${base}\n:root{${vars.replace(/<\//g, '<\\/')}}` : base
 }
 
 /** 导出/打印克隆体里的本地图片当前是 blob:（只在 WebView 内有效）：转成 data URL。 */
@@ -80,7 +99,7 @@ export async function inlineStageImages(stage: HTMLElement): Promise<void> {
   )
 }
 
-/** 把打印台克隆成可独立打开的正文 HTML（内联 app CSS；去掉离屏定位与 760 固定宽）。 */
+/** 把打印台克隆成可独立打开的正文 HTML（内联 app CSS；去掉离屏定位，版心跟随 --md-col-w）。 */
 export async function stageDocumentHtml(
   stage: HTMLElement,
   title: string,
@@ -89,9 +108,9 @@ export async function stageDocumentHtml(
 ): Promise<string> {
   const clone = stage.cloneNode(true) as HTMLElement
   clone.style.cssText =
-    'position:static;left:auto;top:auto;width:auto;max-width:760px;margin:0 auto;padding:0;background:#fff;color:#1f2328'
+    'position:static;left:auto;top:auto;width:calc(var(--md-col-w) + 32px);max-width:100%;margin:0 auto;padding:0;background:#fff;color:#1f2328'
   await inlineStageImages(clone)
   const safe = title.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'))
-  const assets = `<style>${await pageStyleText()}</style><style>@page{size:${paper};margin:${margin}} html,body{margin:0;padding:0;background:#fff} #content{position:static!important;transform:none!important;left:auto!important;width:auto!important;height:auto!important} .md-export-stage{position:static!important;left:auto!important;top:auto!important;width:auto!important;max-width:760px;margin:0 auto;padding:0}</style>`
+  const assets = `<style>${await pageStyleText()}</style><style>@page{size:${paper};margin:${margin}} html,body{margin:0;padding:0;background:#fff} #content{position:static!important;transform:none!important;left:auto!important;width:auto!important;height:auto!important} .md-export-stage{position:static!important;left:auto!important;top:auto!important;width:calc(var(--md-col-w) + 32px);max-width:100%;margin:0 auto;padding:0} .md-export-stage .blk{position:static;display:flow-root;padding:0 16px}</style>`
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${safe}</title>${assets}</head><body><div id="content">${clone.outerHTML}</div></body></html>`
 }

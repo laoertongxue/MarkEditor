@@ -25,10 +25,13 @@ async function main() {
   scroller.style.height = '520px'
   scroller.style.width = '900px'
   const N = 120
+  const phrase = '中文内容测试，滚动加载。'
+  const textOf = (i) => `第 ${i + 1} 段：` + phrase.repeat(5 + (i % 5))
   const metas = Array.from({ length: N }, (_, i) => {
     const h2 = i % 9 === 0
     const chars = h2 ? 12 : 60 + ((i * 53) % 330)
-    return { kind: h2 ? KIND.H2 : KIND.PARAGRAPH, lines: 1, chars, u16_start: i * 400, start_line: i * 3 + 1 }
+    // est_chars = 可见文本长度（与 Rust 新字段语义一致）；chars 仍保留任意源码长度，验证估算/校准优先用 est_chars。
+    return { kind: h2 ? KIND.H2 : KIND.PARAGRAPH, lines: 1, chars, est_chars: h2 ? 7 : textOf(i).length, u16_start: i * 400, start_line: i * 3 + 1 }
   })
   let fetches = 0
   let mountedCallbacks = 0
@@ -39,8 +42,7 @@ async function main() {
       const i = from + k
       const m = metas[i]
       if (m.kind === KIND.H2) return `<h2>第 ${i + 1} 节标题</h2>`
-      const text = `第 ${i + 1} 段：` + '中文内容测试，滚动加载。'.repeat(5 + (i % 5))
-      return `<p>${text}</p>`
+      return `<p>${textOf(i)}</p>`
     })
   }
   const v = new Virtualizer(scroller, spacer, content, fetchBlocks, () => { mountedCallbacks++ })

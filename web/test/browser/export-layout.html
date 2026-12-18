@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Export layout & postprocess test</title></head>
+<body>
+<div id="app"><div id="scroller"><div id="spacer"><div id="content"></div></div></div></div>
+<script type="module">
+import '/src/style.css'
+import 'katex/dist/katex.min.css'
+import { makeExportStage } from '/src/exporter.ts'
+import { stageDocumentHtml } from '/src/export-html.ts'
+import { finalizeExportStage } from '/src/render-post.ts'
+
+const results = []
+const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+const frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+const r1 = (n) => Math.round(n * 10) / 10
+const near = (a, b, tol = 1.5) => Math.abs(a - b) <= tol
+
+const srcs = [
+  '# 一级标题',
+  '## 二级标题',
+  '### 三级标题',
+  '正文第一段，用来量 p 的宽度、字号、行高和字体。',
+  '这是 ==高亮== 与 [[双链笔记|双链别名]] 和正常文字。',
+  '[[toc]]',
+  '安全测试：[[<img src=x onerror="window.__xss=1">]] 与 <code>==不改==</code>',
+]
+const htmls = [
+  '<h1 data-src="0:6">一级标题</h1>\n',
+  '<h2 data-src="0:7">二级标题</h2>\n',
+  '<h3 data-src="0:8">三级标题</h3>\n',
+  '<p data-src="0:25">正文第一段，用来量 p 的宽度、字号、行高和字体。</p>\n',
+  '<p data-src="0:30">这是 ==高亮== 与 [[双链笔记|双链别名]] 和正常文字。</p>\n',
+  '<p data-src="0:7">[[toc]]</p>\n',
+  '<p data-src="0:70">安全测试：[[&lt;img src=x onerror="window.__xss=1"&gt;]] 与 <code>==不改==</code></p>\n',
+]
+const toc = [
+  { level: 1, text: '一级标题' },
+  { level: 2, text: '二级标题' },
+  { level: 3, text: '三级标题' },
+]
+const content = document.getElementById('content')
+const scroller = document.getElementById('scroller')
+
+function mountEditor() {
+  for (const el of [...content.querySelectorAll(':scope > .blk')]) el.remove()
+  let y = 0
+  htmls.forEach((h, i) => {
+    const el = document.createElement('div')
+    el.className = 'blk'
+    el.dataset.index = String(i)
+    el.innerHTML = h
+    el.style.top = `${y}px`
+    content.appendChild(el)
+    y += el.offsetHeight // 与 Virtualizer 一样用整数 offsetHeight 累加偏移
+  })
+}
+
+function measure(host) {
+  const blocks = [...host.querySelectorAll(':scope > .blk')]
+  const p = blocks[3].querySelector('p')
+  const ps = getComputedStyle(p)
+  const h1 = blocks[0].querySelector('h1').getBoundingClientRect()
+  const h2 = blocks[1].querySelector('h2').getBoundingClientRect()
+  const h3 = blocks[2].querySelector('h3').getBoundingClientRect()
+  return {
+    pWidth: r1(p.getBoundingClientRect().width),
+    fontSize: ps.fontSize,
+    lineHeight: ps.lineHeight,
+    fontFamily: ps.fontFamily,
+    gapH1H2: r1(h2.top - h1.bottom),
+    gapH2H3: r1(h3.top - h2.bottom),
+  }
+}
+
+function checkPost(name, host, opts = {}) {
+  const mark = host.querySelector('mark')
+  const wiki = host.querySelector('a.md-wikilink')
+  const nav = host.querySelector('nav.toc-live')
+  const text = host.textContent || ''
+  ok(`${name}: ==高亮== → <mark>`, !!mark && mark.textContent === '高亮', mark ? `text=${mark.textContent} bg=${getComputedStyle(mark).backgroundColor}` : 'no mark')
+  if (opts.src) ok(`${name}: mark keeps data-src`, /^\d+:\d+$/.test(mark?.getAttribute('data-src') || ''), mark?.getAttribute('data-src'))
+  ok(`${name}: mark styled (not transparent)`, !!mark && !['transparent', 'rgba(0, 0, 0, 0)'].includes(getComputedStyle(mark).backgroundColor), mark ? getComputedStyle(mark).backgroundColor : '')
+  ok(`${name}: [[双链笔记|别名]] → a.md-wikilink (alias text)`, !!wiki && wiki.textContent === '双链别名' && wiki.dataset.wiki === '双链笔记', wiki ? `${wiki.textContent}|${wiki.dataset.wiki}` : 'no link')
+  ok(`${name}: toc nav generated`, !!nav && nav.querySelectorAll('p').length === 3 && /目录/.test(nav.textContent || ''), nav ? nav.textContent : 'no nav')
+  ok(`${name}: no literal ==高亮== / [[双链笔记 / [[toc]]`, !text.includes('==高亮==') && !text.includes('[[双链笔记') && !text.includes('[[toc]]'), text.slice(0, 120))
+  ok(`${name}: code ==不改== untouched`, !host.querySelector('code mark') && !!host.querySelector('code') && host.querySelector('code').textContent.includes('==不改=='))
+  ok(`${name}: wikilink text is safely escaped (no <img> injected)`, !host.querySelector('a.md-wikilink img') && window.__xss === undefined)
+}
+
+async function withIframe(html, fn) {
+  const ifr = document.createElement('iframe')
+  ifr.style.cssText = 'position:absolute;left:0;top:0;width:1000px;height:1400px;border:0;visibility:hidden'
+  document.body.appendChild(ifr)
+  const loaded = new Promise((resolve) => {
+    ifr.onload = resolve
+    setTimeout(resolve, 3000)
+  })
+  ifr.srcdoc = html
+  await loaded
+  await wait(300)
+  try {
+    return await fn(ifr.contentDocument, ifr.contentWindow)
+  } finally {
+    ifr.remove()
+  }
+}
+
+async function scenario(label, vars, expect) {
+  const root = document.documentElement
+  root.removeAttribute('style')
+  for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v)
+  mountEditor()
+  await frame()
+  const editor = measure(content)
+  ok(`${label}: editor p width = colW`, near(editor.pWidth, expect.colW, 1), `${editor.pWidth} vs ${expect.colW}`)
+  ok(`${label}: editor font/size/line-height/family`, editor.fontSize === expect.fontSize && editor.lineHeight === expect.lineHeight && (!expect.fontIncludes || editor.fontFamily.includes(expect.fontIncludes)), JSON.stringify(editor))
+
+  // --- PNG 舞台（makeExportStage → finalizeExportStage → 测宽/间距/后处理）---
+  const png = makeExportStage(htmls)
+  content.appendChild(png)
+  await wait(60)
+  const pngRaw = png.innerHTML
+  ok(`${label}: raw PNG stage still has literal ==高亮== before finalize`, pngRaw.includes('==高亮=='), '')
+  finalizeExportStage(png, { sources: srcs, toc })
+  await frame()
+  const pngM = measure(png)
+  ok(`${label}: PNG stage p width = colW`, near(pngM.pWidth, expect.colW, 1), `${pngM.pWidth} vs ${expect.colW}`)
+  ok(`${label}: PNG stage font/size/line-height/family`, pngM.fontSize === expect.fontSize && pngM.lineHeight === expect.lineHeight && (!expect.fontIncludes || pngM.fontFamily.includes(expect.fontIncludes)), JSON.stringify(pngM))
+  ok(`${label}: PNG stage h1→h2 gap matches editor`, near(pngM.gapH1H2, editor.gapH1H2, 1.5), `png=${pngM.gapH1H2} editor=${editor.gapH1H2}`)
+  ok(`${label}: PNG stage h2→h3 gap matches editor`, near(pngM.gapH2H3, editor.gapH2H3, 1.5), `png=${pngM.gapH2H3} editor=${editor.gapH2H3}`)
+  ok(`${label}: PNG stage gaps in expected range (h1→h2≈50, h2→h3≈34)`, near(pngM.gapH1H2, 50, 1.5) && near(pngM.gapH2H3, 34, 1.5), `${pngM.gapH1H2}/${pngM.gapH2H3}`)
+  checkPost(`${label} PNG`, png, { src: true })
+  png.remove()
+
+  // --- 打印/PDF 舞台（#print-root + data-printing，与 preparePrintStage 同构）---
+  const print = makeExportStage(htmls)
+  print.id = 'print-root'
+  print.style.cssText = 'position:absolute;left:-30000px;top:0;width:min(calc(var(--md-col-w) + 32px),100%);padding:0;margin:0;background:var(--paper,#fff);color:var(--ink,#1f2328)'
+  finalizeExportStage(print, { sources: srcs, toc })
+  content.appendChild(print)
+  root.dataset.printing = '1'
+  await frame()
+  const printM = measure(print)
+  ok(`${label}: print stage p width = colW`, near(printM.pWidth, expect.colW, 1), `${printM.pWidth} vs ${expect.colW}`)
+  ok(`${label}: print stage font/size/line-height/family`, printM.fontSize === expect.fontSize && printM.lineHeight === expect.lineHeight && (!expect.fontIncludes || printM.fontFamily.includes(expect.fontIncludes)), JSON.stringify(printM))
+  ok(`${label}: print stage h1→h2 gap matches editor`, near(printM.gapH1H2, editor.gapH1H2, 1.5), `print=${printM.gapH1H2} editor=${editor.gapH1H2}`)
+  ok(`${label}: print stage h2→h3 gap matches editor`, near(printM.gapH2H3, editor.gapH2H3, 1.5), `print=${printM.gapH2H3} editor=${editor.gapH2H3}`)
+  checkPost(`${label} print`, print, { src: true })
+  delete root.dataset.printing
+  print.remove()
+
+  // --- 导出 HTML（独立文件字符串 + iframe reload）---
+  const stage = makeExportStage(htmls)
+  stage.id = 'print-root'
+  stage.style.cssText = 'position:absolute;left:-30000px;top:0;width:min(calc(var(--md-col-w) + 32px),100%);padding:0;margin:0;background:var(--paper,#fff);color:var(--ink,#1f2328)'
+  const head = document.createElement('header')
+  head.className = 'pdf-head'
+  head.textContent = '导出布局'
+  stage.prepend(head)
+  finalizeExportStage(stage, { sources: srcs, toc })
+  content.appendChild(stage)
+  await frame()
+  const html = await stageDocumentHtml(stage, '导出布局', 'A4', '16mm')
+  stage.remove()
+
+  ok(`${label}: exported HTML has <mark>/md-wikilink/toc-live`, html.includes('<mark') && html.includes('md-wikilink') && html.includes('toc-live'))
+  ok(`${label}: exported HTML has no literal ==高亮==/[[双链笔记/[[toc]]`, !html.includes('==高亮==') && !html.includes('[[双链笔记') && !html.includes('[[toc]]'))
+  ok(`${label}: exported HTML embeds root inline typography vars`, expect.varChecks.every((s) => html.includes(s)), expect.varChecks.join(' | '))
+  ok(`${label}: exported HTML has no old 760px stage width`, !/max-width:760px/.test(html) && !/width:760px/.test(html))
+  ok(`${label}: exported CSS keeps flow-root + col-w width`, /display:\s*flow-root/.test(html) && /calc\(var\(--md-col-w\) \+ 32px\)/.test(html))
+  ok(`${label}: exported HTML has @page A4/16mm`, html.includes('@page{size:A4;margin:16mm}'))
+  ok(`${label}: exported HTML has no script`, !/<script\b/i.test(html))
+
+  await withIframe(html, async (idoc, iwin) => {
+    const iStage = idoc.querySelector('.md-export-stage')
+    ok(`${label}: iframe reload found .md-export-stage`, !!iStage)
+    if (!iStage) return
+    const im = measure(iStage)
+    ok(`${label}: iframe reload p width = colW`, near(im.pWidth, expect.colW, 1), `${im.pWidth} vs ${expect.colW}`)
+    ok(`${label}: iframe reload font/size/line-height/family`, im.fontSize === expect.fontSize && im.lineHeight === expect.lineHeight && (!expect.fontIncludes || im.fontFamily.includes(expect.fontIncludes)), JSON.stringify(im))
+    ok(`${label}: iframe reload h1→h2 gap matches editor`, near(im.gapH1H2, editor.gapH1H2, 1.5), `iframe=${im.gapH1H2} editor=${editor.gapH1H2}`)
+    ok(`${label}: iframe reload h2→h3 gap matches editor`, near(im.gapH2H3, editor.gapH2H3, 1.5), `iframe=${im.gapH2H3} editor=${editor.gapH2H3}`)
+    checkPost(`${label} iframe`, iStage, { src: true })
+    const a = iStage.querySelector('a.md-wikilink')
+    ok(`${label}: iframe wikilink is clickable anchor with href`, !!a && a.tagName === 'A' && a.hasAttribute('href'), a ? `${a.getAttribute('href')}` : '')
+  })
+}
+
+async function selectAllCss() {
+  // UX-08 静态 DOM + 真 CSS 计算值：与 main.ts 的 syncWholeSelection 加在同一层级结构上。
+  const root = document.documentElement
+  root.removeAttribute('style')
+  for (const el of [...content.querySelectorAll(':scope > *')]) el.remove()
+  content.classList.remove('whole-selected', 'focus-mode')
+  const blks = [0, 1, 2].map((i) => {
+    const el = document.createElement('div')
+    el.className = 'blk' + (i === 0 ? ' focus' : '')
+    el.dataset.index = String(i)
+    el.style.top = `${i * 120}px`
+    el.innerHTML = '<p>整篇选中的块 ' + i + '</p>'
+    content.appendChild(el)
+    return el
+  })
+  const ov = document.createElement('div')
+  ov.id = 'overlay'
+  const caret = document.createElement('div')
+  caret.className = 'md-caret'
+  ov.appendChild(caret)
+  const band = document.createElement('div')
+  band.className = 'md-sel whole-sel'
+  band.style.cssText = 'left:0px;top:0px;width:776px;height:340px'
+  ov.appendChild(band)
+  content.appendChild(ov)
+  await frame()
+
+  content.classList.add('focus-mode')
+  await frame()
+  ok('select-all CSS: focus mode dims non-focus blocks without whole-selected', getComputedStyle(blks[1]).opacity === '0.3', getComputedStyle(blks[1]).opacity)
+  content.classList.add('whole-selected')
+  await frame()
+  ok('select-all CSS: whole-selected keeps every block fully opaque in focus mode', getComputedStyle(blks[1]).opacity === '1' && getComputedStyle(blks[2]).opacity === '1', `${getComputedStyle(blks[1]).opacity}/${getComputedStyle(blks[2]).opacity}`)
+  ok('select-all CSS: old caret hidden while whole-selected', getComputedStyle(caret).display === 'none', getComputedStyle(caret).display)
+  const bs = getComputedStyle(band)
+  ok('select-all CSS: whole-sel band has visible non-transparent fill', !['transparent', 'rgba(0, 0, 0, 0)'].includes(bs.backgroundColor), bs.backgroundColor)
+  ok('select-all CSS: whole-sel band has visible outline', bs.boxShadow !== 'none' && bs.boxShadow.includes('inset'), bs.boxShadow)
+  ok('select-all CSS: whole-sel band does not intercept clicks', bs.pointerEvents === 'none', bs.pointerEvents)
+  content.classList.remove('whole-selected')
+  await frame()
+  ok('select-all CSS: removing class restores focus dim + caret', getComputedStyle(blks[1]).opacity === '0.3' && getComputedStyle(caret).display !== 'none', `${getComputedStyle(blks[1]).opacity}/${getComputedStyle(caret).display}`)
+  content.classList.remove('focus-mode')
+  for (const el of [...content.querySelectorAll(':scope > *')]) el.remove()
+}
+
+async function main() {
+  // 默认排版（根内联无变量 → 样式表默认 16.5/29.7/18/744）
+  await scenario('default', {}, {
+    colW: 744,
+    fontSize: '16.5px',
+    lineHeight: '29.7px',
+    varChecks: [],
+  })
+  // 自定义阅读排版：24px / 行高 52.8 / 段距 32 / 版心 680 / Georgia
+  await scenario('custom24', {
+    '--md-font-size': '24px',
+    '--md-line-h': '52.8px',
+    '--md-gap': '32px',
+    '--md-col-w': '680px',
+    '--md-body-font': 'Georgia, serif',
+  }, {
+    colW: 680,
+    fontSize: '24px',
+    lineHeight: '52.8px',
+    fontIncludes: 'Georgia',
+    varChecks: ['--md-font-size:24px', '--md-line-h:52.8px', '--md-gap:32px', '--md-col-w:680px', '--md-body-font:Georgia, serif'],
+  })
+  // 真实 applyReading 写的是 calc(var(--md-font-size) * 2.2)，原样保留进 :root 后也应算出同一行高
+  await scenario('customCalc', {
+    '--md-font-size': '24px',
+    '--md-line-h': 'calc(var(--md-font-size) * 2.2)',
+    '--md-gap': '32px',
+    '--md-col-w': '680px',
+    '--md-body-font': 'Georgia, serif',
+  }, {
+    colW: 680,
+    fontSize: '24px',
+    lineHeight: '52.8px',
+    fontIncludes: 'Georgia',
+    varChecks: ['--md-line-h:calc(var(--md-font-size) * 2.2)', '--md-col-w:680px', '--md-body-font:Georgia, serif'],
+  })
+  await selectAllCss()
+}
+
+main().then(async () => {
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'export-layout', results }) })
+}).catch(async (e) => {
+  results.push({ name: 'harness exception', ok: false, detail: String(e && e.stack || e) })
+  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'export-layout', results }) })
+})
+</script>
+</body>
+</html>

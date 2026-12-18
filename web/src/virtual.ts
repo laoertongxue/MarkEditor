@@ -38,6 +38,17 @@ export type BlockMeta = {
   u16_start: number
   /** 块起始行号（1-based，Rust 侧算好；上下文栏显示“第 N 行”用）。 */
   start_line: number
+  /**
+   * 以下为 Rust 侧新增的估算字段（旧后端没有时全部可选，公式回退到 chars/lines）：
+   * - est_chars：可见文本字符纯计数（中文/英文/数字各 1，URL/标记/图片 alt 不计；Table 为最大单元格可见字符数）。
+   * - list_items / list_depth：列表项数与最大嵌套深度。
+   * - table_cols / max_cell_chars：表格列数与最大单元格可见字符数。
+   */
+  est_chars?: number
+  list_items?: number
+  list_depth?: number
+  table_cols?: number
+  max_cell_chars?: number
 }
 
 /**
@@ -90,13 +101,8 @@ export function readU16(blocks: BlockMeta[], adj: U16Adjust, i: number): BlockMe
   const m = blocks[i]
   if (!m) return
   if (adj.bias !== 0 && i >= adj.from) {
-    return {
-      kind: m.kind,
-      lines: m.lines,
-      chars: m.chars,
-      u16_start: m.u16_start + adj.bias,
-      start_line: m.start_line,
-    }
+    // 展开复制：Rust 新加的估算字段（est_chars/list_items/...）在 U16 平移后不能丢。
+    return { ...m, u16_start: m.u16_start + adj.bias }
   }
   return m
 }
@@ -145,6 +151,10 @@ export type EstimateMetrics = {
   gap: number
   /** 代码块行高（--md-code-line-h 的真实 px） */
   codeLineH: number
+  /** 正文字号 px（表格/警告框等固定字号块估算列宽用；缺省 16.5）。 */
+  fontSize?: number
+  /** 版心宽 px（--md-col-w 的真实 px；缺省 744）。 */
+  colW?: number
 }
 
 export const DEFAULT_METRICS: EstimateMetrics = {
@@ -165,7 +175,13 @@ export function estimateHeight(
   m: EstimateMetrics = DEFAULT_METRICS,
   first = false,
 ): number {
-  const visual = Math.max(b.lines, Math.ceil(b.chars / Math.max(1, charsPerLine)), 1)
+  const cpl = Math.max(1, charsPerLine)
+  // 可见字符估算：长 URL / 标记 / 图片 alt 不再按原始源码长度放大折行。旧后端没有该字段时回退 chars。
+  const est = Math.max(0, b.est_chars ?? b.chars)
+  const visual = Math.max(1, Math.ceil(est / cpl))
+  // 引用/警告框：源码行数比折行数多出的部分按「空行分段」估（每个额外段落至少占一行）。
+  // shortcut: 只按行数差估段落数，没有段落计数字段；极端硬换行的短行引用会略高估。
+  const paraBreaks = Math.max(0, b.lines - visual - 1)
   switch (b.kind) {
     case KIND.H1:
       return first ? 40 * 1.28 + 4 + 24 : 34 * 1.3 + 22 + 2
@@ -178,17 +194,41 @@ export function estimateHeight(
     case KIND.CODE:
       return b.lines * m.codeLineH + 30 + 22
     case KIND.HTML:
-      return visual * m.lineH + m.gap
-    case KIND.LIST:
-      return visual * m.lineH + m.gap
+      // 原始 HTML 块不走 `#content p` 的字号/行高：继承 body 15px/1.5 ≈ 22.5px 行高，也没有段距 margin。
+      // shortcut: 内联 style 固定高度 / 内嵌图片无法从 meta 推断（无 HTML 高度字段），只按可见字符折行估。
+      return visual * 22.5
+    case KIND.LIST: {
+      const items = Math.max(1, b.list_items ?? b.lines)
+      const depth = Math.max(1, b.list_depth ?? 1)
+      const lines = Math.max(items, visual)
+      // li margin:2px 0（顶 2 + 项间 2）；嵌套 ul 的 margin-bottom(=gap) 冒泡到父项之间，约多一个 gap-2。
+      // shortcut: 用最大嵌套深度判断是否有多层，嵌套在最后一项时 margin 会与根部折叠，可能高估一个 gap-2。
+      const nested = depth > 1 ? Math.max(0, m.gap - 2) : 0
+      return lines * m.lineH + items * 2 + m.gap + nested
+    }
     case KIND.QUOTE:
-      return visual * 28.8 + 4 + 22 // 引用固定 16px × 1.8
+      // blockquote 固定 padding 2/2 + margin-bottom 22；内部 p 用正文字号/行高 + 段距。
+      return (visual + paraBreaks) * m.lineH + (1 + paraBreaks) * m.gap + 4 + 22
     case KIND.RULE:
       return 1 + 34
-    case KIND.TABLE:
-      return Math.max(1, b.lines - 1) * 40 + 22
-    case KIND.ALERT:
-      return visual * (14.5 * 1.7) + 26 + 22 // 警告框固定 14.5px × 1.7 + padding/margin
+    case KIND.TABLE: {
+      // 表格固定 14.5px/1.7，单元格 padding 7+7、行底 1px 边；按列宽估单元格折行（默认每列 ≈ 版心/列数）。
+      const cols = Math.max(1, b.table_cols ?? 2)
+      const maxCell = Math.max(1, b.max_cell_chars ?? est)
+      const colW = m.colW ?? 744
+      const cellCpl = Math.max(4, (colW / cols - (28 * (cols - 1)) / cols) / 14.5)
+      const cellLines = Math.max(1, Math.ceil(maxCell / cellCpl))
+      // 源码行 = 表头 + 分隔行 + 数据行；表头按 1 行估，数据行按最长单元格折行。
+      const bodyRows = Math.max(0, b.lines - 2)
+      const headerH = 14.5 * 1.7 + 14 + 1
+      return headerH + bodyRows * (cellLines * 14.5 * 1.7 + 14 + 1) + 22
+    }
+    case KIND.ALERT: {
+      // 警告框固定 14.5px：padding 11+11 + margin 22 + 标题行 14.5×1.6 + 标题 margin 4（被 p margin:0 覆盖，实际无）；
+      // 正文每行 14.5×1.7；多段 p 无段距（margin:0），只加视觉行。
+      const bodyLines = visual + paraBreaks
+      return bodyLines * (14.5 * 1.7) + 22 + 23.2 + 22
+    }
     default:
       return visual * m.lineH + m.gap
   }
@@ -295,18 +335,20 @@ export class Virtualizer {
     const fs = parseFloat(root.getPropertyValue('--md-font-size')) || 16
     const gap = parseFloat(root.getPropertyValue('--md-gap')) || 18
     const probe = document.createElement('span')
-    probe.textContent = '中文abc，测试'
+    // 用中文样本文案：本应用正文以中文为主；旧的混排样例把 cpl 估到 53.9（纯中文实际约 45），
+    // 会让 est_chars 折行系统性少算一行。换正文字体（--md-body-font）后同样要跟着量。
+    probe.textContent = '中文字符测试样本中文排版'
     probe.style.cssText =
       'position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;' +
-      'font-family:var(--md-font);font-size:var(--md-font-size);line-height:var(--md-line-h)'
+      'font-family:var(--md-body-font, var(--md-font));font-size:var(--md-font-size);line-height:var(--md-line-h)'
     document.body.appendChild(probe)
     const sample = probe.textContent ?? ''
     const cs = getComputedStyle(probe)
     const lineH = parseFloat(cs.lineHeight) || fs * 1.8
     const w = probe.getBoundingClientRect().width / Math.max(1, sample.length)
     probe.remove()
-    this.metrics = { lineH, gap, codeLineH: 13.5 * 1.72 }
     const colW = this.content.clientWidth - 32
+    this.metrics = { lineH, gap, codeLineH: 13.5 * 1.72, fontSize: fs, colW }
     if (w > 0 && colW > 0) this.charsPerLine = Math.max(8, colW / w)
   }
 
@@ -538,7 +580,8 @@ export class Virtualizer {
     const samples: { chars: number; h: number }[] = []
     for (const m of measured) {
       const meta = this.meta[m.i]
-      if (meta && meta.kind === KIND.PARAGRAPH) samples.push({ chars: meta.chars, h: m.h })
+      // 用可见字符数反推：长 URL / 标记不再把 cpl 抬高。
+      if (meta && meta.kind === KIND.PARAGRAPH) samples.push({ chars: meta.est_chars ?? meta.chars, h: m.h })
     }
     const cpl = deriveCharsPerLine(samples, this.metrics, this.charsPerLine)
     // 样本不够/偏差很小也记一次，避免每次滚动都重试。
@@ -590,7 +633,7 @@ export class Virtualizer {
       const meta = this.meta[j]
       if (!meta) continue
       out.push(
-        `#${j} k${meta.kind} l${meta.lines} c${meta.chars} 估${estimateHeight(meta, this.charsPerLine, this.metrics, j === 0)} 实${el.offsetHeight}`,
+        `#${j} k${meta.kind} l${meta.lines} c${meta.chars}${meta.est_chars !== undefined ? ` e${meta.est_chars}` : ''} 估${estimateHeight(meta, this.charsPerLine, this.metrics, j === 0)} 实${el.offsetHeight}`,
       )
     }
     return out

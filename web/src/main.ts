@@ -60,6 +60,7 @@ import {
   withImageWidth,
 } from './markup-edit'
 import { foldEqIn } from './eq-fold'
+import { enhanceWikilinks, finalizeExportStage } from './render-post'
 import { planBlockMove } from './block-move'
 import { englishMisses, zhMisses } from './spell'
 
@@ -1243,6 +1244,9 @@ async function gotoTab(id: string): Promise<void> {
     const src = await sourceOf(target.activeBlock)
     if (src !== null) await activateBlock(target.activeBlock, src, target.caretRaw)
   }
+  // 切回一个全选态的标签：重新画全选带并藏掉光标。
+  applyFocusMark()
+  drawCaret()
 }
 
 /** 关掉标签页。脏的先问保存 / 不保存 / 取消。 */
@@ -1643,6 +1647,7 @@ function relayoutSoon(wait = 30): void {
     v?.relayout()
     v?.remeasure()
     v?.update()
+    if (wholeDoc) updateWholeBand()
   }, wait)
 }
 
@@ -2779,6 +2784,7 @@ function wireInput() {
     else if (zenMode) toggleZenMode(false)
     else if (outlinePanel.visible) setOutline(false)
     else if (fullscreen) void toggleFullscreen()
+    else if (wholeDoc) void exitWholeSelection()
   })
 
   // F5 演示、F8 专注、F9 打字机、F11 全屏。
@@ -3403,6 +3409,8 @@ let dragRaw = 0
 
 function clearSpanPaint() {
   clearSpanMarks(overlay)
+  // 全选带也是 .md-sel；普通选区清理不能把它顺手删掉（仍处于 wholeDoc 时补回来）。
+  if (wholeDoc) syncWholeSelection()
 }
 
 function clearSpan() {
@@ -3428,6 +3436,62 @@ function paintBand(top: number, height: number): void {
   wireSelDrag(mark)
   overlay.appendChild(mark)
 }
+
+/** 全选选区带：整篇只画一层，随滚动贴住视口（不依赖已挂载块数）。 */
+function wholeSelectionBand(): HTMLElement | null {
+  return overlay.querySelector<HTMLElement>(':scope > .whole-sel')
+}
+
+function updateWholeBand(): void {
+  const band = wholeSelectionBand()
+  if (!band) return
+  const n = v?.metaCount() ?? 0
+  let total = 0
+  if (n > 0) {
+    const last = v.blockFrame(n - 1)
+    if (last) total = last.top + last.height
+  }
+  const st = scroller.scrollTop
+  const top = Math.min(st, total)
+  const h = Math.max(0, Math.min(st + scroller.clientHeight, total) - top)
+  band.style.left = '0px'
+  band.style.top = `${top}px`
+  band.style.width = `${Math.max(content.clientWidth, 1)}px`
+  band.style.height = `${h}px`
+  band.hidden = h < 1
+}
+
+/** 按 wholeDoc 状态同步全选视觉（#content.whole-selected / 选区带 / 专注模式不压暗）。 */
+function syncWholeSelection(): void {
+  const on = wholeDoc && (v?.metaCount() ?? 0) > 0
+  if (content.classList.contains('whole-selected') !== on) {
+    content.classList.toggle('whole-selected', on)
+    scroller.classList.toggle('whole-selected', on)
+  }
+  const band = wholeSelectionBand()
+  if (!on) {
+    band?.remove()
+    return
+  }
+  if (!band) {
+    const el = document.createElement('div')
+    el.className = 'md-sel whole-sel'
+    el.setAttribute('aria-hidden', 'true')
+    overlay.appendChild(el)
+  }
+  updateWholeBand()
+}
+
+scroller.addEventListener(
+  'scroll',
+  () => {
+    if (wholeDoc) updateWholeBand()
+  },
+  { passive: true },
+)
+window.addEventListener('resize', () => {
+  if (wholeDoc) updateWholeBand()
+})
 
 function paintGlyphs(el: HTMLElement, src: string, s: number, e: number, host: DOMRect): number {
   let n = 0
@@ -3715,6 +3779,22 @@ function tryBlockMerge(dir: -1 | 1): boolean {
 function onKey(e: KeyboardEvent): boolean {
   lastKeyDown = performance.now()
   const mod = e.ctrlKey || e.metaKey
+  if (!mod && !e.altKey && e.key === 'Escape' && wholeDoc) {
+    e.preventDefault()
+    void exitWholeSelection()
+    return true
+  }
+  // 全选态按方向键：直接收起整篇选区，把光标落到文首/文末并显示常规光标。
+  if (
+    wholeDoc &&
+    !mod &&
+    !e.altKey &&
+    (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown')
+  ) {
+    e.preventDefault()
+    void exitWholeSelection(e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? 'start' : 'end')
+    return true
+  }
   if (mod && !e.altKey && e.key.toLowerCase() === 'c') {
     if (e.shiftKey) void copyMarkdown()
     else void copyRendered()
@@ -4211,6 +4291,7 @@ async function loadSourcePane(): Promise<void> {
     t.whole = false
   }
   wholeDoc = false
+  syncWholeSelection()
   srcMode.value = srcNorm
 }
 
@@ -5060,42 +5141,41 @@ async function doExport(kind: 'html' | 'pdf' | 'png' | 'docx') {
  * 让 WebView2 的 PrintToPdf 直接写盘（不弹系统打印框）。路径由 Rust 决定：
  * 文档同目录同名 `.pdf`；未保存文档放「文档/墨/未命名-时间戳.pdf」。
  */
+/** 导出舞台逐块源码：一次取全文，按块 u16 偏移切；==高亮== 的 data-src 靠它保留。 */
+async function exportBlockSources(count: number): Promise<(string | null)[]> {
+  const text = await invoke<string>('get_document_text', { tab: tid() }).catch(() => '')
+  const out: (string | null)[] = []
+  for (let i = 0; i < count; i++) {
+    const m = v.metaAt(i)
+    if (!m || !text) {
+      out.push(null)
+      continue
+    }
+    const next = i + 1 < count ? v.metaAt(i + 1) : undefined
+    out.push(text.slice(m.u16_start, next?.u16_start ?? text.length))
+  }
+  return out
+}
+
 async function preparePrintStage(): Promise<{ stage: HTMLElement; cleanup: () => void }> {
   const htmls = await invoke<string[]>('get_blocks_html', {
     tab: tid(),
     from: 0,
     count: v.metaCount(),
   })
+  const sources = await exportBlockSources(htmls.length)
   const stage = makeExportStage(htmls)
   stage.id = 'print-root'
   stage.style.cssText =
-    'position:absolute;left:-30000px;top:0;width:760px;padding:0;margin:0;background:var(--paper,#fff);color:var(--ink,#1f2328)'
+    'position:absolute;left:-30000px;top:0;width:min(calc(var(--md-col-w) + 32px),100%);padding:0;margin:0;background:var(--paper,#fff);color:var(--ink,#1f2328)'
   const title = (docPath || '未命名').split(/[\\/]/).pop()?.replace(/\.md$/i, '') || '未命名'
   const head = document.createElement('header')
   head.className = 'pdf-head'
   head.textContent = title
   stage.prepend(head)
   const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() }).catch(() => [] as OutlineItem[])
-  stage.querySelectorAll<HTMLElement>('.blk').forEach((el) => {
-    if ((el.textContent || '').trim() !== '[[toc]]') return
-    const nav = document.createElement('nav')
-    const strong = document.createElement('strong')
-    strong.textContent = '目录'
-    nav.appendChild(strong)
-    for (const o of items) {
-      if (o.text.trim() === '目录') continue
-      const p = document.createElement('p')
-      p.style.paddingLeft = `${(o.level - 1) * 12}px`
-      p.textContent = o.text
-      nav.appendChild(p)
-    }
-    if (nav.childElementCount === 1) {
-      const p = document.createElement('p')
-      p.textContent = '这篇还没有标题。'
-      nav.appendChild(p)
-    }
-    el.replaceChildren(nav)
-  })
+  // 与编辑器/PNG 同一套后处理：==高亮== → <mark>、[[双链]] → 可读安全链接、[[toc]] → 目录 nav。
+  finalizeExportStage(stage, { sources, toc: items })
   content.appendChild(stage)
   document.documentElement.dataset.printing = '1'
   const cleanup = () => {
@@ -5190,7 +5270,11 @@ async function exportDocumentPngPages(): Promise<Uint8Array[]> {
     from: 0,
     count: v.metaCount(),
   })
+  const sources = await exportBlockSources(htmls.length)
+  const items = await invoke<OutlineItem[]>('outline_document', { tab: tid() }).catch(() => [] as OutlineItem[])
   const stage = makeExportStage(htmls)
+  // PNG 之前漏了后处理：补上与 HTML/打印相同的 mark/双链/[[toc]]。
+  finalizeExportStage(stage, { sources, toc: items })
   content.appendChild(stage)
   try {
     await renderMath(stage)
@@ -5759,7 +5843,29 @@ async function selectAll() {
   proxy.setValue(activeNorm, activeNorm.length)
   proxy.ta.setSelectionRange(0, activeNorm.length)
   applyFocusMark()
+  // 旧光标停在全选前的位置会继续闪：wholeDoc 分支会把它隐藏。
+  drawCaret()
   renderStats('已选中全文（直接输入将替换整个文档）')
+}
+
+/** Esc/方向键退出全选：恢复常规块编辑，同时清掉全选带/专注压暗（整篇内容/撤销栈不动）。 */
+async function exitWholeSelection(edge: 'viewport' | 'start' | 'end' = 'viewport'): Promise<void> {
+  if (!wholeDoc) return
+  wholeDoc = false
+  const t = cur()
+  if (t) t.whole = false
+  clearSpan()
+  applyFocusMark()
+  drawCaret()
+  const n = v?.metaCount() ?? 0
+  if (n === 0) {
+    beginEmptyEdit()
+    return
+  }
+  const idx = edge === 'start' ? 0 : edge === 'end' ? n - 1 : Math.max(0, Math.min(n - 1, v.viewportBlock()))
+  const src = await sourceOf(idx)
+  if (src != null) await activateBlock(idx, src, edge === 'end' ? src.length : 0)
+  else beginEmptyEdit()
 }
 
 /** 写剪贴板：剪贴板 API 在窗口失焦 / 没授权时会失败 → 退回老办法。 */
@@ -5831,6 +5937,7 @@ function applyFocusMark(): void {
   const root = document.getElementById('content')
   if (!root) return
   root.classList.toggle('focus-mode', focusMode)
+  syncWholeSelection()
   if (ui.statusFocus && focusChipOn !== focusMode) {
     ui.statusFocus.classList.toggle('on', focusMode)
     ui.statusFocus.textContent = '专注'
@@ -7970,49 +8077,6 @@ function assetImage(src: string): boolean {
  * 缓存 URL 的话重新挂载就会拿到一个已失效的地址（图片变裂图）。
  */
 const imgBytes = new Map<string, Uint8Array<ArrayBuffer>>()
-
-/** 把渲染结果里的 `[[标题]]` 文本换成可点双链。跳过 code/pre。 */
-function enhanceWikilinks(el: HTMLElement): void {
-  const skip = new Set(['CODE', 'PRE', 'A', 'SCRIPT', 'STYLE'])
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
-  const nodes: Text[] = []
-  let node: Node | null
-  while ((node = walker.nextNode())) {
-    const text = node as Text
-    const parent = text.parentElement
-    if (!parent || skip.has(parent.tagName) || parent.closest('code, pre, a')) continue
-    if (!/\[\[[^\]]+\]\]/.test(text.nodeValue ?? '')) continue
-    nodes.push(text)
-  }
-  const re = /\[\[([^\]|#\n]+?)(?:\|([^\]]+))?\]\]/g
-  for (const text of nodes) {
-    const parent = text.parentNode
-    if (!parent || !text.isConnected) continue
-    const value = text.nodeValue ?? ''
-    const frag = document.createDocumentFragment()
-    let last = 0
-    re.lastIndex = 0
-    let m: RegExpExecArray | null
-    let hit = false
-    while ((m = re.exec(value))) {
-      const title = m[1]!.trim()
-      if (!title) continue
-      hit = true
-      if (m.index > last) frag.appendChild(document.createTextNode(value.slice(last, m.index)))
-      const a = document.createElement('a')
-      a.className = 'md-wikilink'
-      a.href = '#'
-      a.dataset.wiki = title
-      a.textContent = (m[2] || title).trim()
-      a.title = `打开「${title}」`
-      frag.appendChild(a)
-      last = m.index + m[0].length
-    }
-    if (!hit) continue
-    if (last < value.length) frag.appendChild(document.createTextNode(value.slice(last)))
-    parent.replaceChild(frag, text)
-  }
-}
 
 async function openWikilink(title: string): Promise<void> {
   const q = title.trim()

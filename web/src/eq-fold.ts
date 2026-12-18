@@ -37,13 +37,12 @@ export function foldEqIn(root: HTMLElement, src: string): void {
         continue
       }
       const at = src.indexOf(p.full, from)
-      if (at < 0) {
-        frag.append(document.createTextNode(p.full))
-        continue
-      }
-      from = at + p.full.length
       const mark = document.createElement('mark')
-      mark.setAttribute('data-src', `${at}:${at + p.full.length}`)
+      // 导出舞台不一定有逐块源码：找不到偏移时仍收起 `==`，只是不带 data-src（编辑态/取到源码时照旧带）。
+      if (at >= 0) {
+        from = at + p.full.length
+        mark.setAttribute('data-src', `${at}:${at + p.full.length}`)
+      }
       mark.textContent = p.inner
       frag.append(mark)
       placed = true

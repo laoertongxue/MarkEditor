@@ -103,6 +103,13 @@ try {
     if (!r.ok) failed++
     console.log(`${r.ok ? 'ok' : 'FAIL'}  export  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
   }
+  // 2b) 导出排版变量/版心/间距 + 高亮/双链/目录后处理 + 全选 CSS（UX-05/06/08）
+  const el = await runPage('export-layout.html', [], 120000)
+  results.pages['export-layout'] = el.results
+  for (const r of el.results) {
+    if (!r.ok) failed++
+    console.log(`${r.ok ? 'ok' : 'FAIL'}  layout  ${r.name}${r.detail && !r.ok ? ' — ' + r.detail : ''}`)
+  }
   if (!ex.html) throw new Error('no exported html returned')
   const htmlPath = path.join(outDir, 'export.html')
   writeFileSync(htmlPath, ex.html)

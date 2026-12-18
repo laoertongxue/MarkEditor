@@ -11,6 +11,13 @@
 import html2canvas from 'html2canvas'
 import { PNG_PAGE_PX, blockTooTall, groupHeights } from './png-pages'
 
+/** 当前阅读排版的版心宽（根内联 `--md-col-w`，读不到时用样式表默认 744）。 */
+export function currentColWidth(): number {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue('--md-col-w').trim()
+  const n = parseFloat(raw)
+  return Number.isFinite(n) && n > 0 ? n : 744
+}
+
 /**
  * 在隐藏 iframe 里打印一段 HTML。
  *
@@ -58,8 +65,9 @@ export function printHtml(
 export function makeExportStage(htmls: string[]): HTMLElement {
   const stage = document.createElement('div')
   stage.className = 'md-export-stage'
+  // 与编辑器同版心：外层 colW+32，`.blk` 左右 padding 16 → 正文宽 colW（默认 744，不再固定 664）。
   stage.style.cssText =
-    'position:absolute;left:-30000px;top:0;width:760px;background:#fff;color:#1f2328;padding:32px;'
+    `position:absolute;left:-30000px;top:0;width:${currentColWidth() + 32}px;background:#fff;color:#1f2328;padding:32px 0;`
   htmls.forEach((h, i) => {
     const d = document.createElement('div')
     d.className = 'blk'

@@ -59,7 +59,7 @@
 - **前端**：`npx tsc --noEmit`、`npm run build` 通过；`npm test` **29 个脚本**（新增 `inline-reveal.test.ts`）0 失败；`npm run test:browser` 真 Chrome **491 ok / 0 FAIL**（第二轮 360 → +131：表格 49、caret 202、估算/导出/布局等）。
 - **估算器真实测量**：72 fixtures（真实 Rust meta × 真 Chrome）最终与上一轮重跑逐行一致，EST-02..09 代表项见 §1.2。
 - **真机 Tauri**：debug `Mo`（隔离 HOME `/tmp/verify-deep-home`、vault `/tmp/verify-deep-vault`、后台探针，Chrome/ChatGPT 始终前台）验证 details/div 合块 + 折叠 + 展开态编辑保活、纯图左右 caret/输入、空 H1/list/task/quote caret/字体/输入、嵌套 strong→em 展开、容器/嵌套表无手柄/不可编辑菜单。测试后 kill 自有 Mo/Vite/RPC、恢复 localStorage（17 键）并清理临时 fixtures。
-- **CI**：本轮 4 个提交待推送后验证（以 GitHub 最终状态为准）。
+- **CI**：`9e01d48` 在 Windows debug 下 `doc::defs::tests::整篇重扫耗时` 偶发 2007ms 越过 2000ms 阈值（macOS 同题基线 577ms/当前 538ms，非性能回归；同时把 `ref_def_ok` 找重叠块改二分并省分配）。`87e47ba` 把冒烟阈值调至 3000ms（仍能挡住 10s+ 真回归）；该提交静态检查 + ubuntu/macos/windows 三平台测试均 **success**，打包任务最后检查时进行中（以 GitHub Actions 最终状态为准）。
 
 ## 3. 仍存限制 / 未做（诚实记录）
 

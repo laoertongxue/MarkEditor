@@ -809,6 +809,8 @@ async function main() {
     content,
     (from, count) => fetchBlocks(from, count),
     (el, i) => {
+      // details 展开态跨重渲染保留（否则块内打一个字就闭合）；高度变了立即重新量。
+      if (restoreDetailsOpen(el, i)) v?.remeasure(i)
       // 专注模式：重挂当下就标 .focus，避免先以 0.3 透明度上屏再闪亮。
       // 启动/刚打开文档时 activeBlock 可能还是 -1：以视口块作为当前块。
       if (focusMode && !wholeDoc) {
@@ -2262,6 +2264,40 @@ function rememberRecent(path: string) {
 
 // --- 输入接线 -----------------------------------------------------------
 
+/**
+ * `<details>` 的 open 是 DOM 状态，不进 Markdown 源码；块内编辑触发重渲染后默认回到源码态（闭合），
+ * 用户每打一个字就被折叠、正文不可见。按「文档路径+块序号+details 顺序+summary 文本」记住运行时
+ * 展开态，重挂时恢复并 remeasure；改 summary 文本后 key 变化不再套用旧状态。
+ */
+const detailsOpenMemo = new Map<string, boolean>()
+function detailsMemoKey(blkIndex: number, ord: number, summary: string): string {
+  return `${docPath}\u0000${blkIndex}\u0000${ord}\u0000${summary}`
+}
+function detailsSummary(d: HTMLDetailsElement): string {
+  return d.querySelector(':scope > summary')?.textContent ?? ''
+}
+function rememberDetailsOpen(blk: HTMLElement, target: HTMLDetailsElement): void {
+  const idx = Number(blk.dataset.index)
+  if (!Number.isFinite(idx)) return
+  const all = Array.from(blk.querySelectorAll('details'))
+  const ord = all.indexOf(target)
+  if (ord >= 0) detailsOpenMemo.set(detailsMemoKey(idx, ord, detailsSummary(target)), target.open)
+}
+function restoreDetailsOpen(el: HTMLElement, index: number): boolean {
+  let changed = false
+  const all = Array.from(el.querySelectorAll('details'))
+  all.forEach((d, ord) => {
+    const key = detailsMemoKey(index, ord, detailsSummary(d))
+    if (!detailsOpenMemo.has(key)) return
+    const want = detailsOpenMemo.get(key)!
+    if (d.open !== want) {
+      d.open = want
+      changed = true
+    }
+  })
+  return changed
+}
+
 function wireInput() {
   // 点击渲染层 → 把点击位置换算成源码偏移 → 激活该块。
   // 键盘 Space 勾选只触发 change、不经过 mousedown：按新的 checked 状态真正写回源码。
@@ -2275,6 +2311,22 @@ function wireInput() {
     }
     void setTaskChecked(t, t.checked)
   })
+  // 原生 <details> 折叠/展开会改变块高（且 toggle 不冒泡，用捕获）：
+  // 不 remeasure 的话虚拟器仍按旧高度排下一块，展开正文会被下一块盖住/点不到（真机复现）。
+  content.addEventListener(
+    'toggle',
+    (e) => {
+      const el = e.target as HTMLElement | null
+      if (!el || el.tagName !== 'DETAILS') return
+      const blk = el.closest('.blk') as HTMLElement | null
+      const idx = Number(blk?.dataset.index)
+      if (blk && Number.isFinite(idx)) {
+        rememberDetailsOpen(blk, el as HTMLDetailsElement)
+        v?.remeasure(idx)
+      }
+    },
+    true,
+  )
   content.addEventListener('dragover', (e) => {
     const types = e.dataTransfer?.types
     if (types && [...types].includes('application/x-mo-block')) e.preventDefault()

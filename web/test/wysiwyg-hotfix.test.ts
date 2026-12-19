@@ -127,3 +127,15 @@ console.log('tab-full ok')
   assert.ok(/fallbackCaretElement/.test(caretTs) && /i === nodes\.length - 1 && domOff === end/.test(caretTs), 'DOM boundary offsets should belong to next text node (proxy font at inline boundary)')
   console.log('input-round2 ok')
 }
+
+
+// 第三轮：原生 <details> toggle 不冒泡 → 捕获监听 remeasure 当前块，否则展开正文被下一块盖住
+{
+  const tg = between(main, "content.addEventListener(\n    'toggle'", "content.addEventListener('dragover'")
+  assert.ok(/el\.tagName !== 'DETAILS'/.test(tg) && /closest\('\.blk'\)/.test(tg) && /v\?\.remeasure\(idx\)/.test(tg), 'details toggle must remeasure its block')
+  assert.ok(/true,\s*\n\s*\)/.test(tg), 'toggle listener must use capture (toggle does not bubble)')
+  assert.ok(/rememberDetailsOpen\(blk, el as HTMLDetailsElement\)/.test(tg), 'toggle must remember runtime open state')
+  const mount = between(main, '(el, i) => {', '// 专注模式：重挂当下')
+  assert.ok(/restoreDetailsOpen\(el, i\)/.test(mount) && /detailsOpenMemo/.test(main), 'onMount must restore details open state before remeasure')
+  console.log('details-toggle ok')
+}

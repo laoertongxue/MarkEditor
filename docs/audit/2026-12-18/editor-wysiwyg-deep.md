@@ -1,5 +1,7 @@
 # 编辑 / 所见即所得 深挖审查（2026-12-18）
 
+> **第六批（第三轮：第二轮残留清零）**：见 [`editor-wysiwyg-deep-round3.md`](editor-wysiwyg-deep-round3.md)——修复 `<details>/<div>` 含空行容器并块+折叠高度 remeasure+展开态跨重渲染保活；估算器 EST-02..09（真实 Rust meta × 真 Chrome 72 fixtures 多数 ±0.6px）；表格 F-06/F-09/F-10/F-11/F-12（容器/嵌套表安全降级、colspan 插列、内联保真、表尾 mo-cols、只读）；Rust R-05/R-08-11/R-12/R-13/R-14/R-15 + 空编辑短路 + fuzz bad=0；嵌套行内展开保真、burst 来源/切标签边界、纯图/空标题/空列表/空任务/空引用 caret 与 IME。残留见该文档 §3。
+>
 > **第五批（第二轮深挖）**：见 [`editor-wysiwyg-deep-round2.md`](editor-wysiwyg-deep-round2.md)——6 路深挖（输入/表格/导出/ Rust/UX/真机）确认 60+ 项；本轮已修 HTML 块 data-src/光标、空块与模板光标、全选失焦/撤销丢焦点、foldEqIn 源感知与 foldMarks、导出公式/TOC/表宽/PNG color-mix 与专注透明度、跨表头合并错列、表格短分隔/全破折号数据行/无外竖线加行/CRLF/rowspan/colgroup 宽度、Rust CRLF defs panic/容器假定义/用户脚注区、估算器 mo-cols 行；残留清单与真机记录见该文档 §1–§3。
 >
 > **续报（2026-12-18 第二/三/四批）**：第二批完成 **光标-源码映射专项**（UX-01 / B-08：长 URL、HTML 实体、反斜杠转义、行内 HTML，见 [`verify-caret-mapping.md`](verify-caret-mapping.md)）；第三批完成 **Rust defs/comrak 对齐、围栏/scrub/outline、撤销 burst 合并、表格语义与交互、导出/排版/估算器/全选视觉**；第四批完成 **用户两张真机截图新增问题（真实中文 IME 预编辑/选区/候选窗/原始拼音误入文档 + 标题入口光标/拖动手柄）**。详见 [`verify-deep.md`](verify-deep.md)。

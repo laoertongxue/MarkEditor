@@ -4881,7 +4881,7 @@ html[data-printing='1'] #sidebar { display: none !important; }
 }
 
 /* --- 任务列表：勾选框绝对定位，li 保持正常块流（嵌套子列表/多段不横排） --- */
-#content li:has(> input[type='checkbox']) { list-style: none; position: relative; margin: 2px 0; padding-left: 23px; }
+#content li:has(> input[type='checkbox']) { list-style: none; position: relative; margin: 2px 0; padding-left: 23px; /* 空任务 `- [ ] ` 只有绝对定位的勾选框：li 无流内内容会塌成 0 高，整行不可点、光标像悬空 */ min-height: var(--md-line-h); }
 #content li:has(> input[type='checkbox']) > input[type='checkbox'] {
   appearance: none;
   -webkit-appearance: none;

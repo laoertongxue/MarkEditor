@@ -64,9 +64,11 @@ import {
 import { foldEqIn } from './eq-fold'
 import { enhanceWikilinks, finalizeExportStage } from './render-post'
 import { planBlockMove } from './block-move'
-import { isBurstEdit } from './edit-burst'
+import { burstMerge, isNoopEdit, type BurstReason } from './edit-burst'
 import { proxyAnchorFor } from './ime-overlay'
 import { clampCaretOffset, visualEndOffset, visualStartOffset } from './caret-entry'
+import { replaceWithReveal } from './inline-reveal'
+import { projectVisible } from './caret-project'
 import { englishMisses, zhMisses } from './spell'
 
 const INLINE_ITEMS: { cmd: InlineCommand; label: string; accel?: string }[] = [
@@ -708,7 +710,7 @@ const proxy = new Proxy(overlay, {
     const now = performance.now()
     const t0 = lastKeyDown > 0 && now - lastKeyDown < 200 ? lastKeyDown : now
     lastKeyDown = 0
-    lastEdit = enqueueTabEdit(tab, () => commitInput(tab, block, whole, value, t0))
+    lastEdit = enqueueTabEdit(tab, () => commitInput(tab, block, whole, value, t0, reason))
     const caret = Number.isFinite(sel) ? sel : (proxy.ta.selectionStart ?? value.length)
     refreshSlashMenu(value, caret)
     void refreshWikilinkMenu(value, caret)
@@ -1200,6 +1202,19 @@ function syncTopbarHeight() {
   document.documentElement.style.setProperty('--topbar-h', `${bar.offsetHeight}px`)
 }
 
+/**
+ * 切标签后的下一笔 edit 必须 merge=false：Rust 的合并链是 per-Editor 的，
+ * 不切断的话回 A 再打一个字会把切走前 A 的 burst 一起合并（一次撤销删掉切走前的字）。
+ * 只有目标标签还有未闭合的合并链时才切（新标签/刚 IME 确认/刚撤销后没有链，不必把首字单独成帧）。
+ */
+let breakMergeNext = false
+const mergeOpenTabs = new Set<string>()
+function takeBreakMerge(): boolean {
+  const v = breakMergeNext
+  breakMergeNext = false
+  return v
+}
+
 /** 切到某个标签页（重建视图 + 恢复光标状态）。 */
 async function gotoTab(id: string): Promise<void> {
   clearImageSelection()
@@ -1208,6 +1223,7 @@ async function gotoTab(id: string): Promise<void> {
   if (!target) return
   const switched = id !== curId
   if (switched) {
+    breakMergeNext = mergeOpenTabs.has(target.id)
     snapshot()
     curId = id
     restore(target)
@@ -2438,20 +2454,28 @@ function wireInput() {
   // 与 norm（textarea 持有它）。
   // 源码窗也有中文 IME：组字中间态不能逐键写入 Rust/撤销栈（否则 ⌘Z 会回到拼音）。
   let srcComposing = false
-  const queueSourceCommit = (value: string) => {
+  let srcPaste = false
+  const queueSourceCommit = (value: string, reason: BurstReason) => {
     const tab = tid()
-    lastEdit = enqueueTabEdit(tab, () => commitSource(tab, value))
+    lastEdit = enqueueTabEdit(tab, () => commitSource(tab, value, reason))
   }
   srcMode.addEventListener('compositionstart', () => {
     srcComposing = true
   })
   srcMode.addEventListener('compositionend', () => {
     srcComposing = false
-    queueSourceCommit(srcMode.value)
+    // IME 确认（哪怕单字）单独成帧，不并入之前的键入 burst。
+    queueSourceCommit(srcMode.value, 'ime-confirm')
+  })
+  srcMode.addEventListener('beforeinput', (e) => {
+    const t = (e as InputEvent).inputType || ''
+    srcPaste = t === 'insertFromPaste' || t === 'insertFromPasteAsQuotation' || t === 'insertFromDrop'
   })
   srcMode.addEventListener('input', (e) => {
     if (srcComposing || e.isComposing) return
-    queueSourceCommit(srcMode.value)
+    const pasted = srcPaste
+    srcPaste = false
+    queueSourceCommit(srcMode.value, pasted ? 'paste' : 'input')
   })
   srcMode.addEventListener('keydown', (e) => {
     if (e.key !== 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return
@@ -3193,7 +3217,7 @@ function beginEmptyEdit() {
  * 用这一笔执行时已经确认的源码做差分。
  * 全文模式替换的是差分区间，不能拿插入的那几个字去盖掉整篇。
  */
-async function commitInput(tab: string, block: number, whole: boolean, value: string, t0: number) {
+async function commitInput(tab: string, block: number, whole: boolean, value: string, t0: number, reason: BurstReason = 'input') {
   const t = tabs.find((x) => x.id === tab)
   if (!t) return
   if (!whole && block < 0) return
@@ -3201,7 +3225,8 @@ async function commitInput(tab: string, block: number, whole: boolean, value: st
   const baseRaw = whole ? t.fullRaw : onScreen ? activeRaw : t.activeRaw
   const baseNorm = whole ? normalizeSource(baseRaw) : onScreen ? activeNorm : t.activeNorm
   const d = diff(baseNorm, value)
-  if (!d) return
+  // 空 no-op：不发给 Rust（edit 仍会压入空撤销帧，F9/F10）。
+  if (!d || isNoopEdit(baseNorm, d)) return
   const localStart = normToRaw(baseRaw, d.start)
   const localEnd = normToRaw(baseRaw, d.end)
   let start = localStart
@@ -3213,8 +3238,9 @@ async function commitInput(tab: string, block: number, whole: boolean, value: st
     end = meta.u16_start + localEnd
   }
   const inserted = d.text.replace(/\n/g, eolOf(baseRaw))
-  // 连续单字输入/退格合并为一帧撤销；粘贴、换行、选区替换、结构命令默认不合并。
-  const merge = isBurstEdit(baseNorm, d)
+  // 连续单字键入/退格合并为一帧撤销；IME 确认（含单字）、单字粘贴、换行、选区替换不合并。
+  // 切标签后的第一笔也不合并（Rust 侧 merge=false 同时清 merge_tail）。
+  const merge = !takeBreakMerge() && burstMerge(reason, baseNorm, d)
   const now = performance.now()
   const out = await invoke<EditOut>('edit', {
     tab,
@@ -3243,6 +3269,7 @@ async function commitInput(tab: string, block: number, whole: boolean, value: st
   }
   const tInvoke = performance.now()
   applyEdit(out, false, tab, value)
+  if (merge) mergeOpenTabs.add(tab)
   editTimings.push(tInvoke - now, performance.now() - tInvoke)
   noteLatency(performance.now() - t0)
   if (tab === curId) {
@@ -3260,20 +3287,22 @@ async function commitInput(tab: string, block: number, whole: boolean, value: st
 }
 
 /** 源码模式：差分对着上一笔已确认的全文，成功后才改 srcRaw 和待保存。 */
-async function commitSource(tab: string, value: string) {
+async function commitSource(tab: string, value: string, reason: BurstReason = 'input') {
   const t = tabs.find((x) => x.id === tab)
   if (!t) return
   const baseRaw = t.fullRaw
   const baseNorm = normalizeSource(baseRaw)
   const d = diff(baseNorm, value)
-  if (!d) return
+  if (!d || isNoopEdit(baseNorm, d)) return
   const text = d.text.replace(/\n/g, eolOf(baseRaw))
   const start = normToRaw(baseRaw, d.start)
   const end = normToRaw(baseRaw, d.end)
-  // 源码窗连续打字/退格也按 burst 合并撤销；与 WYSIWYG 侧共用同一个判据。
-  const out = await invoke<EditOut>('edit', { tab, start, end, text, merge: isBurstEdit(baseNorm, d) })
+  // 源码窗连续打字/退格也按 burst 合并撤销；IME 确认/粘贴/切标签后不合并。
+  const merge = !takeBreakMerge() && burstMerge(reason, baseNorm, d)
+  const out = await invoke<EditOut>('edit', { tab, start, end, text, merge })
   t.fullRaw = baseRaw.slice(0, start) + text + baseRaw.slice(end)
   applyEdit(out, false, tab)
+  if (merge) mergeOpenTabs.add(tab)
   if (tab === curId && srcModeOn) {
     srcRaw = t.fullRaw
     srcNorm = normalizeSource(srcRaw)
@@ -3303,6 +3332,9 @@ async function syncSourceView(tab: string) {
  * 那时无条件回写会把新敲的字抹掉（快打时丢字）。传了它就只在代理框还是原样时才回写。
  */
 function applyEdit(out: EditOut, keepCaret = false, origin = curId, expectInput?: string) {
+  // 任何非 commitInput/commitSource 的编辑（Enter/命令/撤销/重做/粘贴块…）merge=false，Rust 侧 merge_tail 已清；
+  // commit 路径在 applyEdit 之后按实际 merge 重新登记。避免切回标签时误判“还有链”而孤立首字。
+  mergeOpenTabs.delete(origin)
   const t = tabs.find((x) => x.id === origin)
     if (t) {
       t.dirty = true
@@ -4156,6 +4188,7 @@ function syncProxyFont(blk: HTMLElement, src: string, off: number): void {
 /** 光标进入行内样式时展开 markdown 标记（所见即所得：离开再收起）。 */
 let revealEl: HTMLElement | null = null
 let revealHtml = ''
+let revealRaw = ''
 let revealBlock = -1
 
 function clearInlineReveal(): void {
@@ -4166,7 +4199,21 @@ function clearInlineReveal(): void {
   }
   revealEl = null
   revealHtml = ''
+  revealRaw = ''
   revealBlock = -1
+}
+
+/** 展开：html 里所有 Markdown 语法（含内层 `**`、`*`、`` ` ``、`[`/`](url)`）都进 `.md-mark`；
+ *  内层行内格式元素（em/strong/code/del/a/mark）保留原节点递归展开；实体/转义按可见文本显示。 */
+function applyInlineReveal(el: HTMLElement, raw: string, r: { s: number; e: number }): void {
+  const inner: Element[] = []
+  for (const c of Array.from(el.querySelectorAll('[data-src]'))) {
+    if (!isInlineMarkEl(c)) continue
+    const cr = srcRange(c)
+    if (!cr || cr.s < r.s || cr.e > r.e || (cr.s === r.s && cr.e === r.e)) continue
+    inner.push(c)
+  }
+  replaceWithReveal(el, raw, inner, r.s)
 }
 
 /** @returns 是否改动了 DOM（调用方需在改动后重测光标）。 */
@@ -4190,6 +4237,22 @@ function syncInlineReveal(): boolean {
   if (revealBlock >= 0 && revealBlock !== activeBlock) {
     clearInlineReveal()
   }
+  // 已展开：只要光标还在同一个展开元素的源码区间内（含内层 em/strong/code），就保持外层展开。
+  // 否则光标移进内层子元素时 deepestSrcEl 会切到子元素，外层标记瞬间收起/只剩内层标记。
+  if (revealEl && revealEl.isConnected && revealBlock === activeBlock) {
+    const rr = srcRange(revealEl)
+    if (rr && caretRaw >= rr.s && caretRaw < rr.e) {
+      const raw = activeRaw.slice(rr.s, rr.e)
+      if (raw !== revealRaw) {
+        revealRaw = raw
+        applyInlineReveal(revealEl, raw, rr)
+        return true
+      }
+      return false
+    }
+    clearInlineReveal()
+    return true
+  }
   const el = deepestSrcEl(blk, caretRaw)
   if (!el || el === blk || !isInlineMarkEl(el)) {
     if (revealEl) {
@@ -4208,17 +4271,9 @@ function syncInlineReveal(): boolean {
     return false
   }
   const raw = activeRaw.slice(r.s, r.e)
-  // 已展开：保持源码文本（含标记）。
-  if (revealEl === el) {
-    if ((el.textContent ?? '') !== raw) {
-      el.replaceChildren(...revealNodes(raw, contentVisible(el)))
-      return true
-    }
-    return false
-  }
-  const visible = contentVisible(el)
-  // 源码与可见文本相同 → 没有可展开的标记。
-  if (!visible || raw === visible || raw === (el.textContent ?? '')) {
+  // 没有可见文字（纯图/空链接）或源码里根本没有可展开的标记（`raw === 可见文本`）→ 不展开。
+  const visible = projectVisible(raw).text
+  if (!visible || raw === visible) {
     if (revealEl) {
       clearInlineReveal()
       return true
@@ -4228,54 +4283,11 @@ function syncInlineReveal(): boolean {
   clearInlineReveal()
   revealEl = el as HTMLElement
   revealHtml = el.innerHTML
+  revealRaw = raw
   revealBlock = activeBlock
   el.classList.add('md-inline-reveal')
-  el.replaceChildren(...revealNodes(raw, visible))
+  applyInlineReveal(el as HTMLElement, raw, r)
   return true
-}
-
-/** 行内元素的「正文」：展开前取全部可见字；展开后跳过 `.md-mark`。 */
-function contentVisible(el: Element): string {
-  if (el.classList.contains('md-inline-reveal')) {
-    let s = ''
-    for (const n of el.childNodes) {
-      if (n.nodeType === Node.TEXT_NODE) s += n.textContent ?? ''
-    }
-    return s
-  }
-  const parts: string[] = []
-  const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
-  while (w.nextNode()) {
-    const t = w.currentNode as Text
-    if (t.data.trim() !== '') parts.push(t.data)
-  }
-  return parts.join('')
-}
-
-/** 把源码拆成「标记 / 正文」节点，标记用 `.md-mark` 弱化显示。 */
-function revealNodes(raw: string, visible: string): Node[] {
-  const nodes: Node[] = []
-  if (!visible || !raw.includes(visible)) {
-    nodes.push(document.createTextNode(raw))
-    return nodes
-  }
-  const i = raw.indexOf(visible)
-  const pre = raw.slice(0, i)
-  const post = raw.slice(i + visible.length)
-  if (pre) {
-    const m = document.createElement('span')
-    m.className = 'md-mark'
-    m.textContent = pre
-    nodes.push(m)
-  }
-  nodes.push(document.createTextNode(visible))
-  if (post) {
-    const m = document.createElement('span')
-    m.className = 'md-mark'
-    m.textContent = post
-    nodes.push(m)
-  }
-  return nodes
 }
 
 /** 画光标，并把代理 textarea 挪到光标处（IME 候选窗的锚点）。 */

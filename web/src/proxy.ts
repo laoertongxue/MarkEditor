@@ -9,11 +9,11 @@
  * 把一个 1px 宽的 textarea 挪到渲染层光标处，候选窗就落在对的地方。
  */
 
-import { ImeGuard, isEnterKey } from './ime'
+import { ImeGuard, isEnterKey, type ProxyInputReason } from './ime'
 
 export type ProxyHandlers = {
-  /** 输入（非组字）→ 提交当前值。ime-confirm = 组字刚确认，需 pending 防闪空。 */
-  onInput: (value: string, sel: number, reason: 'input' | 'ime-confirm') => void
+  /** 输入（非组字）→ 提交当前值。ime-confirm = 组字刚确认，需 pending 防闪空；paste = 粘贴/拖入（不合并 burst）。 */
+  onInput: (value: string, sel: number, reason: ProxyInputReason) => void
   /** 快捷键：返回 true 表示已处理（调用方负责 preventDefault）。 */
   onKey?: (e: KeyboardEvent) => boolean
   /**
@@ -45,8 +45,19 @@ export class Proxy {
     this.ta = ta
     this.overlay.appendChild(ta)
 
+    // 粘贴/拖入（含单字符）与键入走同一个 input 事件，只能靠 beforeinput.inputType 区分；
+    // 一次性标记在紧随其后的 onCommit 里消费，标成 paste 让上层不并入上一段 burst。
+    let pastePending = false
+    ta.addEventListener('beforeinput', (e) => {
+      const t = (e as InputEvent).inputType || ''
+      pastePending = t === 'insertFromPaste' || t === 'insertFromPasteAsQuotation' || t === 'insertFromDrop'
+    })
     this.ime = new ImeGuard(ta, {
-      onCommit: (v, sel, reason) => h.onInput(v, sel, reason),
+      onCommit: (v, sel, reason) => {
+        const pasted = pastePending
+        pastePending = false
+        h.onInput(v, sel, pasted && reason === 'input' ? 'paste' : reason)
+      },
       onComposing: (c) => h.onComposing?.(c),
       onPreedit: (text, at) => h.onPreedit?.(text, at),
     })

@@ -1,7 +1,7 @@
 // CORE-13：连续单字输入/退格合并为一帧撤销——前端 burst 判据 + 跨层接线守卫。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { isBurstEdit } from '../src/edit-burst.ts'
+import { burstMerge, isBurstEdit, isNoopEdit } from '../src/edit-burst.ts'
 
 assert.equal(isBurstEdit('', { start: 0, end: 0, text: 'a' }), true)
 assert.equal(isBurstEdit('ab', { start: 2, end: 2, text: 'c' }), true)
@@ -18,12 +18,41 @@ assert.equal(isBurstEdit('a\nb', { start: 1, end: 2, text: '' }), false, '删换
 assert.equal(isBurstEdit('abc', { start: 1, end: 3, text: '' }), false, '多字删除不合并')
 assert.equal(isBurstEdit('a', { start: 0, end: 1, text: '' }), true)
 
+// F10：来源感知——IME 确认（含单字）与粘贴（含单字）永不并入键入 burst；只有真键入/退格才用 isBurstEdit。
+assert.equal(burstMerge('input', 'hi', { start: 2, end: 2, text: '你' }), true, '直接键入单字仍可合并')
+assert.equal(burstMerge('ime-confirm', 'hi', { start: 2, end: 2, text: '你' }), false, '单字 IME 确认不合并')
+assert.equal(burstMerge('ime-confirm', 'hi', { start: 2, end: 2, text: '你好' }), false, '多字 IME 确认不合并')
+assert.equal(burstMerge('paste', 'hi', { start: 2, end: 2, text: '你' }), false, '单字粘贴不合并')
+assert.equal(burstMerge('paste', 'hi', { start: 2, end: 2, text: '你好' }), false, '多字粘贴不合并')
+assert.equal(burstMerge('input', 'hi', { start: 2, end: 2, text: '你好' }), false, '普通 input 的多字插入仍不合并')
+assert.equal(isNoopEdit('hello', { start: 2, end: 4, text: 'll' }), true, '同文替换是 no-op')
+assert.equal(isNoopEdit('hello', { start: 5, end: 5, text: '' }), true, '空插入是 no-op')
+assert.equal(isNoopEdit('hello', { start: 5, end: 5, text: 'x' }), false)
+assert.equal(isNoopEdit('hello', { start: 4, end: 5, text: '' }), false)
+
 const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
 const commitInput = main.slice(main.indexOf('async function commitInput('), main.indexOf('async function commitSource('))
-assert.ok(/const merge = isBurstEdit\(baseNorm, d\)/.test(commitInput))
+assert.ok(/const merge = !takeBreakMerge\(\) && burstMerge\(reason, baseNorm, d\)/.test(commitInput), 'commitInput merge = reason-aware burst, broken after tab switch')
+assert.ok(/if \(!d \|\| isNoopEdit\(baseNorm, d\)\) return/.test(commitInput), 'commitInput must short-circuit no-op edits')
 assert.ok(/invoke<EditOut>\('edit', \{[\s\S]*?text: inserted,\s*merge,/.test(commitInput), 'commitInput must send merge flag')
+assert.ok(/async function commitInput\(tab: string, block: number, whole: boolean, value: string, t0: number, reason: BurstReason = 'input'\)/.test(main), 'commitInput must receive input reason')
+const onInput = main.slice(main.indexOf('onInput: (value, sel, reason) => {'), main.indexOf('onKey: (e) => onKey(e)'))
+assert.ok(/commitInput\(tab, block, whole, value, t0, reason\)/.test(onInput), 'onInput must forward reason to commitInput')
 const commitSource = main.slice(main.indexOf('async function commitSource('), main.indexOf('/** 源码框不经过代理差分的那些编辑'))
-assert.ok(/invoke<EditOut>\('edit', \{ tab, start, end, text, merge: isBurstEdit\(baseNorm, d\) \}\)/.test(commitSource), 'commitSource must send merge flag')
+assert.ok(/const merge = !takeBreakMerge\(\) && burstMerge\(reason, baseNorm, d\)/.test(commitSource), 'commitSource must use reason-aware burst + tab break')
+assert.ok(/invoke<EditOut>\('edit', \{ tab, start, end, text, merge \}\)/.test(commitSource), 'commitSource must send merge flag')
+assert.ok(/if \(!d \|\| isNoopEdit\(baseNorm, d\)\) return/.test(commitSource), 'commitSource must short-circuit no-op edits')
+const gotoTab = main.slice(main.indexOf('async function gotoTab('), main.indexOf('/** 关掉标签页。'))
+assert.ok(/if \(switched\) \{\s*breakMergeNext = mergeOpenTabs\.has\(target\.id\)/.test(gotoTab), 'switching tab must break the merge chain only when target tab still has an open chain')
+assert.ok(/if \(merge\) mergeOpenTabs\.add\(tab\)/.test(main.slice(main.indexOf('async function commitInput('), main.indexOf('async function commitSource('))), 'commitInput must record open chain after merge edit')
+assert.ok(/mergeOpenTabs\.delete\(origin\)/.test(main.slice(main.indexOf('function applyEdit('), main.indexOf('/** 跨块选择状态'))), 'non-commit edits must clear open chain')
+// 粘贴来源识别：beforeinput.inputType 一次性标记 → Proxy 把 input 标成 paste（单字粘贴也不合并）
+const proxy = readFileSync(new URL('../src/proxy.ts', import.meta.url), 'utf8')
+assert.ok(/beforeinput/.test(proxy) && /insertFromPaste/.test(proxy) && /h\.onInput\(v, sel, pasted && reason === 'input' \? 'paste' : reason\)/.test(proxy), 'Proxy must classify paste input as paste')
+// 源码模式：compositionend → ime-confirm，input → paste/input
+const srcMode = main.slice(main.indexOf("srcMode.addEventListener('compositionstart'"), main.indexOf("srcMode.addEventListener('keydown'"))
+assert.ok(/queueSourceCommit\(srcMode\.value, 'ime-confirm'\)/.test(srcMode), 'source IME confirm must be ime-confirm')
+assert.ok(/srcPaste/.test(srcMode) && /pasted \? 'paste' : 'input'/.test(srcMode), 'source paste must be classified')
 // 结构/命令类 edit 默认不传 merge（undefined/false = 逐帧）
 const lib = readFileSync(new URL('../../src-tauri/src/lib.rs', import.meta.url), 'utf8')
 assert.ok(/fn edit\([\s\S]{0,300}merge:\s*Option<bool>/.test(lib), 'Tauri edit command needs optional merge arg')

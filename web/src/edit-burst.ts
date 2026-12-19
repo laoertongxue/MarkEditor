@@ -16,3 +16,22 @@ export function isBurstEdit(
   if (removed.length > 0 || d.text.includes('\n')) return false
   return [...d.text].length === 1
 }
+
+/** 输入来源是否允许并入上一帧：只有真正的连续键入（非 IME 确认、非粘贴）才合并。 */
+export type BurstReason = 'input' | 'ime-confirm' | 'paste'
+
+export function burstMerge(
+  reason: BurstReason,
+  baseNorm: string,
+  d: { start: number; end: number; text: string },
+): boolean {
+  return reason === 'input' && isBurstEdit(baseNorm, d)
+}
+
+/** 空 no-op 编辑（base 区间与替换文本相同）：不要发给 Rust，避免压入空撤销帧。 */
+export function isNoopEdit(
+  baseNorm: string,
+  d: { start: number; end: number; text: string },
+): boolean {
+  return baseNorm.slice(d.start, d.end) === d.text
+}

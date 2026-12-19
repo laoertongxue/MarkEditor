@@ -15,6 +15,8 @@
  */
 
 export type ImeCommitReason = 'input' | 'ime-confirm'
+/** 上层再区分粘贴来源：单字粘贴也不并入键入 burst。 */
+export type ProxyInputReason = ImeCommitReason | 'paste'
 
 export type ImeOptions = {
   /** 组字结束（或非组字的 input）→ 把当前 value 提交出去。 */

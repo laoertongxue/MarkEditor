@@ -7,7 +7,8 @@
 import '/src/style.css'
 import fixtures from '/test/caret-fixtures.json'
 import { align, caretRect, domToSource, pointToSource, sourceRangeRects, sourceToDom } from '/src/caret.ts'
-import { projectVisible } from '/src/caret-project.ts'
+import { projectVisible, sourceOffsetToDomExact } from '/src/caret-project.ts'
+import { revealProjection, replaceWithReveal } from '/src/inline-reveal.ts'
 
 const results = []
 const ok = (name, cond, detail = '') => results.push({ name, ok: !!cond, detail: String(detail) })
@@ -165,10 +166,416 @@ async function main() {
   ok('[longLink] sourceToDom(尾) maps inside 尾 not 段首', (() => { const p = sourceToDom(rl, fl.src, tailIdx); return !!p })(), '')
   ok('[longLink] map before 尾 = src index of 尾', align(fl.src, visibleText(rl))[visibleText(rl).indexOf('尾')] === tailIdx)
 
+  // ---- 第三轮：F1 空/原子块 caret 与点击映射（真实 Rust HTML；图片实际加载后测几何） ----
+  // 新容器带 #content id，命中真实编辑器 CSS（空 h1/li/任务行高、#content img 等）。
+  const r3host = document.createElement('div')
+  r3host.id = 'content'
+  r3host.style.cssText = 'position:fixed;left:0;top:0;z-index:50;background:#fff;transform:none;width:760px;padding:16px;font-size:16.5px;--md-font-size:16.5px;--md-line-h:calc(16.5px * 1.8)'
+  document.body.appendChild(r3host)
+  const IMG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+  async function mountIn(name) {
+    const f = fixtures.find((x) => x.name === name)
+    const wrap = document.createElement('div')
+    wrap.innerHTML = f.html.trim()
+    r3host.replaceChildren(wrap) // 每次只挂一个且固定在视口左上：caretPositionFromPoint 对屏幕外坐标返回 null
+    r3host.offsetHeight
+    await frame()
+    return { f, root: wrap.firstElementChild }
+  }
+  async function loadImgs(root) {
+    for (const im of root.querySelectorAll('img')) {
+      im.style.width = '40px'
+      im.style.height = '20px'
+      im.src = IMG_DATA
+      await new Promise((r) => { if (im.complete) r(); else { im.onload = r; im.onerror = r } })
+    }
+    await frame(); await frame()
+  }
+  const countNullCaret = (root, src) => { let n = 0; for (let o = 0; o <= src.length; o++) if (!caretRect(root, src, o)) n++; return n }
+  // 纯图段落：图片加载后左右缘 caret / 点击左右 / 整块选区 rect
+  {
+    const { f, root } = await mountIn('imgOnly')
+    await loadImgs(root)
+    const im = root.querySelector('img'), ir = im.getBoundingClientRect(), pr = root.getBoundingClientRect()
+    const r0 = caretRect(root, f.src, 0), r1 = caretRect(root, f.src, f.src.length)
+    ok('[imgOnly] caretRect(0) at image left', !!r0 && Math.abs(r0.left - ir.left) < 1, r0 ? `${r0.left} vs ${ir.left}` : 'null')
+    ok('[imgOnly] caretRect(end) at image right', !!r1 && Math.abs(r1.left - ir.right) < 1, r1 ? `${r1.left} vs ${ir.right}` : 'null')
+    ok('[imgOnly] caretRect every offset non-null', countNullCaret(root, f.src) === 0, `${countNullCaret(root, f.src)} null`)
+    const full = sourceRangeRects(root, f.src, 0, f.src.length)
+    ok('[imgOnly] sourceRangeRects covers image atom', full.length > 0 && Math.abs(full[0].width - ir.width) < 2, JSON.stringify(full.map((r) => [Math.round(r.left), Math.round(r.width)])))
+    const gotL = pointToSource(root, f.src, Math.min(ir.left - 6, pr.left + 2), ir.top + ir.height / 2)
+    ok('[imgOnly] click left whitespace -> 0 (before image)', gotL === 0, gotL)
+    const gotR = pointToSource(root, f.src, ir.right + 20, ir.top + ir.height / 2)
+    ok('[imgOnly] click right whitespace -> src.length (after image)', gotR === f.src.length, gotR)
+    ok('[imgOnly] sourceToDom stays null (no text node) but caret fallback works', sourceToDom(root, f.src, 0) === null && sourceToDom(root, f.src, f.src.length) === null)
+  }
+  // 链接包纯图：点在图片左右落在图片前后（1 / 16），caret 用图片几何，不当整段链接 0/L
+  {
+    const { f, root } = await mountIn('linkImgOnly')
+    await loadImgs(root)
+    const im = root.querySelector('img'), ir = im.getBoundingClientRect()
+    const r0 = caretRect(root, f.src, 0), r16 = caretRect(root, f.src, 16), rEnd = caretRect(root, f.src, f.src.length)
+    ok('[linkImgOnly] caretRect all offsets non-null', countNullCaret(root, f.src) === 0, `${countNullCaret(root, f.src)} null`)
+    ok('[linkImgOnly] caret at 0 / 16 / end use image left/right', !!r0 && !!r16 && !!rEnd && Math.abs(r0.left - ir.left) < 1 && Math.abs(r16.left - ir.right) < 1 && Math.abs(rEnd.left - ir.right) < 1, JSON.stringify([r0?.left, r16?.left, rEnd?.left, ir.left, ir.right]))
+    const gotL = pointToSource(root, f.src, ir.left - 6, ir.top + ir.height / 2)
+    const gotR = pointToSource(root, f.src, ir.right + 20, ir.top + ir.height / 2)
+    ok('[linkImgOnly] click left of image -> 1 (inside link before img)', gotL === 1, gotL)
+    ok('[linkImgOnly] click right of image -> 16 (after img)', gotR === 16, gotR)
+    const full = sourceRangeRects(root, f.src, 0, f.src.length)
+    ok('[linkImgOnly] sourceRangeRects non-empty', full.length > 0, `${full.length}`)
+  }
+  // 空标题 # / 空引用 > / 空任务 - [ ] / 双项列表第二项为空
+  {
+    const { f, root } = await mountIn('emptyH1')
+    const rr = root.getBoundingClientRect()
+    const cr = caretRect(root, f.src, 2)
+    ok('[emptyH1] caretRect non-null & h1 line height', !!cr && cr.height >= 20, cr ? `${cr.top}/${cr.height}` : 'null')
+    ok('[emptyH1] caretRect every offset non-null', countNullCaret(root, f.src) === 0)
+    const got = pointToSource(root, f.src, rr.left + 40, rr.top + 4)
+    ok('[emptyH1] click maps to end of prefix (2)', got === 2, got)
+  }
+  {
+    const { f, root } = await mountIn('quoteEmpty')
+    const rr = root.getBoundingClientRect()
+    const cr = caretRect(root, f.src, 2)
+    ok('[quoteEmpty] caretRect non-null', !!cr && cr.height >= 12, cr ? `${cr.top}/${cr.height}` : 'null')
+    ok('[quoteEmpty] caretRect every offset non-null', countNullCaret(root, f.src) === 0)
+    const got = pointToSource(root, f.src, rr.left + 40, rr.top + 4)
+    ok('[quoteEmpty] click maps to end of > prefix (2)', got === 2, got)
+  }
+  {
+    const { f, root } = await mountIn('taskEmpty')
+    const li = root.querySelector('li'), lr = li.getBoundingClientRect()
+    const cr = caretRect(root, f.src, f.src.length)
+    ok('[taskEmpty] li has line-box height (empty task clickable)', lr.height >= 20, `${lr.height}`)
+    ok('[taskEmpty] caretRect non-null at li line', !!cr && cr.height >= 12, cr ? `${cr.top}/${cr.height}` : 'null')
+    ok('[taskEmpty] caretRect every offset non-null', countNullCaret(root, f.src) === 0)
+    const got = pointToSource(root, f.src, lr.left + 80, lr.top + lr.height / 2)
+    ok('[taskEmpty] click maps to task end (6)', got === f.src.length && got === 6, got)
+  }
+  {
+    const { f, root } = await mountIn('listTwo')
+    const lis = [...root.querySelectorAll('li')]
+    const cr6 = caretRect(root, f.src, 6)
+    ok('[listTwo] caret at empty second item end uses second li line', !!cr6 && Math.abs(cr6.top - lis[1].getBoundingClientRect().top) < 2, cr6 ? `${cr6.top} vs ${lis[1].getBoundingClientRect().top}` : 'null')
+    const cr0 = caretRect(root, f.src, 0)
+    const l1 = lis[0].getBoundingClientRect()
+    ok('[listTwo] caret at first item stays on first li line (not second)', !!cr0 && cr0.top >= l1.top - 0.5 && cr0.top < l1.bottom, cr0 ? `${cr0.top} vs [${l1.top},${l1.bottom}]` : 'null')
+    const lr2 = lis[1].getBoundingClientRect()
+    const got = pointToSource(root, f.src, lr2.left + 80, lr2.top + lr2.height / 2)
+    ok('[listTwo] click second empty li -> 6 (not first item end)', got === 6, got)
+    const got0 = pointToSource(root, f.src, lis[0].getBoundingClientRect().left + 80, lis[0].getBoundingClientRect().top + lis[0].getBoundingClientRect().height / 2)
+    ok('[listTwo] click first item text stays on first item (<=3)', got0 != null && got0 <= 3, got0)
+  }
+
+  // ---- 第三轮：UX2-07 嵌套行内标记展开（真实 Rust HTML + 真 DOM + 真 caret.ts） ----
+  {
+    const INLINE = /^(STRONG|B|EM|I|CODE|DEL|S|A|MARK)$/i
+    const rpMap = (p) => {
+      const n = p.text.length
+      const m = new Array(n + 1)
+      if (!n) return [0]
+      m[0] = p.starts[0]
+      for (let d = 1; d < n; d++) m[d] = p.starts[d] === p.starts[d - 1] && p.ends[d] === p.ends[d - 1] ? p.ends[d] : p.starts[d]
+      m[n] = p.ends[n - 1]
+      return m
+    }
+    const revealCases = [
+      { name: 'revealStrongEm', sel: '#content .blk strong', marks: ['**', '*', '*', '**'], inner: { em: 1 }, expectText: '**粗体 *斜体* 后**' },
+      { name: 'revealStrongCode', sel: '#content .blk strong', marks: ['**', '`', '`', '**'], inner: { code: 1 }, expectText: '**粗体 `code` 后**' },
+      { name: 'revealDelEm', sel: '#content .blk del', marks: ['~~', '*', '*', '~~'], inner: { em: 1 }, expectText: '~~删除 *斜体* 后~~' },
+      { name: 'revealLinkStrong', sel: '#content .blk a', marks: ['[', '**', '**', '](https://e.com)'], inner: { strong: 1 }, expectText: '[**粗体** 链接](https://e.com)' },
+      { name: 'revealNestedLink', sel: '#content .blk a', marks: ['[', '**', '**', '`', '`', '](https://e.com)'], inner: { strong: 1, code: 1 }, expectText: '[**粗体** 和 `代码`](https://e.com)' },
+      { name: 'revealLinkEntity', sel: '#content .blk a', marks: ['[', '](https://e.com)'], inner: {}, expectText: '[© 链接](https://e.com)' },
+      { name: 'revealStrongEntity', sel: '#content .blk strong', marks: ['**', '**'], inner: {}, expectText: '**a © b**' },
+      { name: 'revealStrongEscape', sel: '#content .blk strong', marks: ['**', '**'], inner: {}, expectText: '**a * b**' },
+      { name: 'revealStrongLink', sel: '#content .blk strong', marks: ['**', '[', '](https://e.com)', '**'], inner: { a: 1 }, expectText: '**[链接](https://e.com) 粗**' },
+    ]
+    for (const c of revealCases) {
+      const { f, root } = await mountIn(c.name)
+      root.classList.add('blk')
+      const el = root.querySelector(c.sel)
+      const rr = el.getAttribute('data-src').split(':').map(Number)
+      const raw = f.src.slice(rr[0], rr[1])
+      const inner = [...el.querySelectorAll('[data-src]')].filter((x) => INLINE.test(x.tagName)).filter((x) => {
+        const [s, e] = x.getAttribute('data-src').split(':').map(Number)
+        return s >= rr[0] && e <= rr[1] && !(s === rr[0] && e === rr[1])
+      })
+      const origHtml = el.innerHTML
+      el.classList.add('md-inline-reveal')
+      replaceWithReveal(el, raw, inner, rr[0])
+      await frame()
+      const label = `[${c.name}]`
+      const markTexts = [...el.querySelectorAll('.md-mark')].map((m) => m.textContent)
+      ok(`${label} all syntax marks -> .md-mark in order`, JSON.stringify(markTexts) === JSON.stringify(c.marks), JSON.stringify(markTexts))
+      let innerOk = true
+      for (const [tag, n] of Object.entries(c.inner)) if (el.querySelectorAll(tag).length !== n) innerOk = false
+      ok(`${label} inner format nodes preserved`, innerOk, [...el.querySelectorAll('strong,em,code,del,a')].map((x) => x.tagName).join(','))
+      ok(`${label} visible text preserves marks + decodes entity`, el.textContent === c.expectText, JSON.stringify(el.textContent))
+      if (c.name.includes('Entity')) ok(`${label} no literal &copy; shown`, !el.textContent.includes('&copy;'), el.textContent)
+      ok(`${label} marks weaker than outer style (.md-mark reset)`, await (async () => {
+        const mk = el.querySelector('.md-mark')
+        if (!mk) return false
+        const cs = getComputedStyle(mk)
+        return cs.fontWeight === '400' && cs.fontStyle === 'normal' && cs.textDecorationLine === 'none' && cs.opacity === '0.55'
+      })())
+      const rp = revealProjection(raw)
+      const dm = rpMap(rp)
+      ok(`${label} reveal projection matches DOM text`, rp.text === el.textContent, JSON.stringify(rp.text))
+      // DOM 文本边界 → 源码偏移（含实体原子、内层元素边界、标记字面）
+      const nodes = []
+      const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+      while (w.nextNode()) nodes.push(w.currentNode)
+      let domLen = 0
+      for (const n of nodes) domLen += n.data.length
+      const at = (d) => {
+        let acc = 0
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i]
+          if (d < acc + n.data.length || i === nodes.length - 1) return { node: n, off: Math.max(0, Math.min(d - acc, n.data.length)) }
+          acc += n.data.length
+        }
+        return null
+      }
+      let badBack = []
+      for (let d = 0; d <= domLen; d++) {
+        const p = at(d)
+        const got = p ? domToSource(root, f.src, p.node, p.off) : null
+        const want = rr[0] + dm[d]
+        if (got !== want) { if (badBack.length < 4) badBack.push(`d=${d} got=${got} want=${want}`); }
+      }
+      ok(`${label} every DOM boundary maps back to exact source offset`, badBack.length === 0 && domLen === rp.text.length, badBack.join('; '))
+      // 源码偏移 → DOM 位置 + caretRect 非空（展开态）。元素尾端点 e 在真实 drawCaret 里先收起展开（syncInlineReveal
+      // 半开区间）再映射，所以展开态只测 [s, e)，端点用收起后的 DOM 校验。
+      let badFwd = [], nullPos = 0, nullRect = 0
+      for (let off = 0; off < raw.length; off++) {
+        const pos = sourceToDom(root, f.src, rr[0] + off)
+        if (!pos) { nullPos++; continue }
+        const back = domToSource(root, f.src, pos.node, pos.off)
+        const wantDom = sourceOffsetToDomExact(rp, off)
+        if (back !== rr[0] + dm[wantDom]) { if (badFwd.length < 4) badFwd.push(`off=${off} back=${back} want=${rr[0] + dm[wantDom]}`) }
+      }
+      for (let off = 0; off <= raw.length; off++) if (!caretRect(root, f.src, rr[0] + off)) nullRect++
+      ok(`${label} sourceToDom non-null for every revealed offset`, nullPos === 0, `${nullPos}/${raw.length} null`)
+      ok(`${label} source→DOM→source consistent in revealed state`, badFwd.length === 0, badFwd.join('; '))
+      ok(`${label} caretRect non-null for every revealed offset (incl. endpoints)`, nullRect === 0, `${nullRect} null`)
+      // 收起态（离开元素）：端点 e 仍映射回自身（光标可停在元素后）
+      el.innerHTML = origHtml
+      el.classList.remove('md-inline-reveal')
+      await frame()
+      const endPos = sourceToDom(root, f.src, rr[0] + raw.length)
+      const endBack = endPos ? domToSource(root, f.src, endPos.node, endPos.off) : null
+      ok(`${label} collapsed boundary e maps back to element end`, endBack === rr[0] + raw.length, `${endBack} vs ${rr[0] + raw.length}`)
+    }
+  }
+
   await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'caret', results }) })
 }
 main().catch(async (e) => {
   results.push({ name: 'harness exception', ok: false, detail: String((e && e.stack) || e) })
+  // ---- 第三轮：F1 空/原子块 caret 与点击映射（真实 Rust HTML；图片实际加载后测几何） ----
+  // 新容器带 #content id，命中真实编辑器 CSS（空 h1/li/任务行高、#content img 等）。
+  const r3host = document.createElement('div')
+  r3host.id = 'content'
+  r3host.style.cssText = 'position:fixed;left:0;top:0;z-index:50;background:#fff;transform:none;width:760px;padding:16px;font-size:16.5px;--md-font-size:16.5px;--md-line-h:calc(16.5px * 1.8)'
+  document.body.appendChild(r3host)
+  const IMG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+  async function mountIn(name) {
+    const f = fixtures.find((x) => x.name === name)
+    const wrap = document.createElement('div')
+    wrap.innerHTML = f.html.trim()
+    r3host.replaceChildren(wrap) // 每次只挂一个且固定在视口左上：caretPositionFromPoint 对屏幕外坐标返回 null
+    r3host.offsetHeight
+    await frame()
+    return { f, root: wrap.firstElementChild }
+  }
+  async function loadImgs(root) {
+    for (const im of root.querySelectorAll('img')) {
+      im.style.width = '40px'
+      im.style.height = '20px'
+      im.src = IMG_DATA
+      await new Promise((r) => { if (im.complete) r(); else { im.onload = r; im.onerror = r } })
+    }
+    await frame(); await frame()
+  }
+  const countNullCaret = (root, src) => { let n = 0; for (let o = 0; o <= src.length; o++) if (!caretRect(root, src, o)) n++; return n }
+  // 纯图段落：图片加载后左右缘 caret / 点击左右 / 整块选区 rect
+  {
+    const { f, root } = await mountIn('imgOnly')
+    await loadImgs(root)
+    const im = root.querySelector('img'), ir = im.getBoundingClientRect(), pr = root.getBoundingClientRect()
+    const r0 = caretRect(root, f.src, 0), r1 = caretRect(root, f.src, f.src.length)
+    ok('[imgOnly] caretRect(0) at image left', !!r0 && Math.abs(r0.left - ir.left) < 1, r0 ? `${r0.left} vs ${ir.left}` : 'null')
+    ok('[imgOnly] caretRect(end) at image right', !!r1 && Math.abs(r1.left - ir.right) < 1, r1 ? `${r1.left} vs ${ir.right}` : 'null')
+    ok('[imgOnly] caretRect every offset non-null', countNullCaret(root, f.src) === 0, `${countNullCaret(root, f.src)} null`)
+    const full = sourceRangeRects(root, f.src, 0, f.src.length)
+    ok('[imgOnly] sourceRangeRects covers image atom', full.length > 0 && Math.abs(full[0].width - ir.width) < 2, JSON.stringify(full.map((r) => [Math.round(r.left), Math.round(r.width)])))
+    const gotL = pointToSource(root, f.src, Math.min(ir.left - 6, pr.left + 2), ir.top + ir.height / 2)
+    ok('[imgOnly] click left whitespace -> 0 (before image)', gotL === 0, gotL)
+    const gotR = pointToSource(root, f.src, ir.right + 20, ir.top + ir.height / 2)
+    ok('[imgOnly] click right whitespace -> src.length (after image)', gotR === f.src.length, gotR)
+    ok('[imgOnly] sourceToDom stays null (no text node) but caret fallback works', sourceToDom(root, f.src, 0) === null && sourceToDom(root, f.src, f.src.length) === null)
+  }
+  // 链接包纯图：点在图片左右落在图片前后（1 / 16），caret 用图片几何，不当整段链接 0/L
+  {
+    const { f, root } = await mountIn('linkImgOnly')
+    await loadImgs(root)
+    const im = root.querySelector('img'), ir = im.getBoundingClientRect()
+    const r0 = caretRect(root, f.src, 0), r16 = caretRect(root, f.src, 16), rEnd = caretRect(root, f.src, f.src.length)
+    ok('[linkImgOnly] caretRect all offsets non-null', countNullCaret(root, f.src) === 0, `${countNullCaret(root, f.src)} null`)
+    ok('[linkImgOnly] caret at 0 / 16 / end use image left/right', !!r0 && !!r16 && !!rEnd && Math.abs(r0.left - ir.left) < 1 && Math.abs(r16.left - ir.right) < 1 && Math.abs(rEnd.left - ir.right) < 1, JSON.stringify([r0?.left, r16?.left, rEnd?.left, ir.left, ir.right]))
+    const gotL = pointToSource(root, f.src, ir.left - 6, ir.top + ir.height / 2)
+    const gotR = pointToSource(root, f.src, ir.right + 20, ir.top + ir.height / 2)
+    ok('[linkImgOnly] click left of image -> 1 (inside link before img)', gotL === 1, gotL)
+    ok('[linkImgOnly] click right of image -> 16 (after img)', gotR === 16, gotR)
+    const full = sourceRangeRects(root, f.src, 0, f.src.length)
+    ok('[linkImgOnly] sourceRangeRects non-empty', full.length > 0, `${full.length}`)
+  }
+  // 空标题 # / 空引用 > / 空任务 - [ ] / 双项列表第二项为空
+  {
+    const { f, root } = await mountIn('emptyH1')
+    const rr = root.getBoundingClientRect()
+    const cr = caretRect(root, f.src, 2)
+    ok('[emptyH1] caretRect non-null & h1 line height', !!cr && cr.height >= 20, cr ? `${cr.top}/${cr.height}` : 'null')
+    ok('[emptyH1] caretRect every offset non-null', countNullCaret(root, f.src) === 0)
+    const got = pointToSource(root, f.src, rr.left + 40, rr.top + 4)
+    ok('[emptyH1] click maps to end of prefix (2)', got === 2, got)
+  }
+  {
+    const { f, root } = await mountIn('quoteEmpty')
+    const rr = root.getBoundingClientRect()
+    const cr = caretRect(root, f.src, 2)
+    ok('[quoteEmpty] caretRect non-null', !!cr && cr.height >= 12, cr ? `${cr.top}/${cr.height}` : 'null')
+    ok('[quoteEmpty] caretRect every offset non-null', countNullCaret(root, f.src) === 0)
+    const got = pointToSource(root, f.src, rr.left + 40, rr.top + 4)
+    ok('[quoteEmpty] click maps to end of > prefix (2)', got === 2, got)
+  }
+  {
+    const { f, root } = await mountIn('taskEmpty')
+    const li = root.querySelector('li'), lr = li.getBoundingClientRect()
+    const cr = caretRect(root, f.src, f.src.length)
+    ok('[taskEmpty] li has line-box height (empty task clickable)', lr.height >= 20, `${lr.height}`)
+    ok('[taskEmpty] caretRect non-null at li line', !!cr && cr.height >= 12, cr ? `${cr.top}/${cr.height}` : 'null')
+    ok('[taskEmpty] caretRect every offset non-null', countNullCaret(root, f.src) === 0)
+    const got = pointToSource(root, f.src, lr.left + 80, lr.top + lr.height / 2)
+    ok('[taskEmpty] click maps to task end (6)', got === f.src.length && got === 6, got)
+  }
+  {
+    const { f, root } = await mountIn('listTwo')
+    const lis = [...root.querySelectorAll('li')]
+    const cr6 = caretRect(root, f.src, 6)
+    ok('[listTwo] caret at empty second item end uses second li line', !!cr6 && Math.abs(cr6.top - lis[1].getBoundingClientRect().top) < 2, cr6 ? `${cr6.top} vs ${lis[1].getBoundingClientRect().top}` : 'null')
+    const cr0 = caretRect(root, f.src, 0)
+    const l1 = lis[0].getBoundingClientRect()
+    ok('[listTwo] caret at first item stays on first li line (not second)', !!cr0 && cr0.top >= l1.top - 0.5 && cr0.top < l1.bottom, cr0 ? `${cr0.top} vs [${l1.top},${l1.bottom}]` : 'null')
+    const lr2 = lis[1].getBoundingClientRect()
+    const got = pointToSource(root, f.src, lr2.left + 80, lr2.top + lr2.height / 2)
+    ok('[listTwo] click second empty li -> 6 (not first item end)', got === 6, got)
+    const got0 = pointToSource(root, f.src, lis[0].getBoundingClientRect().left + 80, lis[0].getBoundingClientRect().top + lis[0].getBoundingClientRect().height / 2)
+    ok('[listTwo] click first item text stays on first item (<=3)', got0 != null && got0 <= 3, got0)
+  }
+
+  // ---- 第三轮：UX2-07 嵌套行内标记展开（真实 Rust HTML + 真 DOM + 真 caret.ts） ----
+  {
+    const INLINE = /^(STRONG|B|EM|I|CODE|DEL|S|A|MARK)$/i
+    const rpMap = (p) => {
+      const n = p.text.length
+      const m = new Array(n + 1)
+      if (!n) return [0]
+      m[0] = p.starts[0]
+      for (let d = 1; d < n; d++) m[d] = p.starts[d] === p.starts[d - 1] && p.ends[d] === p.ends[d - 1] ? p.ends[d] : p.starts[d]
+      m[n] = p.ends[n - 1]
+      return m
+    }
+    const revealCases = [
+      { name: 'revealStrongEm', sel: '#content .blk strong', marks: ['**', '*', '*', '**'], inner: { em: 1 }, expectText: '**粗体 *斜体* 后**' },
+      { name: 'revealStrongCode', sel: '#content .blk strong', marks: ['**', '`', '`', '**'], inner: { code: 1 }, expectText: '**粗体 `code` 后**' },
+      { name: 'revealDelEm', sel: '#content .blk del', marks: ['~~', '*', '*', '~~'], inner: { em: 1 }, expectText: '~~删除 *斜体* 后~~' },
+      { name: 'revealLinkStrong', sel: '#content .blk a', marks: ['[', '**', '**', '](https://e.com)'], inner: { strong: 1 }, expectText: '[**粗体** 链接](https://e.com)' },
+      { name: 'revealNestedLink', sel: '#content .blk a', marks: ['[', '**', '**', '`', '`', '](https://e.com)'], inner: { strong: 1, code: 1 }, expectText: '[**粗体** 和 `代码`](https://e.com)' },
+      { name: 'revealLinkEntity', sel: '#content .blk a', marks: ['[', '](https://e.com)'], inner: {}, expectText: '[© 链接](https://e.com)' },
+      { name: 'revealStrongEntity', sel: '#content .blk strong', marks: ['**', '**'], inner: {}, expectText: '**a © b**' },
+      { name: 'revealStrongEscape', sel: '#content .blk strong', marks: ['**', '**'], inner: {}, expectText: '**a * b**' },
+      { name: 'revealStrongLink', sel: '#content .blk strong', marks: ['**', '[', '](https://e.com)', '**'], inner: { a: 1 }, expectText: '**[链接](https://e.com) 粗**' },
+    ]
+    for (const c of revealCases) {
+      const { f, root } = await mountIn(c.name)
+      root.classList.add('blk')
+      const el = root.querySelector(c.sel)
+      const rr = el.getAttribute('data-src').split(':').map(Number)
+      const raw = f.src.slice(rr[0], rr[1])
+      const inner = [...el.querySelectorAll('[data-src]')].filter((x) => INLINE.test(x.tagName)).filter((x) => {
+        const [s, e] = x.getAttribute('data-src').split(':').map(Number)
+        return s >= rr[0] && e <= rr[1] && !(s === rr[0] && e === rr[1])
+      })
+      const origHtml = el.innerHTML
+      el.classList.add('md-inline-reveal')
+      replaceWithReveal(el, raw, inner, rr[0])
+      await frame()
+      const label = `[${c.name}]`
+      const markTexts = [...el.querySelectorAll('.md-mark')].map((m) => m.textContent)
+      ok(`${label} all syntax marks -> .md-mark in order`, JSON.stringify(markTexts) === JSON.stringify(c.marks), JSON.stringify(markTexts))
+      let innerOk = true
+      for (const [tag, n] of Object.entries(c.inner)) if (el.querySelectorAll(tag).length !== n) innerOk = false
+      ok(`${label} inner format nodes preserved`, innerOk, [...el.querySelectorAll('strong,em,code,del,a')].map((x) => x.tagName).join(','))
+      ok(`${label} visible text preserves marks + decodes entity`, el.textContent === c.expectText, JSON.stringify(el.textContent))
+      if (c.name.includes('Entity')) ok(`${label} no literal &copy; shown`, !el.textContent.includes('&copy;'), el.textContent)
+      ok(`${label} marks weaker than outer style (.md-mark reset)`, await (async () => {
+        const mk = el.querySelector('.md-mark')
+        if (!mk) return false
+        const cs = getComputedStyle(mk)
+        return cs.fontWeight === '400' && cs.fontStyle === 'normal' && cs.textDecorationLine === 'none' && cs.opacity === '0.55'
+      })())
+      const rp = revealProjection(raw)
+      const dm = rpMap(rp)
+      ok(`${label} reveal projection matches DOM text`, rp.text === el.textContent, JSON.stringify(rp.text))
+      // DOM 文本边界 → 源码偏移（含实体原子、内层元素边界、标记字面）
+      const nodes = []
+      const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+      while (w.nextNode()) nodes.push(w.currentNode)
+      let domLen = 0
+      for (const n of nodes) domLen += n.data.length
+      const at = (d) => {
+        let acc = 0
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i]
+          if (d < acc + n.data.length || i === nodes.length - 1) return { node: n, off: Math.max(0, Math.min(d - acc, n.data.length)) }
+          acc += n.data.length
+        }
+        return null
+      }
+      let badBack = []
+      for (let d = 0; d <= domLen; d++) {
+        const p = at(d)
+        const got = p ? domToSource(root, f.src, p.node, p.off) : null
+        const want = rr[0] + dm[d]
+        if (got !== want) { if (badBack.length < 4) badBack.push(`d=${d} got=${got} want=${want}`); }
+      }
+      ok(`${label} every DOM boundary maps back to exact source offset`, badBack.length === 0 && domLen === rp.text.length, badBack.join('; '))
+      // 源码偏移 → DOM 位置 + caretRect 非空（展开态）。元素尾端点 e 在真实 drawCaret 里先收起展开（syncInlineReveal
+      // 半开区间）再映射，所以展开态只测 [s, e)，端点用收起后的 DOM 校验。
+      let badFwd = [], nullPos = 0, nullRect = 0
+      for (let off = 0; off < raw.length; off++) {
+        const pos = sourceToDom(root, f.src, rr[0] + off)
+        if (!pos) { nullPos++; continue }
+        const back = domToSource(root, f.src, pos.node, pos.off)
+        const wantDom = sourceOffsetToDomExact(rp, off)
+        if (back !== rr[0] + dm[wantDom]) { if (badFwd.length < 4) badFwd.push(`off=${off} back=${back} want=${rr[0] + dm[wantDom]}`) }
+      }
+      for (let off = 0; off <= raw.length; off++) if (!caretRect(root, f.src, rr[0] + off)) nullRect++
+      ok(`${label} sourceToDom non-null for every revealed offset`, nullPos === 0, `${nullPos}/${raw.length} null`)
+      ok(`${label} source→DOM→source consistent in revealed state`, badFwd.length === 0, badFwd.join('; '))
+      ok(`${label} caretRect non-null for every revealed offset (incl. endpoints)`, nullRect === 0, `${nullRect} null`)
+      // 收起态（离开元素）：端点 e 仍映射回自身（光标可停在元素后）
+      el.innerHTML = origHtml
+      el.classList.remove('md-inline-reveal')
+      await frame()
+      const endPos = sourceToDom(root, f.src, rr[0] + raw.length)
+      const endBack = endPos ? domToSource(root, f.src, endPos.node, endPos.off) : null
+      ok(`${label} collapsed boundary e maps back to element end`, endBack === rr[0] + raw.length, `${endBack} vs ${rr[0] + raw.length}`)
+    }
+  }
+
   await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'caret', results }) })
 })
 </script></body></html>

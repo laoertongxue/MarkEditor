@@ -51,6 +51,7 @@ import {
   tableDataIndex,
   tableDeleteRowAt,
   tableInsertColAt,
+  tableInsertColTarget,
   tableMerge,
   tableNav,
   tableRowCount,
@@ -2397,7 +2398,9 @@ function wireInput() {
           // 右键保留已框选的单元格（合并要用）：点在选区内保留；点在未选区/表外重置或清空。
           const cell = t.closest?.('td,th') as HTMLTableCellElement | null
           const table = cell?.closest('table') as HTMLTableElement | null
-          if (table && Number.isFinite(index)) {
+          // 只对顶层可编辑表维护框选：容器表（引用/列表）、嵌套表、只读不画高亮/不留陈旧 cellRange（F-06/F-12/只读）。
+          const tableEditable = !!table && !readOnly && (isTable(activeRaw) || isHtmlTable(activeRaw))
+          if (table && Number.isFinite(index) && tableEditable) {
             const hit = cellAt(table, cell!)
             if (hit) {
               if (e.shiftKey && cellRange?.table === table) {
@@ -6401,6 +6404,13 @@ async function setReadOnly(on: boolean): Promise<void> {
   readOnly = on
   proxy.ta.readOnly = on
   srcMode.readOnly = on
+  // 只读时不暴露表格列宽手柄/框选（wireTable 只读早退）；退出只读后重挂已挂载块补回接线。
+  if (on) {
+    clearCellRange()
+    content.querySelectorAll('.col-resize').forEach((n) => n.remove())
+  } else {
+    void v?.refreshMounted()
+  }
   renderStats(on ? '只读模式：开（不能编辑）' : '只读模式：关')
 }
 
@@ -7385,6 +7395,7 @@ function mutateBlock(
   map: (src: string) => string,
   caret?: (next: string) => number | null,
 ): Promise<void> {
+  if (readOnly) return Promise.resolve()
   const tab = tid()
   const job = enqueueTabEdit(tab, async () => {
     const src =
@@ -7753,6 +7764,8 @@ function applyTableWidths(el: HTMLElement, src: string): void {
 const wiredTables = new WeakSet<HTMLTableElement>()
 
 function wireTable(el: HTMLElement, index: number, src: string): void {
+  // 只读不挂列宽手柄/框选监听；容器表（引用/列表）与嵌套表在 isTable/isHtmlTable 已拒绝（F-06/F-12）。
+  if (readOnly || (!isTable(src) && !isHtmlTable(src))) return
   const table = el.querySelector('table')
   if (!table) return
   // 接线标记挂在每次重渲染都会重建的 <table> 上（不是跨 innerHTML 存活的 .blk）：
@@ -7770,6 +7783,7 @@ function wireTable(el: HTMLElement, index: number, src: string): void {
     const grip = document.createElement('div')
     grip.className = 'col-resize'
     grip.addEventListener('pointerdown', (e) => {
+      if (readOnly) return
       e.preventDefault()
       e.stopPropagation()
       const startX = e.clientX
@@ -7795,6 +7809,7 @@ function wireTable(el: HTMLElement, index: number, src: string): void {
     cell.appendChild(grip)
   })
   table.addEventListener('pointerdown', (e) => {
+    if (readOnly) return
     if ((e.target as HTMLElement).closest('.col-resize')) return
     // 右键 pointerdown 不清掉已框选的 cellRange（右键菜单还要拿它合并）；未选区在 contextmenu 里重置。
     if (e.button !== 0) return
@@ -7808,7 +7823,7 @@ function wireTable(el: HTMLElement, index: number, src: string): void {
     paintCellRange(table)
   })
   table.addEventListener('pointerover', (e) => {
-    if ((e.buttons & 1) === 0 || cellRange?.table !== table) return
+    if (readOnly || (e.buttons & 1) === 0 || cellRange?.table !== table) return
     const hit = cellAt(table, e.target as Element)
     if (!hit) return
     cellRange = { index, table, r0: cellRange.r0, c0: cellRange.c0, r1: hit.r, c1: hit.c }
@@ -8052,88 +8067,101 @@ function showEditorContextMenu(x: number, y: number, target: HTMLElement): void 
   }
   const table = target.closest?.('table') as HTMLTableElement | null
   if (table && Number.isFinite(index)) {
-    // 用右键点到的真实单元格行列定位；不再依赖可能陈旧/属于别的块的 caretRaw。
-    const cell = target.closest?.('td,th') as HTMLTableCellElement | null
-    const tableKind = table.dataset.tableKind || (index === activeBlock && isHtmlTable(activeRaw) ? 'html' : 'md')
-    const htmlTable = tableKind === 'html'
-    let clickedRow = -1
-    let clickedCol = -1
-    const clickedCellIndex = cell ? cell.cellIndex : -1
-    if (cell) {
-      if (htmlTable) {
-        // 合并后的 HTML 表：colspan/rowspan 会移位，按视觉网格取行与列尾；新列插在列尾之后。
-        const pos = tableCellGridPos(table, cell)
-        clickedRow = pos.row
-        clickedCol = pos.col + pos.colspan - 1
-      } else {
-        clickedRow = cell.parentElement instanceof HTMLTableRowElement ? cell.parentElement.rowIndex : -1
-        clickedCol = cell.cellIndex
-      }
-    }
-    if (!htmlTable) {
-      // 合并后的 HTML 表对齐降级为安全 no-op（菜单隐藏）；Markdown 表照旧。
-      items.push({ label: '左对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'left')) })
-      items.push({ label: '居中', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'center')) })
-      items.push({ label: '右对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'right')) })
-    }
-    items.push({
-      label: '下方加一行',
-      onPick: () =>
-        void mutateBlock(
-          index,
-          (src) => tableAddRow(src),
-          (next) => tableCellStartAtIndex(next, tableRowCount(next) - 1, 0),
-        ),
-    })
-    items.push({
-      label: '右侧加一列',
-      onPick: () =>
-        void mutateBlock(
-          index,
-          (src) => tableInsertColAt(src, clickedCol >= 0 ? clickedCol : 0),
-          (next) => {
-            const at =
-              htmlTable && clickedCellIndex >= 0
-                ? tableCellStartAtIndex(next, Math.max(0, clickedRow), clickedCellIndex + 1)
-                : tableCellStart(next, Math.max(0, clickedRow), clickedCol >= 0 ? clickedCol + 1 : 1)
-            return at ?? tableCellStartAtIndex(next, 0, 0)
-          },
-        ),
-    })
-    if (clickedRow > 0) {
+    const blockSrc = index === activeBlock ? activeRaw : ''
+    if (!isTable(blockSrc) && !isHtmlTable(blockSrc)) {
+      // 引用/列表内嵌表、手写嵌套表：不暴露会拆容器/插错表的编辑项（F-06/F-12）。
       items.push({
-        label: '删除此行',
+        label: '引用/列表内的表格暂不支持表格操作',
+        onPick: () => renderStats('引用/列表内的表格暂不支持表格操作'),
+      })
+      items.push({ sep: true })
+    } else if (readOnly) {
+      // 只读：不提供表格编辑项（也不让拖宽/合并改 DOM）。
+      items.push({ label: '只读模式：不能修改表格', onPick: () => renderStats('只读模式：不能修改表格') })
+      items.push({ sep: true })
+    } else {
+      // 用右键点到的真实单元格行列定位；不再依赖可能陈旧/属于别的块的 caretRaw。
+      const cell = target.closest?.('td,th') as HTMLTableCellElement | null
+      const tableKind = table.dataset.tableKind || (index === activeBlock && isHtmlTable(activeRaw) ? 'html' : 'md')
+      const htmlTable = tableKind === 'html'
+      let clickedRow = -1
+      let clickedCol = -1
+      if (cell) {
+        if (htmlTable) {
+          // 合并后的 HTML 表：colspan/rowspan 会移位，按视觉网格取行与列尾；新列插在列尾之后。
+          const pos = tableCellGridPos(table, cell)
+          clickedRow = pos.row
+          clickedCol = pos.col + pos.colspan - 1
+        } else {
+          clickedRow = cell.parentElement instanceof HTMLTableRowElement ? cell.parentElement.rowIndex : -1
+          clickedCol = cell.cellIndex
+        }
+      }
+      if (!htmlTable) {
+        // 合并后的 HTML 表对齐降级为安全 no-op（菜单隐藏）；Markdown 表照旧。
+        items.push({ label: '左对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'left')) })
+        items.push({ label: '居中', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'center')) })
+        items.push({ label: '右对齐', onPick: () => void mutateBlock(index, (src) => tableAlign(src, 'right')) })
+      }
+      items.push({
+        label: '下方加一行',
         onPick: () =>
           void mutateBlock(
             index,
-            (src) => tableDeleteRowAt(src, clickedRow),
-            (next) => tableCellStartAtIndex(next, Math.min(clickedRow, Math.max(0, tableRowCount(next) - 1)), 0),
+            (src) => tableAddRow(src),
+            (next) => tableCellStartAtIndex(next, tableRowCount(next) - 1, 0),
           ),
       })
-    }
-    if (
-      !htmlTable &&
-      cellRange &&
-      cellRange.table === table &&
-      (cellRange.r0 !== cellRange.r1 || cellRange.c0 !== cellRange.c1)
-    ) {
-      const range = cellRange
-      const top = Math.min(range.r0, range.r1)
-      const left = Math.min(range.c0, range.c1)
       items.push({
-        label: '合并单元格',
-        onPick: () => {
+        label: '右侧加一列',
+        onPick: () =>
           void mutateBlock(
             index,
-            (src) => tableMerge(src, range.r0, range.c0, range.r1, range.c1),
-            (next) => tableCellStart(next, top, left),
-          )
-          cellRange = null
-          paintCellRange(table)
-        },
+            (src) => tableInsertColAt(src, clickedCol >= 0 ? clickedCol : 0),
+            (next) => {
+              // 新格落点 = tableInsertColTarget 的视觉列（colspan 内部会挪到跨列格之后，F-09）；
+              // 按视觉列查新格，不再用 DOM 子格序号 +1（跨列时会指到旧格）。
+              const target = tableInsertColTarget(next, clickedCol >= 0 ? clickedCol : 0)
+              const at = tableCellStart(next, Math.max(0, clickedRow), target)
+              return at ?? tableCellStartAtIndex(next, 0, 0)
+            },
+          ),
       })
+      if (clickedRow > 0) {
+        items.push({
+          label: '删除此行',
+          onPick: () =>
+            void mutateBlock(
+              index,
+              (src) => tableDeleteRowAt(src, clickedRow),
+              (next) => tableCellStartAtIndex(next, Math.min(clickedRow, Math.max(0, tableRowCount(next) - 1)), 0),
+            ),
+        })
+      }
+      if (
+        !htmlTable &&
+        cellRange &&
+        cellRange.table === table &&
+        (cellRange.r0 !== cellRange.r1 || cellRange.c0 !== cellRange.c1)
+      ) {
+        const range = cellRange
+        const top = Math.min(range.r0, range.r1)
+        const left = Math.min(range.c0, range.c1)
+        items.push({
+          label: '合并单元格',
+          onPick: () => {
+            void mutateBlock(
+              index,
+              (src) => tableMerge(src, range.r0, range.c0, range.r1, range.c1),
+              (next) => tableCellStart(next, top, left),
+            )
+            cellRange = null
+            paintCellRange(table)
+          },
+        })
+      }
+      items.push({ sep: true })
     }
-    items.push({ sep: true })
   }
   const wiki = target.closest?.('a.md-wikilink') as HTMLAnchorElement | null
   const link = !wiki ? (target.closest?.('a[href]') as HTMLAnchorElement | null) : null

@@ -15,6 +15,7 @@ import {
   tableColWidths,
   tableDeleteRowAt,
   tableInsertColAt,
+  tableInsertColTarget,
   tableMerge,
   tableNav,
   tableRowCount,
@@ -137,6 +138,50 @@ async function main() {
   const escSrc = '| 甲 \\| 乙 | 丙 |\n| --- | --- |\n| 1 \\| 2 | 3 |'
   ok('escaped pipe col count', tableColIndex(escSrc, escSrc.indexOf('乙')) === 0 && tableColIndex(escSrc, escSrc.indexOf('3')) === 1)
   ok('escaped pipe insert col does not split', tableInsertColAt(escSrc, 0) === '| 甲 \\| 乙 |  | 丙 |\n| --- | --- | --- |\n| 1 \\| 2 |  | 3 |')
+
+  // 6) F-09：插列边界落在 colspan 内部 → 表头/表体新格必须在同一视觉列（真几何）
+  const b1 = '<table>\n<thead><tr><th colspan="2">AB</th><th>C</th></tr></thead>\n<tbody><tr><td>1</td><td>2</td><td>3</td></tr></tbody>\n</table>'
+  const tb0 = render(b1)
+  const b0 = { ab: tb0.rows[0].cells[0].getBoundingClientRect(), c: tb0.rows[0].cells[1].getBoundingClientRect(), one: tb0.rows[1].cells[0].getBoundingClientRect(), three: tb0.rows[1].cells[2].getBoundingClientRect() }
+  ok('F-09 setup: AB spans cols 0-1, C aligns with 3', Math.abs(b0.c.left - b0.three.left) <= 1.5 && b0.ab.width > b0.one.width * 1.5, `c.left=${b0.c.left.toFixed(1)} 3.left=${b0.three.left.toFixed(1)} AB.w=${b0.ab.width.toFixed(1)} 1.w=${b0.one.width.toFixed(1)}`)
+  const b1src = tableInsertColAt(b1, 0)
+  const b1i = render(b1src)
+  ok('F-09 target moves boundary past the spanning cell', tableInsertColTarget(b1, 0) === 2 && tableInsertColTarget(b1, 1) === 2)
+  ok('F-09 structure: AB + new th + C / 1,2,new td,3', texts(b1i.rows[0]).join('|') === 'AB||C' && texts(b1i.rows[1]).join('|') === '1|2||3', `${texts(b1i.rows[0]).join('|')} / ${texts(b1i.rows[1]).join('|')}`)
+  const newTh = b1i.rows[0].cells[1].getBoundingClientRect()
+  const newTd = b1i.rows[1].cells[2].getBoundingClientRect()
+  ok('F-09 geometry: new th and new td share the same left (one visual column)', Math.abs(newTh.left - newTd.left) <= 1.5, `th.left=${newTh.left.toFixed(1)} td.left=${newTd.left.toFixed(1)}`)
+  const abA = b1i.rows[0].cells[0].getBoundingClientRect()
+  const oneA = b1i.rows[1].cells[0].getBoundingClientRect()
+  const twoA = b1i.rows[1].cells[1].getBoundingClientRect()
+  const cA = b1i.rows[0].cells[2].getBoundingClientRect()
+  const threeA = b1i.rows[1].cells[3].getBoundingClientRect()
+  ok('F-09 original data stays aligned: 1 under AB, 2 inside AB right half, 3 under C', Math.abs(abA.left - oneA.left) <= 1.5 && twoA.left > oneA.left + 1 && twoA.right <= abA.right + 1.5 && Math.abs(cA.left - threeA.left) <= 1.5 && cA.left > newTd.left + 1, `AB=${abA.left.toFixed(1)}..${abA.right.toFixed(1)} 1=${oneA.left.toFixed(1)} 2=${twoA.left.toFixed(1)}..${twoA.right.toFixed(1)} new=${newTd.left.toFixed(1)} C=${cA.left.toFixed(1)} 3=${threeA.left.toFixed(1)}`)
+  const b1Caret = tableCellStart(b1src, 1, 2)
+  const b1Typed = render(typeAt(b1src, b1Caret, 'D'))
+  ok('F-09 insert-col caret types into the new body cell, not old 3', b1Typed.rows[1].cells[2].textContent === 'D' && b1Typed.rows[1].cells[3].textContent === '3', texts(b1Typed.rows[1]).join('|'))
+  const hm = '<table>\n<colgroup><col><col style="width:180px"><col></colgroup>\n<thead><tr><th colspan="2">AB</th><th>C</th></tr></thead>\n<tbody><tr><td>1</td><td>2</td><td>3</td></tr></tbody>\n</table>\n<!-- mo-cols: 0,180,0 -->'
+  const hi = tableInsertColAt(hm, 0)
+  const thi = render(hi)
+  const hcols = [...thi.querySelectorAll('colgroup col')].map((c) => c.style.width)
+  ok('F-09 colgroup widths shift with adjusted boundary', hcols.join(',') === ',180px,,' && tableColWidths(hi).join(',') === '0,180,0,0', `${hcols.join(',')} widths=${tableColWidths(hi).join(',')}`)
+  const hiNewTh = thi.rows[0].cells[1].getBoundingClientRect()
+  const hiNewTd = thi.rows[1].cells[2].getBoundingClientRect()
+  ok('F-09 combined span+widths: new th/td still share left', Math.abs(hiNewTh.left - hiNewTd.left) <= 1.5, `th.left=${hiNewTh.left.toFixed(1)} td.left=${hiNewTd.left.toFixed(1)}`)
+
+  // 7) F-11：mo-cols 只认表尾；单元格字面注释保留；表+空行+注释加行紧贴表体
+  const cellComment = '| a | b |\n| --- | --- |\n| <!-- mo-cols: 111,222 --> | 2 |'
+  ok('F-11 cell literal mo-cols is not column widths', tableColWidths(cellComment).length === 0)
+  const cellSized = tableSetColWidth(cellComment, 0, 150)
+  ok('F-11 setWidth keeps literal cell comment', cellSized.includes('| <!-- mo-cols: 111,222 --> | 2 |') && tableColWidths(cellSized).join(',') === '150,0' && cellSized.endsWith('<!-- mo-cols: 150,0 -->'), JSON.stringify(cellSized))
+  const blank = '| a | b |\n| --- | --- |\n| 1 | 2 |\n\n<!-- mo-cols: 100,0 -->'
+  const blankAdded = tableAddRow(blank)
+  ok('F-11 addRow inserts directly after last table row (before blank/comment)', blankAdded === '| a | b |\n| --- | --- |\n| 1 | 2 |\n|  |  |\n\n<!-- mo-cols: 100,0 -->' && tableRowCount(blankAdded) === 3, JSON.stringify(blankAdded))
+  ok('F-11 table+blank+comment widths remain readable', tableColWidths(blank).join(',') === '100,0' && tableColWidths(blankAdded).join(',') === '100,0')
+
+  // 8) F-12：嵌套表拒绝；外层块操作不触碰内层表
+  const nested = '<table>\n<thead><tr><th>A</th><th>B</th></tr></thead>\n<tbody>\n<tr><td><table><tr><td>inner</td></tr></table></td><td>x</td></tr>\n<tr><td>y</td><td>z</td></tr>\n</tbody>\n</table>'
+  ok('F-12 nested table rejected and operations are no-ops', !isHtmlTable(nested) && tableAddRow(nested) === nested && tableInsertColAt(nested, 0) === nested && tableDeleteRowAt(nested, 1) === nested && tableRowCount(nested) === 0)
 }
 
 // 单独拆一个函数只是为了让 “no-op” 断言读起来明确
@@ -144,10 +189,12 @@ function tableAlignNoop(src) {
   return tableAlign(src, 'center') === src
 }
 
+const resultOrigin = `http://127.0.0.1:${new URLSearchParams(location.search).get('result') || '1421'}`
+
 main().then(async () => {
-  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'table', results }) })
+  await fetch(`${resultOrigin}/result`, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'table', results }) })
 }).catch(async (e) => {
   results.push({ name: 'harness exception', ok: false, detail: String(e && e.stack || e) })
-  await fetch('http://127.0.0.1:1421/result', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'table', results }) })
+  await fetch(`${resultOrigin}/result`, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ kind: 'table', results }) })
 })
 </script></body></html>

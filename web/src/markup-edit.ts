@@ -1,20 +1,38 @@
 /** 表格与图片的单次源码改写。整块仍是一块。 */
 
-const COLS_MARK = /<!--\s*mo-cols:\s*([\d,\s]+)\s*-->/g
 const MO_COLS_LINE = /^\s*<!--\s*mo-cols:[\s\S]*?-->\s*$/
 
+/** 顶层 GFM 表行最多缩进 3 个空格；`>`、列表项、4+ 缩进/tab 都是容器或代码块（F-06）。 */
+function isTopLevelTableRow(line: string): boolean {
+  if (!/^ {0,3}\S/.test(line)) return false
+  const body = line.replace(/^ {0,3}/, '')
+  return !body.startsWith('>') && !/^(?:[-+*]|\d+[.)])[ \t]+/.test(body)
+}
+
+// shortcut: 表格操作仅支持顶层表；引用/列表内嵌表与嵌套 HTML 表只读不接线，需要时再升级为 prefix-aware / depth-aware。
 export function isTable(src: string): boolean {
   const lines = src
     .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l && !MO_COLS_LINE.test(l))
+    .map((l) => l.replace(/\r$/, '').trim())
+    .filter((l) => l)
   if (lines.length < 2 || !lines[0]!.includes('|')) return false
-  return isSep(lines[1]!)
+  if (!isSep(lines[1]!)) return false
+  // GFM：表头与分隔行格数必须一致，否则 comrak 不认成表（F-06 疑似 #3）。
+  if (rowCellRanges(lines[0]!).length !== rowCellRanges(lines[1]!).length) return false
+  // 只接受顶层表：引用/列表内嵌表、缩进代码里的表没有可靠的前缀改写（F-06）。
+  return src
+    .split('\n')
+    .map((l) => l.replace(/\r$/, ''))
+    .filter((l) => l.includes('|'))
+    .every(isTopLevelTableRow)
 }
 
 /** 合并后的表是原始 HTML（`<table>`），不再走 GFM 解析。 */
 export function isHtmlTable(src: string): boolean {
-  return /^\s*<table\b[^>]*>[\s\S]*<\/table\s*>/i.test(src)
+  // 只接受顶层、非嵌套的 `<table>`：容器内表（F-06）与手写嵌套表（F-12）的 DOM 操作会落错。
+  if (!/^ {0,3}<table\b/i.test(src)) return false
+  if ((src.match(/<table\b/gi) ?? []).length !== 1) return false
+  return /<\/table\s*>/i.test(src)
 }
 
 type Cell = { start: number; end: number; sep: boolean }
@@ -95,7 +113,60 @@ function mdRows(src: string, includeSep: boolean): MdRow[] {
   return rows
 }
 
+type ColsTail = { start: number; end: number; values: number[] }
+
+/**
+ * 表尾的整行 `mo-cols` 注释：位于最后一个表格行之后（可隔空行、可多行、可多条），
+ * 单元格内/表前的同样文本不算（F-11）。`start` 是首条注释行首，`end` 是源码末尾。
+ */
+function trailingCols(src: string, tableEnd: number): ColsTail | null {
+  const tail = src.slice(tableEnd)
+  const re = /<!--\s*mo-cols:\s*([\d,\s]+?)\s*-->/g
+  let m: RegExpExecArray | null
+  let prev = 0
+  let first = -1
+  let values: number[] | null = null
+  while ((m = re.exec(tail))) {
+    const gap = tail.slice(prev, m.index)
+    // 注释必须独占整行：与表行/上一条注释之间只隔空白且至少有一个换行。
+    if (!/^\s*$/.test(gap) || !gap.includes('\n')) break
+    let after = m.index + m[0].length
+    while (after < tail.length && (tail[after] === ' ' || tail[after] === '\t')) after++
+    if (after < tail.length && tail[after] !== '\n' && tail[after] !== '\r') break
+    if (first < 0) first = prev + gap.lastIndexOf('\n') + 1
+    values = m[1]!
+      .split(',')
+      .map((x) => Number(x.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 0)
+    prev = after
+  }
+  if (first < 0 || values == null || !/^\s*$/.test(tail.slice(prev))) return null
+  return { start: tableEnd + first, end: src.length, values }
+}
+
+/** 表格源码的结束偏移（HTML 为最后一个 `</table>` 之后；Markdown 为最后一个表格行行尾）。 */
+function tableEndOffset(src: string): number | null {
+  if (isHtmlTable(src)) return parseHtmlTable(src)?.closeEnd ?? null
+  if (!isTable(src)) return null
+  const rows = mdRows(src, true)
+  const last = rows[rows.length - 1]
+  if (!last) return null
+  const line = last.line.endsWith('\r') ? last.line.slice(0, -1) : last.line
+  return last.lineStart + line.length
+}
+
+/** 只替换表尾列宽注释（保留单元格内字面注释）；`keepTrailingNewline` 沿用插列旧行为。 */
+function writeTrailingCols(out: string, widths: number[], keepTrailingNewline: boolean): string {
+  const eol = eolOf(out)
+  const end = tableEndOffset(out)
+  const tail = end != null ? trailingCols(out, end) : null
+  let base = tail ? out.slice(0, tail.start) : out
+  base = base.replace(/[ \t\r\n]+$/, '')
+  return `${base}${eol}<!-- mo-cols: ${widths.join(',')} -->${keepTrailingNewline ? eol : ''}`
+}
+
 function tableCells(src: string): Cell[] {
+  if (!isTable(src)) return []
   const cells: Cell[] = []
   for (const row of mdRows(src, true)) {
     for (const r of row.cells) {
@@ -194,6 +265,7 @@ export function tableCellStart(src: string, row: number, col: number): number | 
     if (!cell) return null
     return contentStart(src, cell.contentStart, cell.contentEnd)
   }
+  if (!isTable(src)) return null
   const rows = mdRows(src, false)
   const r = rows[row]
   const range = r?.cells[col]
@@ -208,6 +280,7 @@ export function tableCellStartAtIndex(src: string, row: number, cell: number): n
     const c = info?.rows[row]?.cells[cell]
     return c ? contentStart(src, c.contentStart, c.contentEnd) : null
   }
+  if (!isTable(src)) return null
   return tableCellStart(src, row, cell)
 }
 
@@ -223,6 +296,7 @@ export function tableCaretCell(src: string, at: number): { row: number; cell: nu
     }
     return null
   }
+  if (!isTable(src)) return null
   const rows = mdRows(src, false)
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r]!
@@ -237,12 +311,15 @@ export function tableCaretCell(src: string, at: number): { row: number; cell: nu
 /** 追加一行：Markdown 加在表体末尾（列宽注释之前）；合并后的 HTML 表加在 `</tbody>`/`</table>` 前，列数正确。 */
 export function tableAddRow(src: string): string {
   if (isHtmlTable(src)) return htmlAddRow(src)
+  if (!isTable(src)) return src
   const eol = eolOf(src)
   const lines = src.replace(/\r?\n$/, '').split(/\r?\n/)
-  let at = lines.length
-  while (at > 0 && MO_COLS_LINE.test(lines[at - 1]!)) at--
-  const header = lines.slice(0, at).find((l) => l.includes('|') && !MO_COLS_LINE.test(l))
-  if (!header) return src
+  const rows = mdRows(src, true)
+  const last = rows[rows.length - 1]
+  if (!last) return src
+  // 插在最后一个表格行之后、空行/表尾列宽注释之前（F-11）：Rust 才把新行留在表内并保住注释位置。
+  const at = src.slice(0, last.lineStart).split('\n').length
+  const header = rows[0]!.line.replace(/\r$/, '')
   const cols = Math.max(1, rowCellRanges(header).length)
   // 无外竖线表的新空行若写成 `  |  `，comrak 会判成表外段落；带一次外竖线仍属同一张表（F-04）。
   const row = `|${'  |'.repeat(cols)}`
@@ -258,6 +335,7 @@ export function tableDeleteRow(src: string, at: number): string {
     if (!info || !row || row.index === 0) return src
     return removeHtmlRow(src, info, row)
   }
+  if (!isTable(src)) return src
   const eol = eolOf(src)
   const lines = src.split(/\r?\n/)
   let pos = 0
@@ -318,11 +396,8 @@ export function tableInsertColAt(src: string, col: number): string {
   if (widths.length) {
     // 插列必须同步移动列宽（新空列占 0，原宽度随原列右移），否则 180px 落到新空列（F-08）。
     widths.splice(Math.min(target + 1, widths.length), 0, 0)
-    const eol = eolOf(src)
     const hadNl = /\r?\n$/.test(src)
-    out = out.replace(/\r?\n?<!--\s*mo-cols:[\s\S]*?-->[ \t]*(?:\r?\n)?$/, '')
-    out = out.replace(/[ \t\r\n]+$/, '')
-    out += `${eol}<!-- mo-cols: ${widths.join(',')} -->${hadNl ? eol : ''}`
+    out = writeTrailingCols(out, widths, hadNl)
   }
   return out
 }
@@ -346,6 +421,7 @@ export function tableDeleteRowAt(src: string, rowIndex: number): string {
     if (!info || !row) return src
     return removeHtmlRow(src, info, row)
   }
+  if (!isTable(src)) return src
   const rows = mdRows(src, false)
   const target = rows[rowIndex]
   if (!target) return src
@@ -357,6 +433,7 @@ export function tableDeleteRowAt(src: string, rowIndex: number): string {
  */
 export function tableAlign(src: string, align: 'left' | 'center' | 'right'): string {
   if (isHtmlTable(src)) return src
+  if (!isTable(src)) return src
   const lines = src.split('\n')
   let pipeRows = 0
   const sepIdx = lines.findIndex((line) => {
@@ -423,6 +500,8 @@ type HtmlTableInfo = {
 }
 
 function parseHtmlTable(src: string): HtmlTableInfo | null {
+  // 嵌套表（外层块里出现第二个 `<table`）不支持：正则列/行索引会落进内层表（F-12）。
+  if ((src.match(/<table\b/gi) ?? []).length !== 1) return null
   const open = /<table\b[^>]*>/i.exec(src)
   if (!open || open.index !== src.length - src.trimStart().length) return null
   const openStart = open.index
@@ -545,6 +624,7 @@ function removeHtmlRow(src: string, info: HtmlTableInfo, row: HtmlRowInfo): stri
 }
 
 function htmlAddRow(src: string): string {
+  if (!isHtmlTable(src)) return src
   const info = parseHtmlTable(src)
   if (!info) return src
   const cols = Math.max(1, info.cols)
@@ -562,28 +642,46 @@ function htmlAddRow(src: string): string {
   return `${before}${sep}${row}${nl}${after}`
 }
 
+/** 插列的视觉列目标：边界落在任意跨列单元格内部时，挪到这些跨列格之后的最大列尾（F-09）。 */
+function htmlInsertBoundary(info: HtmlTableInfo, col: number): number {
+  const req = Math.max(0, Number.isFinite(col) ? Math.floor(col) : 0)
+  let boundary = Math.min(info.cols, req + 1)
+  for (let again = true; again; ) {
+    again = false
+    for (const row of info.rows) {
+      for (const c of row.cells) {
+        if (c.col < boundary && boundary < c.col + c.colspan) {
+          boundary = c.col + c.colspan
+          again = true
+        }
+      }
+    }
+  }
+  return Math.min(info.cols, boundary)
+}
+
+/** `tableInsertColAt` 对应的新列视觉列号（0-based）：main.ts 的 caret 回调按它定位新格（F-09）。 */
+export function tableInsertColTarget(src: string, col: number): number {
+  if (isHtmlTable(src)) {
+    const info = parseHtmlTable(src)
+    return info ? htmlInsertBoundary(info, col) : 0
+  }
+  if (!isTable(src)) return 0
+  const width = Math.max(1, ...mdRows(src, true).map((r) => r.cells.length))
+  const req = Number.isFinite(col) ? Math.floor(col) : 0
+  return Math.max(0, Math.min(width - 1, req)) + 1
+}
+
 function htmlInsertCol(src: string, col: number): string {
+  if (!isHtmlTable(src)) return src
   const info = parseHtmlTable(src)
   if (!info || !info.rows.length) return src
-  const req = Number.isFinite(col) ? Math.floor(col) : 0
-  const boundary = Math.max(0, Math.min(info.cols, req + 1))
+  const boundary = htmlInsertBoundary(info, col)
   const inserts: { at: number; html: string }[] = []
   for (const row of info.rows) {
-    let k = row.cells.length
-    for (let ci = 0; ci < row.cells.length; ci++) {
-      const c = row.cells[ci]!
-      if (c.col >= boundary) {
-        k = ci
-        break
-      }
-      if (c.col + c.colspan <= boundary) {
-        k = ci + 1
-        continue
-      }
-      // 新列边界落在某个跨列单元格内部：插在该格之后（不拆内容）。
-      k = ci + 1
-      break
-    }
+    // 统一插在首个「视觉列 >= boundary」的格之前；跨列格不会被劈开（boundary 已避开其内部）。
+    let k = row.cells.findIndex((c) => c.col >= boundary)
+    if (k < 0) k = row.cells.length
     const hasTh = row.cells.some((c) => c.tag === 'th') || (row.cells.length === 0 && row.index === 0 && info.rows.some((r) => r.cells.some((c) => c.tag === 'th')))
     const cellHtml = hasTh ? '<th></th>' : '<td></td>'
     const at = k < row.cells.length ? row.cells[k]!.start : row.cells.length ? row.cells[row.cells.length - 1]!.end : row.openEnd
@@ -607,11 +705,8 @@ function htmlInsertCol(src: string, col: number): string {
   if (existingWidths.length) {
     const widths = [...existingWidths]
     widths.splice(Math.min(boundary, widths.length), 0, 0)
-    const eol = eolOf(src)
     const hadNl = /\r?\n$/.test(src)
-    out = out.replace(/\r?\n?<!--\s*mo-cols:[\s\S]*?-->[ \t]*(?:\r?\n)?$/, '')
-    out = out.replace(/[ \t\r\n]+$/, '')
-    out += `${eol}<!-- mo-cols: ${widths.join(',')} -->${hadNl ? eol : ''}`
+    out = writeTrailingCols(out, widths, hadNl)
   }
   return out
 }
@@ -621,9 +716,12 @@ function eolOf(src: string): string {
 }
 
 function htmlSetColWidth(src: string, col: number, w: number): string {
-  let body = src.replace(/\r?\n?<!--\s*mo-cols:[\s\S]*?-->/g, '').replace(/\s+$/, '')
-  const info = parseHtmlTable(body)
+  if (!isHtmlTable(src)) return src
+  const info = parseHtmlTable(src)
   if (!info) return src
+  const tail = trailingCols(src, info.closeEnd)
+  // 只删表尾的列宽注释；表格单元格/内部字面 `<!-- mo-cols -->` 保留（F-11）。
+  let body = (tail ? src.slice(0, tail.start) : src).replace(/\s+$/, '')
   const existing = tableColWidths(src)
   const cgRe = /<colgroup\b[^>]*>([\s\S]*?)<\/colgroup\s*>/i
   const cgMatch = cgRe.exec(body)
@@ -719,8 +817,13 @@ function sanitizeHtmlTag(raw: string): string | null {
     if (closing) return '</a>'
     const href = attrValue(attrs, 'href')
     const title = attrValue(attrs, 'title')
+    const name = attrValue(attrs, 'name')
     const safe = href != null ? safeUrl(unescapeMd(href)) : null
-    if (safe == null) return ''
+    if (safe == null) {
+      // 无 href 的锚点：保留安全的 name（comrak 的 `<a name="x">y</a>` 不再只剩悬空闭标签）。
+      if (name != null && name.trim() !== '') return `<a name="${escText(name)}">`
+      return ''
+    }
     return `<a href="${escText(safe)}"${title != null ? ` title="${escText(title)}"` : ''}>`
   }
   if (tag === 'img') {
@@ -752,8 +855,9 @@ function readBracket(s: string, i: number): { text: string; end: number } | null
   return null
 }
 
-function readLinkDest(s: string, i: number): { url: string; end: number } | null {
+function readLinkDest(s: string, i: number): { url: string; title: string; end: number } | null {
   let j = i + 1
+  let title = ''
   while (j < s.length && /\s/.test(s[j]!)) j++
   let url = ''
   if (s[j] === '<') {
@@ -801,21 +905,34 @@ function readLinkDest(s: string, i: number): { url: string; end: number } | null
     const close = s[j] === '(' ? ')' : s[j]
     j++
     while (j < s.length && s[j] !== close) {
-      if (s[j] === '\\') j++
+      if (s[j] === '\\' && j + 1 < s.length) {
+        const nxt = s[j + 1]!
+        // 与 Markdown 转义一致：标点转义还原成字面（`\"` → `"`），其余保留反斜杠。
+        title += /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/.test(nxt) ? nxt : '\\' + nxt
+        j += 2
+        continue
+      }
+      title += s[j]
       j++
     }
     if (s[j] === close) j++
     while (j < s.length && /\s/.test(s[j]!)) j++
   }
   if (s[j] !== ')') return null
-  return { url, end: j + 1 }
+  return { url, title, end: j + 1 }
 }
 
-/** 轻量但覆盖编辑器常见写法的单元格内联 Markdown → HTML（合并后仍是渲染结果，不是字面源码）。 */
-function mdInlineToHtml(s: string): string {
+/** 图片 alt 的纯文本形态：与 comrak 对齐——去掉强调/删除线/代码/链接标记，还原 `\|` 等转义，实体保留。 */
+function mdAltText(s: string): string {
+  return mdInlineToHtml(s, true)
+}
+
+/** 轻量但覆盖编辑器常见写法的单元格内联 Markdown → HTML（合并后仍是渲染结果，不是字面源码）；`plain` 输出纯文本。 */
+function mdInlineToHtml(s: string, plain = false): string {
   const len = s.length
   let out = ''
   let i = 0
+  let anchors = 0
   while (i < len) {
     const ch = s[i]!
     // 反斜杠转义：\| \* \[ \` 等 → 字面
@@ -846,7 +963,7 @@ function mdInlineToHtml(s: string): string {
         // GFM 表格里代码跨度内的字面竖线也必须写成 \|（否则先被分格）；渲染时还原为 |。
         code = code.replace(/\\\|/g, '|')
         if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) code = code.slice(1, -1)
-        out += `<code>${escHtml(code)}</code>`
+        out += plain ? escHtml(code) : `<code>${escHtml(code)}</code>`
         i = found + n
         continue
       }
@@ -868,8 +985,9 @@ function mdInlineToHtml(s: string): string {
             end += wm[0].length
           }
           const url = safeUrl(unescapeMd(dest.url), true)
-          if (url) out += `<img src="${escText(url)}" alt="${escText(br.text)}"${width ? ` width="${width}"` : ''}>`
-          else out += escText(br.text)
+          if (plain) out += mdAltText(br.text)
+          else if (url) out += `<img src="${escText(url)}" alt="${mdAltText(br.text)}"${width ? ` width="${width}"` : ''}>`
+          else out += mdAltText(br.text)
           i = end
           continue
         }
@@ -883,7 +1001,8 @@ function mdInlineToHtml(s: string): string {
       if (s[i + 1] === '[') {
         const end = s.indexOf(']]', i + 2)
         if (end > i + 2) {
-          out += escText(s.slice(i, end + 2))
+          // GFM 表格里双链别名写作 `[[Note\|alias]]`；渲染时还原 `\|`，否则 enhanceWikilinks 目标变 `Note\`。
+          out += escText(unescapeMd(s.slice(i, end + 2)))
           i = end + 2
           continue
         }
@@ -893,8 +1012,15 @@ function mdInlineToHtml(s: string): string {
         const dest = readLinkDest(s, br.end)
         if (dest) {
           const url = safeUrl(unescapeMd(dest.url))
-          if (url) out += `<a href="${escText(url)}">${mdInlineToHtml(br.text)}</a>`
-          else out += mdInlineToHtml(br.text)
+          if (plain) out += mdInlineToHtml(br.text, true)
+          else if (url) {
+            const title = dest.title ? ` title="${escText(unescapeMd(dest.title))}"` : ''
+            out += `<a href="${escText(url)}"${title}>`
+            anchors++
+            out += mdInlineToHtml(br.text)
+            anchors--
+            out += '</a>'
+          } else out += mdInlineToHtml(br.text)
           i = dest.end
           continue
         }
@@ -907,9 +1033,23 @@ function mdInlineToHtml(s: string): string {
     if (ch === '<') {
       const m = RAW_TAG.exec(s.slice(i))
       if (m) {
+        if (plain) {
+          out += escText(m[0])
+          i += m[0].length
+          continue
+        }
         const clean = sanitizeHtmlTag(m[0])
         if (clean != null) {
-          out += clean
+          if (clean === '</a>') {
+            // 只关掉真实输出过的开标签：不安全的 `<a href=javascript:>` 不能留悬空 `</a>`。
+            if (anchors > 0) {
+              out += clean
+              anchors--
+            }
+          } else {
+            if (clean.startsWith('<a ')) anchors++
+            out += clean
+          }
           i += m[0].length
           continue
         }
@@ -923,8 +1063,15 @@ function mdInlineToHtml(s: string): string {
       let run = 1
       while (s[i + run] === ch) run++
       const emLike = ch === '*' || ch === '_'
-      const valid = emLike || run === 2
-      const mrun = emLike ? run : 2
+      const strike = ch === '~'
+      // comrak：单个或两个 `~` 是删除线；3+ 个波浪线整体当字面（`~~~x~~~` 不是 del）。
+      if (strike && run > 2) {
+        out += escText(ch.repeat(run))
+        i += run
+        continue
+      }
+      const valid = emLike || (strike ? run <= 2 : run === 2)
+      const mrun = emLike ? run : strike ? run : 2
       const openerOk =
         valid &&
         i + mrun < len &&
@@ -964,7 +1111,7 @@ function mdInlineToHtml(s: string): string {
               j > i + mrun &&
               !/\s/.test(s[j - 1]!) &&
               (ch !== '_' || k >= len || !/[A-Za-z0-9]/.test(s[k]!)) &&
-              (emLike ? (mrun === 1 ? clen === 1 : clen >= mrun) : clen >= 2)
+              (emLike ? (mrun === 1 ? clen === 1 : clen >= mrun) : strike ? clen === mrun : clen >= mrun)
             if (closes) {
               close = j
               break
@@ -975,13 +1122,14 @@ function mdInlineToHtml(s: string): string {
           j++
         }
         if (close > i + mrun) {
-          const inner = mdInlineToHtml(s.slice(i + mrun, close))
-          if (ch === '~') out += `<del>${inner}</del>`
+          const inner = mdInlineToHtml(s.slice(i + mrun, close), plain)
+          if (plain) out += inner
+          else if (ch === '~') out += `<del>${inner}</del>`
           else if (ch === '=') out += `<mark>${inner}</mark>`
           else if (mrun >= 3) out += `<strong><em>${inner}</em></strong>`
           else if (mrun === 2) out += `<strong>${inner}</strong>`
           else out += `<em>${inner}</em>`
-          i = close + (emLike ? mrun : 2)
+          i = close + mrun
           continue
         }
       }
@@ -1051,6 +1199,7 @@ export function tableDataIndex(src: string, at: number): number {
 
 /** 光标所在视觉列号（0-based）；ragged 行按本行格序号算。 */
 export function tableColIndex(src: string, at: number): number {
+  if (!isTable(src)) return 0
   for (const row of mdRows(src, false)) {
     for (let c = 0; c < row.cells.length; c++) {
       const r = row.cells[c]!
@@ -1062,14 +1211,10 @@ export function tableColIndex(src: string, at: number): number {
 
 /** 列宽写在表后的注释里（合并后的 HTML 表也保留该注释，或退而读 `<colgroup>`）。占位 0 不丢。 */
 export function tableColWidths(src: string): number[] {
-  const matches = [...src.matchAll(COLS_MARK)]
-  const m = matches[matches.length - 1]
-  if (m) {
-    return m[1]!
-      .split(',')
-      .map((x) => Number(x.trim()))
-      .filter((n) => Number.isFinite(n) && n >= 0)
-  }
+  // 只认表尾整行注释：数据格内/表前的 `<!-- mo-cols -->` 不是列宽（F-11）。
+  const end = tableEndOffset(src)
+  const tail = end != null ? trailingCols(src, end) : null
+  if (tail) return tail.values
   if (isHtmlTable(src)) {
     const cg = /<colgroup\b[^>]*>([\s\S]*?)<\/colgroup\s*>/i.exec(src)
     if (!cg) return []
@@ -1088,6 +1233,7 @@ export function tableColWidths(src: string): number[] {
 export function tableSetColWidth(src: string, col: number, px: number): string {
   const w = Math.max(48, Math.min(1200, Math.round(px)))
   if (isHtmlTable(src)) return htmlSetColWidth(src, col, w)
+  if (!isTable(src)) return src
   const c = Math.max(0, Number.isFinite(col) ? Math.floor(col) : 0)
   const sepLines = src.split('\n')
   let pipeRows = 0
@@ -1106,10 +1252,8 @@ export function tableSetColWidth(src: string, col: number, px: number): string {
   const current = tableColWidths(src)
   const widths = Array.from({ length: Math.max(cols, c + 1) }, (_, i) => current[i] || 0)
   widths[c] = w
-  const eol = eolOf(src)
   let pRows = 0
   const body = src
-    .replace(/\r?\n?<!--\s*mo-cols:[\s\S]*?-->/g, '')
     .split('\n')
     .map((line) => {
       if (!line.includes('|') || MO_COLS_LINE.test(line)) return line
@@ -1123,8 +1267,8 @@ export function tableSetColWidth(src: string, col: number, px: number): string {
       })
     })
     .join('\n')
-    .replace(/\s*$/, '')
-  return `${body}${eol}<!-- mo-cols: ${widths.join(',')} -->`
+  // 只删/重写表尾列宽注释；数据格里的字面 `<!-- mo-cols -->` 原样保留（F-11）。
+  return writeTrailingCols(body, widths, false)
 }
 
 /**
@@ -1133,7 +1277,7 @@ export function tableSetColWidth(src: string, col: number, px: number): string {
  * colspan/rowspan 保留；被 rowspan 完全覆盖的行不输出空 `<tr>`；列宽保留为 `<colgroup>` + 注释。
  */
 export function tableMerge(src: string, r0: number, c0: number, r1: number, c1: number): string {
-  if (isHtmlTable(src)) return src
+  if (isHtmlTable(src) || !isTable(src)) return src
   const rows: string[][] = []
   let sepCells: string[] = []
   let pipeRows = 0

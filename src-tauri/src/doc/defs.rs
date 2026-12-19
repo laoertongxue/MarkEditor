@@ -166,6 +166,10 @@ fn starts_block(content: &str, can_interrupt: bool) -> bool {
     if fence_open_of(content).is_some() {
         return true;
     }
+    // `$$` 数学块围栏：能打断段落 / 脚注续行，下一行重新开块（R-05）。
+    if is_math_fence(content) {
+        return true;
+    }
     // 分隔线：3 个以上同样的 `*` `-` `_`（中间只允许空白）
     if let Some(c) = content.chars().next() {
         if matches!(c, '*' | '-' | '_')
@@ -230,7 +234,16 @@ pub(crate) fn verbatim_kind(line: &str) -> Option<Verbatim> {
     if indent_cols(line) >= 4 {
         return Some(Verbatim::IndentedCode);
     }
-    let content = line.trim_start().trim_end_matches(['\r', '\n']);
+    let body = line.trim_start().trim_end_matches(['\r', '\n']);
+    // 容器行里也能开围栏 / HTML / 数学块（`>~~~`、`- ``` `）：先剥掉容器前缀再判。
+    // 不剥 → `>~~~]` 与 `>]` 都返回 None，容器里引入围栏后 `>[l]:` 变成真定义却
+    // 不会触发重扫（R-10）。
+    let (stripped, consumed) = strip_container_prefix(body);
+    let content = if consumed > 0 {
+        stripped.trim_start()
+    } else {
+        body
+    };
     if is_math_fence(content) {
         return Some(Verbatim::Math);
     }
@@ -556,6 +569,63 @@ fn starts_container(content: &str) -> bool {
         return b.len() == i + 1 || b[i + 1] == b' ' || b[i + 1] == b'\t';
     }
     false
+}
+
+/// 这一行是不是 GitHub 风格 callout 的标记行（comrak `alerts` 扩展的 `> [!NOTE]`）。
+///
+/// 只用于编辑后判断「这一行还是不是 alert」：`>[!NOTE]` 与 `>[!XOTE]` 的
+/// `LineKind` 都是 Container、`verbatim_kind` 都是 None，但 Alert 是独立顶层节点，
+/// 容器里的 `[l]: url` 是不是定义会跟着翻转（R-09）。
+pub(crate) fn is_alert_line(line: &str) -> bool {
+    let s = line.trim_end_matches(['\r', '\n']);
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+    }
+    if cols > 3 {
+        return false;
+    }
+    let content = s.trim_start_matches([' ', '\t']);
+    let Some(after_gt) = content.strip_prefix('>') else {
+        return false;
+    };
+    // comrak 只在单个 `>`（fence_length == 1）时认 alert；`>>` 是普通引用。
+    if after_gt.starts_with('>') {
+        return false;
+    }
+    // `>` 后最多 4 列空白（comrak CODE_INDENT）；接着必须是 `[!TYPE]`。
+    let mut spaces = 0usize;
+    let mut rest = after_gt;
+    loop {
+        match rest.chars().next() {
+            Some(' ') => {
+                spaces += 1;
+                rest = &rest[1..];
+            }
+            Some('\t') => {
+                spaces = 4 - ((cols + 1 + spaces) % 4);
+                rest = &rest[1..];
+            }
+            _ => break,
+        }
+    }
+    if spaces > 4 {
+        return false;
+    }
+    let Some(rest) = rest.strip_prefix("[!") else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    let ty = &rest[..end];
+    ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"]
+        .iter()
+        .any(|t| ty.eq_ignore_ascii_case(t))
 }
 
 /// 这一行是不是**围栏代码块**的围栏行（``` / ~~~，3 个以上）。
@@ -1100,12 +1170,20 @@ pub fn used_labels(src: &str) -> UsedDefs {
         let inner = &src[i + 1..close];
         if let Some(name) = inner.strip_prefix('^') {
             if !name.is_empty() {
-                out.footnotes.push(name.to_lowercase());
+                let key = name.to_lowercase();
+                // 同一块里重复引用（含脚注定义自引用）只算一次：否则
+                // `patch_footnote_value` 会对同一个 `<li id="fn-x">` 反复加 value（R-13）。
+                if !out.footnotes.contains(&key) {
+                    out.footnotes.push(key);
+                }
             }
         }
         // `[^a b]` 这类含空白的标签不是脚注，但可能是标签带 `^` 的链接引用。
         if !inner.is_empty() {
-            out.refs.push(inner.to_lowercase());
+            let key = inner.to_lowercase();
+            if !out.refs.contains(&key) {
+                out.refs.push(key);
+            }
         }
         i = close + 1;
     }
@@ -1903,5 +1981,74 @@ mod tests {
         let defs = DocDefs::scan(src);
         assert_eq!(defs.footnote("a").unwrap().ix, 1);
         assert_eq!(defs.footnote("b").unwrap().ix, 2);
+    }
+
+    /// R-05：脚注续行遇到 `$$` 数学块围栏要停；`math` 状态开/关对称，
+    /// 闭合的 `$$` 不能被当成开围栏吞掉后面的定义。
+    #[test]
+    fn 脚注续行遇到数学块围栏要停() {
+        // 最小复现 1：脚注紧贴数学块，数学块后的 `[a]:` 必须是真定义
+        for src in [
+            "[^f]: 内容\n$$\nx + y\n$$\n[a]: http://example.com/a\n\n正文 [a]\n",
+            "[^f]: 内容\n$$\n1. x\n$$\n[a]: http://example.com/a\n\n正文 [a]\n",
+        ] {
+            let defs = DocDefs::scan(src);
+            assert_eq!(defs.footnotes.len(), 1, "{src:?}: {:?}", defs.footnotes);
+            assert_eq!(defs.refs.len(), 1, "{src:?} 数学块后的定义要认：{:?}", defs.refs);
+            assert_eq!(defs.refs[0].label, "a");
+            assert_eq!(&src[defs.refs[0].start..defs.refs[0].end], "[a]: http://example.com/a");
+            let d = scan_def_lines(src);
+            assert!(
+                d.iter().any(|x| x.is_footnote && x.label == "f" && &src[x.start..x.end] == "[^f]: 内容"),
+                "{src:?} 脚注范围不该吞掉数学块：{:?}",
+                d.iter().map(|x| (x.label, x.start, x.end)).collect::<Vec<_>>()
+            );
+        }
+
+        // 最小复现 2（fuzz seed 1029 最小化）：`1. 2` 在数学块内不再被当成列表打断脚注；
+        // 开 `$$` 正常进入 math、闭 `$$` 正常退出 math。
+        for src in [
+            "[^ẞ]:\n$$\n1. 2\n$$\n<!l>\n[p]:.\n\n正文 [p]\n",
+            "[^ẞ]:\n$$\n2\n1. $$\nr\n<!l>\n[p]:.\n\n正文 [p]\n",
+        ] {
+            let defs = DocDefs::scan(src);
+            let d = scan_def_lines(src);
+            assert!(
+                d.iter().any(|x| x.is_footnote && x.label == "ẞ" && &src[x.start..x.end] == "[^ẞ]:"),
+                "{src:?} 脚注只该有首行：{:?}",
+                d.iter().map(|x| (x.label, x.is_footnote, x.start, x.end)).collect::<Vec<_>>()
+            );
+            if src.contains("1. 2") {
+                // 数学块正常闭合 → 后面的 `[p]:.` 是真定义
+                assert_eq!(defs.refs.len(), 1, "{src:?}: {:?}", defs.refs);
+                assert_eq!(&src[defs.refs[0].start..defs.refs[0].end], "[p]:.");
+            } else {
+                // 闭围栏被列表标记带偏 → 整个后半段都在 math 里，`[p]:.` 不是定义
+                assert!(defs.refs.is_empty(), "{src:?}: {:?}", defs.refs);
+            }
+        }
+    }
+
+    /// R-10：容器行里的围栏 / HTML / `$$` 也要被 `verbatim_kind` 认出来。
+    #[test]
+    fn 容器行里的原样块起始要认() {
+        assert_eq!(verbatim_kind(">~~~]"), Some(Verbatim::Fence('~', 3, true)));
+        assert_eq!(verbatim_kind("> - ```"), Some(Verbatim::Fence('`', 3, false)));
+        assert_eq!(verbatim_kind("- ```"), Some(Verbatim::Fence('`', 3, false)));
+        assert_eq!(verbatim_kind("> <div>"), Some(Verbatim::Html("div".into())));
+        assert_eq!(verbatim_kind("> $$"), Some(Verbatim::Math));
+        assert_eq!(verbatim_kind(">]"), None);
+        assert_eq!(verbatim_kind("> 普通引用"), None);
+    }
+
+    /// R-13：`used_labels` 对同一标签去重（自引用定义头 + 内容重复只算一次）。
+    #[test]
+    fn 用到的标签去重() {
+        let used = used_labels("正文[^a] 再[^a]\n\n[^a]: 自己[^a] 与[^a]");
+        assert_eq!(used.footnotes, vec!["a".to_string()]);
+        assert_eq!(used.refs, vec!["^a".to_string()]);
+        let used = used_labels("[x] 与 [x] 与 [^y][^y]");
+        assert_eq!(used.footnotes, vec!["y".to_string()]);
+        assert_eq!(used.refs, vec!["x".to_string(), "^y".to_string()]);
     }
 }

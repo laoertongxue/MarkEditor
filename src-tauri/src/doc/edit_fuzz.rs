@@ -94,6 +94,22 @@ const LINES: &[&str] = &[
     "1. 有序项\n",
     "  - 嵌套项\n",
     "***\n", // 主题分隔线
+    // —— R-05：脚注紧贴 `$$` 数学块 + 列表 + 后续定义 ——
+    "[^f]: 内容\n$$\nx + y\n$$\n[a]: http://example.com/a\n\n正文 [a]\n",
+    "[^ẞ]:\n$$\n2\n$$\n<!l>\n[p]:.\n\n正文 [p]\n",
+    // —— R-08：多行定义续行由非法变合法（目标含空格 / 标题缺引号） ——
+    "[doc]:\n  https://exa mple.com\n\n正文 [doc]\n",
+    "[doc]:\n  https://example.com\n  'title\n\n正文 [doc]\n",
+    "[doc]:\n  https://example.com\n\n正文 [doc]\n",
+    // —— R-09：callout 标记变化（Alert ↔ Quote） ——
+    ">[!NOTE]\n[\n>[l]: http://example.com/l\n\n正文 [l]\n",
+    // —— R-10：容器行引入围栏 `>~~~` → 后面的 `>[l]:` 成真定义 ——
+    ">]\nl\n>[l]: http://example.com/l\n\n正文 [l]\n",
+    ">~~~\n>[a]: http://example.com/a\n>~~~\n\n正文 [a]\n",
+    // —— R-11：脚注定义末尾追加续行 ——
+    "[^f]:m\n\"\n",
+    // —— R-13：脚注定义自引用 ——
+    "正文[^a]\n\n[^a]: 内容里引用自己[^a]\n",
 ];
 
 /// 插入用的碎片——覆盖能把定义/引用**拆开**的最小改动。
@@ -125,6 +141,16 @@ const TOKENS: &[&str] = &[
     "[^f]: ",
     "[a]: ",
     "*",
+    // —— R-05/R-08/R-09/R-10/R-11 的最小改动碎片 ——
+    "1. ",
+    "$$",
+    "\n$$",
+    "ps://ex",
+    "'",
+    "!NOTE",
+    "[!NOTE]",
+    "[!XOTE]",
+    "https://example.com",
 ];
 
 /// 种子随机数（xorshift64）——为一个 PRNG 引依赖不划算。
@@ -148,14 +174,20 @@ impl Rng {
     }
 }
 
-type DefSig = (Vec<(String, u32, usize)>, Vec<(String, usize, usize)>);
+type DefSig = (
+    Vec<(String, u32, usize, usize)>,
+    Vec<(String, usize, usize)>,
+);
 
-/// 定义表的"可比签名"（见文件头：只比渲染用到的字段）。
+/// 定义表的"可比签名"。
+///
+/// 脚注 `end` 也进签名：渲染不用它，但 `refresh_defs` 的 overlap / 末尾追加判断
+/// 靠它；R-11 就是 end 陈旧（8 vs 10）而别的字段都对。
 fn sig(defs: &DocDefs) -> DefSig {
     (
         defs.footnotes
             .iter()
-            .map(|d| (d.label.clone(), d.ix, d.start))
+            .map(|d| (d.label.clone(), d.ix, d.start, d.end))
             .collect(),
         defs.refs
             .iter()

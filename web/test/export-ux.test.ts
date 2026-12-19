@@ -56,8 +56,11 @@ assert.ok(/foldMarksApplied/.test(main) && /void v\?\.refreshMounted\(\)/.test(b
 assert.ok(/est_chars\?: number/.test(virtual) && /list_items\?: number/.test(virtual) && /list_depth\?: number/.test(virtual) && /table_cols\?: number/.test(virtual) && /max_cell_chars\?: number/.test(virtual), 'BlockMeta declares optional Rust estimator fields')
 assert.ok(/return \{ \.\.\.m, u16_start: m\.u16_start \+ adj\.bias \}/.test(virtual), 'readU16 preserves new fields when shifted')
 const est = between(virtual, 'export function estimateHeight(', 'export function deriveCharsPerLine(')
-for (const token of ['b.est_chars ?? b.chars', 'b.list_items ?? b.lines', 'b.list_depth ?? 1', 'b.table_cols ?? 2', 'b.max_cell_chars ?? est', 'b.lines - 2', '22.5']) {
+for (const token of ['b.est_chars ?? b.chars', 'b.list_items ?? b.lines', 'b.list_depth ?? 1', 'b.front_matter', 'b.list_item_chars', 'b.list_loose', 'b.list_code_lines', 'b.table_rows', 'b.table_row_chars', 'b.html_table', 'b.para_chars']) {
   assert.ok(est.includes(token), `estimateHeight missing ${token}`)
+}
+for (const token of ['b.table_cols || b.table_col_chars?.length || 2', 'b.max_cell_chars ??', 'b.lines - 2', 'b.table_row_breaks', 'b.table_col_chars', 'HTML_LINE_H']) {
+  assert.ok(virtual.includes(token), `estimator missing ${token}`)
 }
 assert.ok(/font-family:var\(--md-body-font, var\(--md-font\)\)/.test(virtual), 'calibrate probe follows body font (UX-12)')
 assert.ok(/中文字符测试样本/.test(virtual), 'calibrate probe uses CJK-dominant sample')

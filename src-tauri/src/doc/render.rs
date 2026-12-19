@@ -563,6 +563,10 @@ fn patch_footnote_value(html: &mut String, defs: &DocDefs, used: &UsedDefs) {
         }
         let needle = format!("id=\"fn-{}\"", href_label(&f.label));
         if let Some(at) = html.find(&needle) {
+            // 去重兜底：同一个 `<li>` 已经写过 value 就不再叠一层。
+            if html[at + needle.len()..].starts_with(" value=\"") {
+                continue;
+            }
             let rep = format!(
                 "id=\"fn-{}\" value=\"{}\"",
                 href_label(&f.label),
@@ -1380,4 +1384,47 @@ fn 单块渲染与整篇解析一致_脚注的各种摆法() {
         assert!(h3.starts_with("<table data-src=\"0:"), "{}", h3);
     }
 
+    /// R-13：脚注定义块自引用（一次 / 多次 / 非 ASCII）时 `<li>` 只能有一个 `value`。
+    #[test]
+    fn 自引用脚注定义value不重复() {
+        for (label, enc, content) in [
+            ("a", "a", "内容里引用自己[^a]".to_string()),
+            ("a", "a", "自己[^a] 再[^a]".to_string()),
+            ("笔记", "%E7%AC%94%E8%AE%B0", "自引用[^笔记]".to_string()),
+            (
+                "笔记",
+                "%E7%AC%94%E8%AE%B0",
+                "两次[^笔记][^笔记]".to_string(),
+            ),
+        ] {
+            let src = format!("正文[^{label}]\n\n[^{label}]: {content}\n");
+            let doc = Document::new(&src);
+            let idx = BlockIndex::build(&doc);
+            let defs = DocDefs::scan(&src);
+            let def_block = idx
+                .blocks
+                .iter()
+                .find(|b| b.source(&doc).starts_with(&format!("[^{label}]:")))
+                .expect("找不到定义块");
+            let html = render_block(&doc, def_block, &defs);
+            assert!(
+                html.contains(&format!("id=\"fn-{enc}\" value=\"1\"")),
+                "{label}: 缺 value：{html}"
+            );
+            assert_eq!(
+                html.matches("value=\"").count(),
+                1,
+                "{label}/{content}: value 重复：{html}"
+            );
+            assert!(
+                !html.contains("value=\"1\" value=\"1\""),
+                "{label}/{content}: {html}"
+            );
+            // 正文里的自引用仍保留（不能被当成占位项清掉）
+            assert!(
+                html.matches(&format!("href=\"#fn-{enc}\"")).count() >= 1,
+                "{label}: 自引用链接丢了：{html}"
+            );
+        }
+    }
 }

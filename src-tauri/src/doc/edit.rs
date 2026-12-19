@@ -12,7 +12,8 @@ use serde::Serialize;
 
 use super::blocks::{meta_of, parse_slice_with_state, Block, BlockIndex, BlockKind, BlockMeta};
 use super::defs::{
-    is_table_delimiter, line_kind, parse_def_line, verbatim_kind, DocDefs, LineKind, Verbatim,
+    is_alert_line, is_table_delimiter, line_kind, parse_def_line, verbatim_kind, DocDefs, LineKind,
+    Verbatim,
 };
 use super::model::Document;
 use super::render::render_block;
@@ -239,6 +240,56 @@ fn edited_region(text: &str, start: usize, len: usize) -> (usize, usize) {
     (ls, le)
 }
 
+/// 编辑区是否落在某个「定义头 + 续行」的区域里（R-08）。
+///
+/// 多行目标 / 标题的续行由非法变合法时，之前根本没有 `DocDefs` 条目可重叠
+/// （规则 1/3/4/5 都看不到）→ 往上到空行（最多 64 行，跟 `following_nonblank`
+/// 对称）找像定义头的行：`[doc]:` 空 after 也算候选。
+fn region_in_def_run(text: &str, region: (usize, usize)) -> bool {
+    let mut cur = line_start_of(text, region.0);
+    for _ in 0..64 {
+        if cur == 0 {
+            return false;
+        }
+        let prev_end = cur - 1;
+        let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prev_line = &text[prev_start..prev_end];
+        if prev_line.trim().is_empty() {
+            return false;
+        }
+        if line_looks_like_def(prev_line) {
+            return true;
+        }
+        cur = prev_start;
+    }
+    false
+}
+
+/// 文末最后一个非空行所在的连续非空段起点（忽略文末单个换行）。
+fn trailing_nonblank_run_start(text: &str) -> Option<usize> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut end = text.len();
+    if text.as_bytes()[end - 1] == b'\n' {
+        end -= 1;
+    }
+    let mut run_start = None;
+    loop {
+        let ls = text[..end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line = &text[ls..end];
+        if line.trim().is_empty() {
+            break;
+        }
+        run_start = Some(ls);
+        if ls == 0 {
+            break;
+        }
+        end = ls - 1;
+    }
+    run_start
+}
+
 /// 编辑区间 `[from, to)` 有没有碰到脚注引用（`[^…]`）。
 ///
 /// 脚注编号是**文档级**的（按引用第一次出现的顺序算），
@@ -351,6 +402,9 @@ struct Before {
     fn_ref_in_block: bool,
     /// 旧编辑区有没有动到行首容器前缀（`>` / 列表项 / 缩进）。
     touches_container_prefix: bool,
+    /// 旧编辑区各行是不是 callout 标记行（`>[!NOTE]`）。
+    /// Alert ↔ Quote 会改变容器里 `[l]:` 的定义身份（R-09）。
+    alert_lines: Vec<bool>,
 }
 
 /// 撤销栈上限。再老的步骤丢掉，内存不跟着会话时长涨。
@@ -447,6 +501,11 @@ impl Editor {
         let eb = self.doc.utf16_to_byte(end as usize).max(sb);
         let removed = self.doc.text()[sb..eb].to_string();
         let inserted = self.normalize_eol(text);
+        // 文本没变（空编辑 / 同文替换）：不压撤销帧、不动 redo、不重扫定义，
+        // 只把当前光标所在块的现存状态回给前端（F9：空 edit 曾多压一层撤销帧）。
+        if removed == inserted {
+            return self.noop_out(sb + inserted.len());
+        }
 
         let mut merged = false;
         if merge {
@@ -607,21 +666,22 @@ impl Editor {
             }
             let _ = i == last_i;
         }
-        // 文末最后一块结尾的 ZWSP：只有历史里插入过 `\n\u{200b}` 占位才当占位
+        // 文末最后一块结尾的 ZWSP：只有**当前仍生效**的占位插入才当占位
         // （`hello\n\nx\u{200b}`：在占位前打字后 ZWSP 仍在块尾）。
-        if self.has_placeholder_insert_history() {
-            if let Some(b) = self.index.blocks.last() {
-                let src = b.source(&self.doc);
-                let trimmed = src.trim_end_matches(|c: char| c.is_whitespace());
-                let bytes = trimmed.as_bytes();
-                let mut end = bytes.len();
-                while end >= '\u{200b}'.len_utf8()
-                    && &bytes[end - '\u{200b}'.len_utf8()..end] == "\u{200b}".as_bytes()
-                {
-                    let a = b.start_byte + end - '\u{200b}'.len_utf8();
+        // 已撤销（redo 栈）或已被删掉的占位不能再据此刮正文 ZWSP（R-12）。
+        if let Some(b) = self.index.blocks.last() {
+            let src = b.source(&self.doc);
+            let trimmed = src.trim_end_matches(|c: char| c.is_whitespace());
+            let bytes = trimmed.as_bytes();
+            let mut end = bytes.len();
+            while end >= '\u{200b}'.len_utf8()
+                && &bytes[end - '\u{200b}'.len_utf8()..end] == "\u{200b}".as_bytes()
+            {
+                let a = b.start_byte + end - '\u{200b}'.len_utf8();
+                if self.trailing_zwsp_is_placeholder(a) {
                     spans.push((a, a + '\u{200b}'.len_utf8()));
-                    end -= '\u{200b}'.len_utf8();
                 }
+                end -= '\u{200b}'.len_utf8();
             }
         }
         if spans.is_empty() {
@@ -656,14 +716,32 @@ impl Editor {
         true
     }
 
-    /// 历史里有没有“换行 + 末尾 ZWSP”的占位插入（前端 Enter 占位格式）。
-    fn has_placeholder_insert_history(&self) -> bool {
-        let is_placeholder_insert = |ch: &Change| {
-            ch.inserted == "\u{200b}"
-                || ch.inserted.ends_with("\n\u{200b}")
-                || ch.inserted.ends_with("\r\n\u{200b}")
-        };
-        self.undo.iter().any(is_placeholder_insert) || self.redo.iter().any(is_placeholder_insert)
+    /// 文末当前位置 `at` 的 ZWSP 是不是**当前仍生效**的占位插入（前端 Enter 格式）。
+    ///
+    /// 沿 undo 栈反向把 `at` 映射回每一帧之前的位置：若它落在某帧 `inserted`
+    /// 末尾的 `\u{200b}`（`"\u{200b}"` / `…\n\u{200b}"`）→ 是占位。
+    /// 只看 undo 栈（redo 里是已撤销的占位）；走不回任何插入源（初始文档里就有）
+    /// → 是正文 ZWSP，不能刮（R-12）。
+    fn trailing_zwsp_is_placeholder(&self, at: usize) -> bool {
+        let mut q = at;
+        for ch in self.undo.iter().rev() {
+            let s = ch.start;
+            let il = ch.inserted.len();
+            let rl = ch.removed.len();
+            if q >= s + il {
+                q = q - il + rl;
+            } else if q >= s {
+                let off = q - s;
+                let bytes = ch.inserted.as_bytes();
+                if off > il || !ch.inserted.is_char_boundary(off) {
+                    return false;
+                }
+                let tail_ok =
+                    &bytes[off..] == "\u{200b}".as_bytes() && (off == 0 || bytes[off - 1] == b'\n');
+                return tail_ok;
+            }
+        }
+        false
     }
 
     /// 按即将删除的占位 span（当前文档坐标）改写撤销 / 重做记录。
@@ -1109,6 +1187,15 @@ impl Editor {
         (ctx_from, win_to - ctx_from + 1, win_new_len)
     }
 
+    /// 文本没变的编辑：不改任何状态，只回当前光标所在块（或空文档）的现状。
+    fn noop_out(&self, caret_byte: usize) -> EditOut {
+        if self.index.blocks.is_empty() {
+            return self.out(0, 0, 0, caret_byte, 0, false);
+        }
+        let b = self.block_of(caret_byte);
+        self.out(b, 1, 1, caret_byte, 0, false)
+    }
+
     /// 组装给前端的编辑结果。
     fn out(
         &self,
@@ -1231,7 +1318,9 @@ impl Editor {
         // 2. 编辑碰到了脚注引用 → 脚注编号可能变
         //    （不止"碰到的那个字符"：同一行里别处也有 `[^…]` 时，行身份一变
         //     就可能影响编号顺序 → 整行里有引用就保守重扫）
-        if !dirty && !self.defs.footnotes.is_empty() {
+        //    不要求"已有脚注定义"：`[^\]` + `:` 这类标签由 AST 才认得出，
+        //    编辑前没有定义可重叠，但编辑后可能长出第一个脚注定义（R-04.5）。
+        if !dirty {
             dirty = before.touched_ref
                 || before.fn_ref_in_line
                 || before.fn_ref_in_block
@@ -1242,6 +1331,30 @@ impl Editor {
         if !dirty {
             dirty = before.has_def_line
                 || text[region.0..region.1].lines().any(line_looks_like_def);
+        }
+        // 3b. 编辑区在某个定义头的续行区里（多行目标 / 标题由非法变合法）：
+        //     之前没有 DocDefs 条目可重叠 → 规则 1/3/4/5 都看不到（R-08）。
+        if !dirty {
+            dirty = region_in_def_run(text, region);
+        }
+        // 3c. callout 标记行变了（Alert ↔ Quote）：容器里的 `[l]:` 定义身份翻转（R-09）。
+        if !dirty {
+            let alert_lines: Vec<bool> = text[region.0..region.1]
+                .lines()
+                .map(is_alert_line)
+                .collect();
+            dirty = alert_lines != before.alert_lines;
+        }
+        // 3d. 脚注定义末尾追加：旧 `d.end` 之后、但在文末同一续行区，
+        //     AST 的 footnote end 会延长（R-11）。
+        if !dirty {
+            let edit_end = start + ins_len;
+            let content_end = text.len() - usize::from(text.ends_with('\n'));
+            if edit_end >= content_end {
+                if let Some(run_start) = trailing_nonblank_run_start(text) {
+                    dirty = self.defs.footnotes.iter().any(|d| d.end >= run_start);
+                }
+            }
         }
         // 4. 编辑区后面那条行的「块起始」身份可能翻转
         if !dirty {
@@ -1385,6 +1498,10 @@ impl Editor {
                 start,
                 removed.len(),
             ),
+            alert_lines: text[region.0..region.1]
+                .lines()
+                .map(is_alert_line)
+                .collect(),
         }
     }
 
@@ -3143,5 +3260,365 @@ fn matches_rebuild(e: &Editor) {
         assert_eq!(e.undo.len(), UNDO_LIMIT);
         assert!(e.doc.text().ends_with('x'));
         assert_eq!(e.doc.text().len(), UNDO_LIMIT + 30);
+    }
+
+    /// 增量维护的 defs（含脚注 end）/ 块索引 / HTML 必须跟整篇重建一致。
+    #[allow(clippy::type_complexity)]
+    fn assert_defs_and_index_match_fresh(e: &Editor, tag: &str) {
+        let fresh = Editor::new(e.doc.text());
+        let sig = |x: &Editor| {
+            (
+                x.defs
+                    .footnotes
+                    .iter()
+                    .map(|d| (d.label.clone(), d.ix, d.start, d.end))
+                    .collect::<Vec<_>>(),
+                x.defs
+                    .refs
+                    .iter()
+                    .map(|d| (d.label.clone(), d.start, d.end))
+                    .collect::<Vec<_>>(),
+                x.index
+                    .blocks
+                    .iter()
+                    .map(|b| {
+                        (
+                            format!("{:?}", b.kind),
+                            b.start_line,
+                            b.end_line,
+                            b.start_byte,
+                            b.end_byte,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            sig(e),
+            sig(&fresh),
+            "{tag}: 增量与重建不一致\n文本: {:?}",
+            e.doc.text()
+        );
+        if e.index.len() == fresh.index.len() {
+            assert_eq!(
+                e.blocks_html(0, e.index.len()),
+                fresh.blocks_html(0, fresh.index.len()),
+                "{tag}: HTML 与重建不一致\n文本: {:?}",
+                e.doc.text()
+            );
+        }
+    }
+
+    /// R-05：脚注续行遇 `$$` 停 + `math` 开关对称；最小例增量 vs 重建一致。
+    #[test]
+    fn 脚注续行遇数学块增量与重建一致() {
+        // 全量：数学块后的 `[a]:` 是真定义，正文渲染成链接
+        let src = "[^f]: 内容\n$$\nx + y\n$$\n[a]: http://example.com/a\n\n正文 [a]\n";
+        let e = Editor::new(src);
+        assert_eq!(e.defs.refs.len(), 1, "{:?}", e.defs.refs);
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(html.contains("href=\"http://example.com/a\""), "{html}");
+        assert!(!html.contains("data-sourcepos"), "{html}");
+
+        // 增量（fuzz seed 1029 最小化）：在 `$$` 块里插 `1. ` 后 `[p]:.` 的身份
+        // 随 math 状态变化，defs / 索引 / HTML 都要跟整篇重建一致。
+        for off in [0usize, 2usize] {
+            let raw = "[^ẞ]:\n$$\n2\n$$\rr\n<!l>\n[p]:.\n\n正文 [p]\n";
+            let mut e = Editor::new(raw);
+            let before = e.doc.text().to_string();
+            let at = e.doc.byte_to_utf16(before.find("2\n$$").unwrap() + off) as u32;
+            e.edit(at, at, "1. ");
+            assert_defs_and_index_match_fresh(&e, "R-05 增量");
+            e.undo().unwrap();
+            assert_defs_and_index_match_fresh(&e, "R-05 撤销");
+            e.redo().unwrap();
+            assert_defs_and_index_match_fresh(&e, "R-05 重做");
+        }
+    }
+
+    /// R-08：编辑多行定义的续行（目标去空格 / 标题补引号 / 撤销恢复）→ 重扫定义。
+    #[test]
+    fn 多行定义续行由非法变合法要重扫定义() {
+        // A：多行目标去空格后变合法
+        let mut e = Editor::new("[doc]:\n  https://exa mple.com\n\n正文 [doc]\n");
+        assert!(e.defs.refs.is_empty(), "前置：非法目标无定义");
+        let at = {
+            let t = e.doc.text().to_string();
+            e.doc.byte_to_utf16(t.find("exa mple").unwrap() + 3) as u32
+        };
+        let out = e.edit(at, at + 1, "");
+        assert!(out.defs_changed, "多行目标变合法要重扫");
+        assert_eq!(e.defs.refs.len(), 1, "{:?}", e.defs.refs);
+        assert_eq!(
+            &e.doc.text()[e.defs.refs[0].start..e.defs.refs[0].end],
+            "[doc]:\n  https://example.com"
+        );
+        assert_defs_and_index_match_fresh(&e, "R-08 A");
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(html.contains("href=\"https://example.com\""), "{html}");
+        // 撤销回非法目标：引用退回字面
+        let u = e.undo().unwrap();
+        assert!(u.defs_changed, "撤销也要重扫");
+        assert!(e.defs.refs.is_empty(), "{:?}", e.defs.refs);
+        assert_defs_and_index_match_fresh(&e, "R-08 A undo");
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(!html.contains("href=\"https://example.com\""), "{html}");
+        let r = e.redo().unwrap();
+        assert!(r.defs_changed);
+        assert_defs_and_index_match_fresh(&e, "R-08 A redo");
+
+        // B：标题续行补引号后变合法（定义范围要含 title 行）
+        let mut e = Editor::new("[doc]:\n  https://example.com\n  'title\n\n正文 [doc]\n");
+        let at = {
+            let t = e.doc.text().to_string();
+            e.doc.byte_to_utf16(t.find("'title\n").unwrap() + 6) as u32
+        };
+        let out = e.edit(at, at, "'");
+        assert!(out.defs_changed, "标题补引号变合法要重扫");
+        assert_eq!(e.defs.refs.len(), 1, "{:?}", e.defs.refs);
+        assert_eq!(
+            &e.doc.text()[e.defs.refs[0].start..e.defs.refs[0].end],
+            "[doc]:\n  https://example.com\n  'title'"
+        );
+        assert_defs_and_index_match_fresh(&e, "R-08 B");
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(html.contains("title=\"title\""), "缺 title：{html}");
+        let u = e.undo().unwrap();
+        assert!(u.defs_changed, "撤销标题引号也要重扫");
+        assert_eq!(e.defs.refs.len(), 1);
+        assert_eq!(
+            &e.doc.text()[e.defs.refs[0].start..e.defs.refs[0].end],
+            "[doc]:\n  https://example.com"
+        );
+        assert_defs_and_index_match_fresh(&e, "R-08 B undo");
+
+        // C（fuzz seed 172 同根）：把目标里的制表符替换成合法片段再撤销。
+        let mut e = Editor::new("[doc]:\n  htt\tample.com\n\n正文 [doc]\n");
+        assert!(e.defs.refs.is_empty());
+        let at = e.doc.byte_to_utf16(e.doc.text().find('\t').unwrap()) as u32;
+        let out = e.edit(at, at + 1, "ps://ex");
+        assert!(out.defs_changed, "逐字补全目标要重扫");
+        assert_eq!(e.defs.refs.len(), 1, "{:?}", e.defs.refs);
+        assert_defs_and_index_match_fresh(&e, "R-08 C edit");
+        let u = e.undo().unwrap();
+        assert!(u.defs_changed, "撤销回非法目标要重扫");
+        assert!(e.defs.refs.is_empty(), "{:?}", e.defs.refs);
+        assert_defs_and_index_match_fresh(&e, "R-08 C undo");
+        let r = e.redo().unwrap();
+        assert!(r.defs_changed);
+        assert_eq!(e.defs.refs.len(), 1);
+        assert_defs_and_index_match_fresh(&e, "R-08 C redo");
+    }
+
+    /// R-09：callout 标记 `>[!NOTE]` 改坏 / 改回 → 容器里的 `[l]:` 定义身份翻转，要重扫。
+    #[test]
+    fn callout标记变化要重扫定义() {
+        let src = ">[!NOTE]\n[\n>[l]: http://example.com/l\n\n正文 [l]\n";
+        // 两个方向：改首字母、改末字母
+        for (from, to) in [("N", "X"), ("E", "!")] {
+            let mut e = Editor::new(src);
+            assert_eq!(e.defs.refs.len(), 1, "前置：alert 里 [l]: 是定义");
+            let at = e
+                .doc
+                .byte_to_utf16(src.find("NOTE").unwrap() + "NOTE".find(from).unwrap())
+                as u32;
+            let out = e.edit(at, at + 1, to);
+            assert!(out.defs_changed, "Alert→Quote 要重扫");
+            assert!(
+                e.defs.refs.is_empty(),
+                "改坏 alert 后不该有定义：{:?}",
+                e.defs.refs
+            );
+            assert_defs_and_index_match_fresh(&e, "R-09 alert→quote");
+            let html = e.blocks_html(0, e.index.len()).join("\n");
+            assert!(
+                !html.contains("href=\"http://example.com/l\""),
+                "改坏 alert 后正文仍是链接：{html}"
+            );
+            let u = e.undo().unwrap();
+            assert!(u.defs_changed);
+            assert_eq!(e.defs.refs.len(), 1);
+            assert_defs_and_index_match_fresh(&e, "R-09 undo");
+            let html = e.blocks_html(0, e.index.len()).join("\n");
+            assert!(html.contains("href=\"http://example.com/l\""), "{html}");
+            e.redo().unwrap();
+            assert_defs_and_index_match_fresh(&e, "R-09 redo");
+        }
+
+        // 反向：普通 Quote → Alert（定义复活）
+        let mut e = Editor::new(">[!XOTE]\n[\n>[l]: http://example.com/l\n\n正文 [l]\n");
+        assert!(e.defs.refs.is_empty(), "前置：普通引用里 [l]: 不是定义");
+        let at = e.doc.byte_to_utf16(e.doc.text().find("XOTE").unwrap()) as u32;
+        let out = e.edit(at, at + 1, "N");
+        assert!(out.defs_changed, "Quote→Alert 要重扫");
+        assert_eq!(e.defs.refs.len(), 1, "{:?}", e.defs.refs);
+        assert_defs_and_index_match_fresh(&e, "R-09 quote→alert");
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(html.contains("href=\"http://example.com/l\""), "{html}");
+        e.undo().unwrap();
+        assert!(e.defs.refs.is_empty());
+        assert_defs_and_index_match_fresh(&e, "R-09 quote→alert undo");
+    }
+
+    /// R-10：容器行里引入围栏（`>~~~` / `- ``` `）→ 后面的 `>[l]:` 成真定义，要重扫。
+    #[test]
+    fn 容器行引入围栏后定义要重扫() {
+        let src = ">]\nl\n>[l]: http://example.com/l\n\n正文 [l]\n";
+        let mut e = Editor::new(src);
+        assert!(e.defs.refs.is_empty(), "前置：{src:?} {:?}", e.defs.refs);
+        e.edit(1, 1, "~~~");
+        assert_eq!(
+            e.defs.refs.len(),
+            1,
+            "{src:?} 容器围栏引入后要扫出定义：{:?}",
+            e.defs.refs
+        );
+        assert_eq!(e.defs.refs[0].label, "l");
+        assert_defs_and_index_match_fresh(&e, "R-10 容器围栏");
+        let html = e.blocks_html(0, e.index.len()).join("\n");
+        assert!(html.contains("href=\"http://example.com/l\""), "{html}");
+        let u = e.undo().unwrap();
+        assert!(u.defs_changed, "撤销容器围栏也要重扫");
+        assert!(e.defs.refs.is_empty(), "{:?}", e.defs.refs);
+        assert_defs_and_index_match_fresh(&e, "R-10 撤销");
+        e.redo().unwrap();
+        assert_eq!(e.defs.refs.len(), 1);
+        assert_defs_and_index_match_fresh(&e, "R-10 重做");
+    }
+
+    /// R-11：脚注定义末尾追加后 `defs.footnotes` 的 end / ix 要跟整篇重扫一致。
+    #[test]
+    fn 脚注定义末尾追加后end不陈旧() {
+        for (src, at_byte, tok) in [
+            ("[^f]:m\n\"\n", 9usize, "]"),
+            ("[^f]: a\nb\n", 10usize, "c"),
+        ] {
+            let mut e = Editor::new(src);
+            let fresh0 = Editor::new(e.doc.text());
+            let at = e.doc.byte_to_utf16(at_byte) as u32;
+            let out = e.edit(at, at, tok);
+            assert!(out.defs_changed, "{src:?}: 末尾追加脚注续行要重扫");
+            assert_defs_and_index_match_fresh(&e, "R-11 追加");
+            assert_eq!(
+                e.defs.footnotes.len(),
+                fresh0.defs.footnotes.len(),
+                "脚注数量不该变"
+            );
+            let u = e.undo().unwrap();
+            assert!(u.defs_changed, "{src:?}: 撤销末尾追加要重扫");
+            assert_defs_and_index_match_fresh(&e, "R-11 撤销");
+            e.redo().unwrap();
+            assert_defs_and_index_match_fresh(&e, "R-11 重做");
+        }
+    }
+
+    /// R-12：已撤销 / 已删掉的占位不能作为刮正文末尾 ZWSP 的依据；仍生效的占位要刮。
+    #[test]
+    fn 已撤销或删除的占位不刮正文末尾ZWSP() {
+        // Enter → undo → scrub：占位只在 redo 栈里，正文 `x\u200b` 必须保留
+        let mut e = Editor::new("x\u{200b}");
+        e.edit(2, 2, "\n\n\u{200b}");
+        assert_eq!(e.doc.text(), "x\u{200b}\n\n\u{200b}");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "x\u{200b}");
+        assert!(!e.scrub_zwsp_placeholders(), "已撤销的占位不该刮正文 ZWSP");
+        assert_eq!(e.doc.text(), "x\u{200b}", "正文 ZWSP 被删了");
+
+        // 占位后 redo 回来仍生效 → 要刮（纯占位块规则）
+        e.redo().unwrap();
+        assert_eq!(e.doc.text(), "x\u{200b}\n\n\u{200b}");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "x\u{200b}\n\n");
+
+        // Enter → 手动 Backspace 删掉占位与换行 → scrub：正文 ZWSP 保留
+        let mut e = Editor::new("x\u{200b}");
+        e.edit(2, 2, "\n\n\u{200b}");
+        e.edit(4, 5, "");
+        e.edit(3, 4, "");
+        e.edit(2, 3, "");
+        assert_eq!(e.doc.text(), "x\u{200b}");
+        assert!(!e.scrub_zwsp_placeholders(), "已删掉的占位不该刮正文 ZWSP");
+        assert_eq!(e.doc.text(), "x\u{200b}");
+
+        // 未撤销的占位 + 占位前打字：仍要刮掉占位 ZWSP，正文 ZWSP 保留
+        let mut e = Editor::new("x\u{200b}");
+        e.edit(2, 2, "\n\n\u{200b}");
+        assert_eq!(e.doc.text(), "x\u{200b}\n\n\u{200b}");
+        e.edit(4, 4, "y"); // 占位前打字 → x\u200b\n\ny\u200b
+        assert_eq!(e.doc.text(), "x\u{200b}\n\ny\u{200b}");
+        assert!(e.scrub_zwsp_placeholders(), "仍生效的占位 ZWSP 要刮掉");
+        assert_eq!(e.doc.text(), "x\u{200b}\n\ny");
+        e.undo().unwrap();
+        assert_eq!(e.doc.text(), "x\u{200b}\n\n");
+    }
+
+    /// R-12：两个纯占位块 / 中间纯占位块 / 正文 ZWSP 在非末块 + 多个占位不回归。
+    #[test]
+    fn 多个占位块与正文ZWSP共存仍正确刮() {
+        // B：两个纯占位块
+        let mut e = Editor::new("hello");
+        e.edit(5, 5, "\n\n\u{200b}");
+        e.edit(8, 8, "\n\n\u{200b}");
+        assert_eq!(e.doc.text(), "hello\n\n\u{200b}\n\n\u{200b}");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "hello\n\n\n\n");
+        assert_defs_and_index_match_fresh(&e, "R-12 B");
+        while e.undo().is_some() {}
+        assert_eq!(e.doc.text(), "hello");
+        while e.redo().is_some() {}
+        assert_eq!(e.doc.text(), "hello\n\n\n\n");
+
+        // E：中间纯占位块
+        let mut e = Editor::new("a\n\n\u{200b}\n\nb");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "a\n\n\n\nb");
+        assert_defs_and_index_match_fresh(&e, "R-12 E");
+
+        // F：正文 ZWSP 在末块 + 末块非纯占位（正文 ZWSP 不刮，纯占位块刮）
+        let mut e = Editor::new("a\u{200b}");
+        e.edit(2, 2, "\n\n\u{200b}\n\n\u{200b}");
+        assert_eq!(e.doc.text(), "a\u{200b}\n\n\u{200b}\n\n\u{200b}");
+        assert!(e.scrub_zwsp_placeholders());
+        assert_eq!(e.doc.text(), "a\u{200b}\n\n\n\n");
+        assert_defs_and_index_match_fresh(&e, "R-12 F");
+        while e.undo().is_some() {}
+        assert_eq!(e.doc.text(), "a\u{200b}");
+        while e.redo().is_some() {}
+        assert_eq!(e.doc.text(), "a\u{200b}\n\n\n\n");
+    }
+
+    /// F9 残留：空编辑 / 同文替换不压撤销帧、不清 redo、不重扫定义，光标按现状返回。
+    #[test]
+    fn 空编辑与同文编辑不压撤销帧() {
+        let mut e = Editor::new("aaa\n\nbbb");
+        let out = e.edit(6, 6, "");
+        assert!(!e.can_undo(), "空 edit 不该压撤销帧");
+        assert!(!e.can_redo());
+        assert_eq!(e.doc.text(), "aaa\n\nbbb");
+        assert_eq!(out.caret_block, 1);
+        assert_eq!(out.caret_u16, 1);
+        assert_eq!(out.caret_source, "bbb");
+        assert_eq!(out.u16_delta, 0);
+        assert!(!out.defs_changed);
+        assert_eq!(out.html.len(), 1);
+        assert!(out.html[0].contains("bbb"), "{:?}", out.html);
+
+        // 同文替换（选区内文字 == 插入文字）
+        let mut e = Editor::new("abc");
+        let out = e.edit(0, 2, "ab");
+        assert!(!e.can_undo(), "同文替换不该压撤销帧");
+        assert_eq!(e.doc.text(), "abc");
+        assert_eq!(out.caret_u16, 2);
+        assert!(!out.defs_changed);
+
+        // 空编辑不清 redo、不重扫定义
+        let mut e = Editor::new("[^f]: 脚注\n\n正文[^f]\n");
+        e.edit(0, 0, "x");
+        e.undo().unwrap();
+        assert!(e.can_redo());
+        let out = e.edit(0, 0, "");
+        assert!(e.can_redo(), "空 edit 不该清掉 redo");
+        assert!(!e.can_undo());
+        assert!(!out.defs_changed, "空 edit 不该因为落在定义里就重扫");
     }
 }

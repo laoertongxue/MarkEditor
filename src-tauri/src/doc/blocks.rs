@@ -9,7 +9,7 @@
 //! 实测依据（`md-bench`，665 KB / 3344 块）：93.1% 的块单独解析与整篇解析
 //! 结构完全一致，唯一例外是脚注（文档级结构）→ 这里直接关掉 footnotes。
 
-use comrak::nodes::NodeValue;
+use comrak::nodes::{AstNode, NodeValue};
 use comrak::{parse_document, Arena};
 use serde::Serialize;
 
@@ -103,6 +103,39 @@ pub struct BlockMeta {
     pub u16_start: u32,
     /// 块起始行号（1-based）。上下文栏显示“第 N 行”用。
     pub start_line: u32,
+    /// front matter 块（kind 仍为 CODE）。
+    #[serde(default)]
+    pub front_matter: bool,
+    /// 顶层 List 是否松散（项间空行 / 多段项）。
+    #[serde(default)]
+    pub list_loose: bool,
+    /// 每个顶层列表项的可见字符数（含嵌套项文字；围栏/缩进代码文字另见 `list_code_lines`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub list_item_chars: Vec<u32>,
+    /// 列表内围栏 / 缩进代码的内容行数（不含围栏行）。
+    #[serde(default)]
+    pub list_code_lines: u32,
+    /// 渲染行数（含表头行；Markdown 表不含分隔行与 mo-cols 注释；HTML 表为顶层 `<tr>` 数）。
+    #[serde(default)]
+    pub table_rows: u32,
+    /// 每渲染行「单格最大可见字符数」（长度 == table_rows）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_row_chars: Vec<u32>,
+    /// 每渲染行「单格最大 `<br>` 换行数」（长度 == table_rows）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_row_breaks: Vec<u32>,
+    /// 每个视觉列在所有行中的最大可见字符数（长度 == table_cols）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_col_chars: Vec<u32>,
+    /// HtmlBlock 的源码是否为 `<table>…</table>`。
+    #[serde(default)]
+    pub html_table: bool,
+    /// Quote / Alert 每个直接段落的可见字符数（Alert 不含标题；无正文段为空）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub para_chars: Vec<u32>,
+    /// 块源码在代码之外是否含图片（Markdown `![…](…)` 或 `<img>`）。
+    #[serde(default)]
+    pub has_media: bool,
 }
 
 /// 整篇文档的块索引。
@@ -317,6 +350,7 @@ pub fn parse_slice_with_state(text: &str) -> (Vec<Block>, bool) {
     // 编辑偏移正确的前提（M2 实测踩过：偏移过期 → 编辑落到别的块里）。
     blocks.sort_by_key(|b| b.start_byte);
     merge_table_width_comments(&mut blocks, text);
+    merge_html_containers(&mut blocks, text);
     (blocks, info.unclosed_fence)
 }
 
@@ -440,9 +474,19 @@ pub fn kind_code(k: BlockKind) -> u8 {
 
 /// 块的元数据（前端算高度用）。
 pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
+    let src = b.source(doc);
+    let table = match b.kind {
+        BlockKind::Table => Some(markdown_table_info(src)),
+        BlockKind::HtmlBlock => html_table_info(src),
+        _ => None,
+    };
+    let list = if b.kind == BlockKind::List {
+        Some(list_info(src))
+    } else {
+        None
+    };
     // 代码块的两个围栏行（``` / ~~~）**不渲染成代码行**，
     // 算高度时必须扣掉，否则每个代码块都高估 2 行（实测约 44 px）。
-    let src = b.source(doc);
     let lines = match b.kind {
         BlockKind::CodeBlock => {
             let n = (b.end_line - b.start_line + 1) as u32;
@@ -455,17 +499,8 @@ pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
         }
         // 列宽注释并进 Table 后扩了 end_line，但注释不是表格行；估算器按 lines-2 算数据行，
         // 不扣掉会让每张拖过列宽的表 +1 行（EST-01：实际 141px / 估 180.7px）。
-        BlockKind::Table => {
-            let n = (b.end_line - b.start_line + 1) as u32;
-            let comments = src
-                .lines()
-                .filter(|l| {
-                    let t = l.trim_start();
-                    t.starts_with("<!--") && t.contains("mo-cols")
-                })
-                .count() as u32;
-            n.saturating_sub(comments)
-        }
+        // 多行注释 / 表与注释间空行同样不算表格行（R-14.3）。
+        BlockKind::Table => table.as_ref().map_or(0, |t| t.lines),
         _ => (b.end_line - b.start_line + 1) as u32,
     };
     // callout 的第一行是 `[!type]` 标记行（渲染成标题，不算正文行）→ 减掉。
@@ -473,28 +508,61 @@ pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
         BlockKind::Alert => (b.end_line.saturating_sub(b.start_line)) as u32,
         _ => lines,
     };
-    let (list_items, list_depth) = if b.kind == BlockKind::List {
-        list_metrics(src)
-    } else {
-        (0, 0)
+    let est_chars = match (&table, b.kind) {
+        (Some(t), BlockKind::Table | BlockKind::HtmlBlock) => t.max_cell,
+        _ => estimate_visible_chars(src, b.kind),
     };
-    let (table_cols, max_cell_chars) = if b.kind == BlockKind::Table {
-        table_metrics(src)
-    } else {
-        (0, 0)
-    };
-    BlockMeta {
+    let mut meta = BlockMeta {
         kind: kind_code(b.kind),
         lines,
         chars: src.chars().count() as u32,
-        est_chars: estimate_visible_chars(src, b.kind),
-        list_items,
-        list_depth,
-        table_cols,
-        max_cell_chars,
+        est_chars,
+        list_items: 0,
+        list_depth: 0,
+        table_cols: 0,
+        max_cell_chars: 0,
         u16_start: doc.byte_to_utf16(b.start_byte) as u32,
         start_line: b.start_line as u32,
+        front_matter: b.kind == BlockKind::FrontMatter,
+        list_loose: false,
+        list_item_chars: Vec::new(),
+        list_code_lines: 0,
+        table_rows: 0,
+        table_row_chars: Vec::new(),
+        table_row_breaks: Vec::new(),
+        table_col_chars: Vec::new(),
+        html_table: false,
+        para_chars: Vec::new(),
+        has_media: false,
+    };
+    if let Some(l) = list {
+        meta.list_items = l.items;
+        meta.list_depth = l.depth;
+        meta.list_loose = l.loose;
+        meta.list_item_chars = l.item_chars;
+        meta.list_code_lines = l.code_lines;
     }
+    if let Some(t) = table {
+        meta.table_cols = t.cols;
+        meta.max_cell_chars = t.max_cell;
+        meta.table_rows = t.rows;
+        meta.table_row_chars = t.row_chars;
+        meta.table_row_breaks = t.row_breaks;
+        meta.table_col_chars = t.col_chars;
+        if b.kind == BlockKind::HtmlBlock {
+            meta.html_table = true;
+        }
+    }
+    if matches!(b.kind, BlockKind::Quote | BlockKind::Alert) {
+        meta.para_chars = quote_para_chars(src);
+    }
+    if !matches!(
+        b.kind,
+        BlockKind::CodeBlock | BlockKind::FrontMatter | BlockKind::RefDef
+    ) {
+        meta.has_media = has_media(src);
+    }
+    meta
 }
 
 /// 估算专用：一块源码的**可见文本字符数**（用于折行估算，不是字数统计真值）。
@@ -510,12 +578,12 @@ pub fn meta_of(doc: &Document, b: &Block) -> BlockMeta {
 pub(crate) fn estimate_visible_chars(src: &str, kind: BlockKind) -> u32 {
     match kind {
         BlockKind::CodeBlock => code_visible_chars(src),
-        BlockKind::FrontMatter => src
-            .chars()
-            .filter(|c| *c != '\n' && *c != '\r')
-            .count() as u32,
-        BlockKind::Table => table_metrics(src).1,
-        BlockKind::HtmlBlock => count_visible_plain(src),
+        BlockKind::FrontMatter => src.chars().filter(|c| *c != '\n' && *c != '\r').count() as u32,
+        BlockKind::Heading(_) => heading_visible_chars(src),
+        BlockKind::Table => markdown_table_info(src).max_cell,
+        BlockKind::HtmlBlock => {
+            html_table_info(src).map_or_else(|| count_visible_plain(src), |t| t.max_cell)
+        }
         BlockKind::List => block_visible_chars(src, false),
         BlockKind::Quote => block_visible_chars(src, false),
         BlockKind::Alert => block_visible_chars(src, true),
@@ -541,9 +609,32 @@ fn count_visible_plain(src: &str) -> u32 {
             }
             if let Some(e) = src[i..].find('>') {
                 let inner = &src[i + 1..i + e];
-                if inner.starts_with(|c: char| {
-                    c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')
-                }) {
+                if inner
+                    .starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+                {
+                    // `<script>` / `<style>` 的内容不渲染成可见文本（纯这类块 est_chars=0）。
+                    let name: String = inner
+                        .trim_start_matches('/')
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    if !inner.starts_with('/') && (name == "script" || name == "style") {
+                        let needle = format!("</{name}");
+                        match find_ci(&src[i + e + 1..], &needle) {
+                            Some(pos) => {
+                                let at = i + e + 1 + pos;
+                                match src[at..].find('>') {
+                                    Some(gt) => {
+                                        i = at + gt + 1;
+                                        continue;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                     i += e + 1;
                     continue;
                 }
@@ -823,7 +914,11 @@ fn strip_list_marker(s: &str) -> Option<&str> {
         return None;
     }
     if matches!(b[0], b'-' | b'+' | b'*') {
-        if b.len() > 1 && matches!(b[1], b' ' | b'\t') {
+        if b.len() == 1 {
+            // 裸 `-` / `*` / `+` 也是列表项（空项，comrak 同样认）。
+            return Some("");
+        }
+        if matches!(b[1], b' ' | b'\t') {
             return Some(s[1..].trim_start_matches([' ', '\t']));
         }
         return None;
@@ -832,12 +927,13 @@ fn strip_list_marker(s: &str) -> Option<&str> {
     while i < b.len() && i < 9 && b[i].is_ascii_digit() {
         i += 1;
     }
-    if i > 0
-        && i + 1 < b.len()
-        && matches!(b[i], b'.' | b')')
-        && matches!(b[i + 1], b' ' | b'\t')
-    {
-        return Some(s[i + 1..].trim_start_matches([' ', '\t']));
+    if i > 0 && i < b.len() && matches!(b[i], b'.' | b')') {
+        if i + 1 == b.len() {
+            return Some("");
+        }
+        if matches!(b[i + 1], b' ' | b'\t') {
+            return Some(s[i + 1..].trim_start_matches([' ', '\t']));
+        }
     }
     None
 }
@@ -926,26 +1022,194 @@ fn strip_indent_cols(line: &str, cols: usize) -> &str {
     ""
 }
 
-/// List 块的 `(item 数, 最大嵌套深度)`：按 `^\s*(?:[-*+]|\d+[.)])\s` 扫行，
-/// 用列表 marker 的缩进做栈算深度（含任务项）。
-fn list_metrics(src: &str) -> (u32, u32) {
-    let mut items = 0u32;
-    let mut max_depth = 0u32;
-    let mut stack: Vec<usize> = Vec::new();
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if strip_list_marker(trimmed).is_none() {
+/// 表格估算统计：渲染行数、每行/每列可见字符、`<br>` 换行数。
+#[derive(Default, Clone, Debug)]
+struct TableInfo {
+    /// 列数（Markdown 按分隔行；HTML 表为最大视觉列数，含 colspan）。
+    cols: u32,
+    /// 最大单元格可见字符数。
+    max_cell: u32,
+    /// 渲染行数（含表头；Markdown 不含分隔行与注释行；HTML 为顶层 `<tr>` 数）。
+    rows: u32,
+    /// 每行「单格最大可见字符数」（长度 == rows）。
+    row_chars: Vec<u32>,
+    /// 每行「单格最大 `<br>` 数」（长度 == rows）。
+    row_breaks: Vec<u32>,
+    /// 每视觉列最大可见字符数（长度 == cols）。
+    col_chars: Vec<u32>,
+    /// Markdown 表的非注释源码行数（表头 + 分隔行 + 数据行）——`BlockMeta::lines` 用。
+    lines: u32,
+}
+
+/// List 块估算统计。
+#[derive(Default, Clone, Debug)]
+struct ListInfo {
+    items: u32,
+    depth: u32,
+    loose: bool,
+    /// 每个顶层项的可见字符数（嵌套项文字算进父项；代码块文字不算，见 `code_lines`）。
+    item_chars: Vec<u32>,
+    /// 列表内围栏 / 缩进代码块的内容行数（不含围栏行）。
+    code_lines: u32,
+}
+
+/// List 块的估算统计。用 comrak 只重解析**这一块**的源码（不扫全文）：
+/// 项数 / 深度 / 松紧 / 围栏与缩进代码行只有 AST 与整篇口径完全一致
+/// （源扫描会把围栏里的 `- x` 当项、漏裸 `-`——R-14.2）。
+fn list_info(src: &str) -> ListInfo {
+    let mut opts = super::options();
+    opts.parse.leave_footnote_definitions = true;
+    let arena = Arena::new();
+    let root = parse_document(&arena, src, &opts);
+    let mut info = ListInfo::default();
+    for top in root.children() {
+        let is_list = matches!(top.data.borrow().value, NodeValue::List(_));
+        if !is_list {
             continue;
         }
-        let ind = super::defs::indent_cols(line);
-        while stack.last().is_some_and(|&x| x >= ind) {
-            stack.pop();
+        if let NodeValue::List(l) = &top.data.borrow().value {
+            info.loose = !l.tight;
         }
-        stack.push(ind);
-        items += 1;
-        max_depth = max_depth.max(stack.len() as u32);
+        for item in top.children() {
+            info.item_chars.push(node_visible_chars(item));
+        }
+        walk_list(top, 1, &mut info);
     }
-    (items, max_depth)
+    info
+}
+
+fn walk_list<'a>(node: &'a AstNode<'a>, depth: u32, info: &mut ListInfo) {
+    if depth > info.depth {
+        info.depth = depth;
+    }
+    for c in node.children() {
+        let is_item = matches!(
+            c.data.borrow().value,
+            NodeValue::Item(_) | NodeValue::TaskItem(_)
+        );
+        if is_item {
+            info.items += 1;
+            walk_item(c, depth, info);
+        }
+    }
+}
+
+fn walk_item<'a>(node: &'a AstNode<'a>, depth: u32, info: &mut ListInfo) {
+    for c in node.children() {
+        let d = c.data.borrow();
+        match &d.value {
+            NodeValue::List(_) => walk_list(c, depth + 1, info),
+            NodeValue::CodeBlock(cb) => {
+                info.code_lines += cb.literal.lines().count() as u32;
+            }
+            _ => walk_item(c, depth, info),
+        }
+    }
+}
+
+/// AST 节点（段落 / 列表项）的可见字符数：去强调等标记、链接只留文字、
+/// 图片 alt/URL 不算、HTML 标签不算；软/硬换行按 1 字符（与
+/// `estimate_inline_visible` 计新行的口径一致）。
+/// 代码块文字返回 0：列表代码另由 `list_code_lines` / 代码块高度负责，避免重复计。
+fn node_visible_chars<'a>(node: &'a AstNode<'a>) -> u32 {
+    let mut n = 0u32;
+    for c in node.children() {
+        let d = c.data.borrow();
+        n += match &d.value {
+            NodeValue::Text(t) => t.chars().filter(|ch| *ch != '\r').count() as u32,
+            NodeValue::Code(code) => code.literal.chars().filter(|ch| *ch != '\r').count() as u32,
+            NodeValue::CodeBlock(_) => 0,
+            NodeValue::HtmlBlock(h) => count_visible_plain(&h.literal),
+            NodeValue::HtmlInline(_) => 0,
+            NodeValue::Image(_) => 0,
+            NodeValue::SoftBreak | NodeValue::LineBreak => 1,
+            NodeValue::Math(m) => m.literal.chars().filter(|ch| *ch != '\r').count() as u32,
+            NodeValue::FootnoteReference(_) => 1,
+            NodeValue::ThematicBreak(_) => 0,
+            _ => node_visible_chars(c),
+        };
+    }
+    n
+}
+
+/// Quote / Alert 每个直接段落的可见字符数：Alert 的 `[!TYPE]` 标题不算
+/// （comrak 的 Alert 子节点只有正文）；非段落直接子块按一个段落近似，
+/// 用该块源码的可见字符数（`estimate_visible_chars`）。
+fn quote_para_chars(src: &str) -> Vec<u32> {
+    let mut opts = super::options();
+    opts.parse.leave_footnote_definitions = true;
+    let arena = Arena::new();
+    let root = parse_document(&arena, src, &opts);
+    let idx = TextIndex::new(src);
+    let mut out = Vec::new();
+    for top in root.children() {
+        for child in top.children() {
+            let d = child.data.borrow();
+            let n = match &d.value {
+                NodeValue::Paragraph => node_visible_chars(child),
+                _ => {
+                    let sp = d.sourcepos;
+                    let slice = sp_bytes(
+                        &idx,
+                        sp.start.line,
+                        sp.start.column,
+                        sp.end.line,
+                        sp.end.column,
+                    )
+                    .filter(|&(s, e)| {
+                        e <= src.len()
+                            && s <= e
+                            && src.is_char_boundary(s)
+                            && src.is_char_boundary(e)
+                    })
+                    .map(|(s, e)| &src[s..e]);
+                    match slice {
+                        Some(text) => estimate_visible_chars(text, kind_of(&d.value)),
+                        None => node_visible_chars(child),
+                    }
+                }
+            };
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// 标题的可见字符数：不计 ATX `#` 前缀、尾部收尾 `#` 与 Setext 下划线（R-14.1）。
+fn heading_visible_chars(src: &str) -> u32 {
+    let s = src.trim_end_matches(['\r', '\n']);
+    let mut lines: Vec<&str> = s.split('\n').collect();
+    if lines.len() >= 2 {
+        let last = lines.last().copied().unwrap_or("").trim();
+        let underline =
+            !last.is_empty() && (last.chars().all(|c| c == '=') || last.chars().all(|c| c == '-'));
+        if underline {
+            lines.pop();
+            let content = lines.join("\n");
+            return estimate_inline_visible(content.trim_end_matches([' ', '\t', '\r']));
+        }
+    }
+    let t = s.trim_start_matches(' ');
+    let lead = s.len() - t.len();
+    if lead <= 3 {
+        let hashes = t.bytes().take_while(|&c| c == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let after = &t[hashes..];
+            if after.is_empty() || after.starts_with([' ', '\t']) {
+                let mut body = after.trim_start_matches([' ', '\t']);
+                let trimmed = body.trim_end_matches([' ', '\t']);
+                let close = trimmed.bytes().rev().take_while(|&c| c == b'#').count();
+                if close > 0 {
+                    let before = &trimmed[..trimmed.len() - close];
+                    if before.is_empty() || before.ends_with([' ', '\t']) {
+                        body = before;
+                    }
+                }
+                return estimate_inline_visible(body.trim_end_matches([' ', '\t']));
+            }
+        }
+    }
+    estimate_inline_visible(s)
 }
 
 /// 按未转义的 `|` 切表格单元格（去掉首尾 `|` 与每个 cell 两端空白）。
@@ -984,31 +1248,787 @@ fn split_table_cells(line: &str) -> Vec<&str> {
     out
 }
 
-/// Table 块的 `(列数, 最大单元格可见字符数)`：列数按分隔行数；
-/// 单元格字符去掉行内标记（链接只算文字），跳过 `mo-cols` 注释行。
-fn table_metrics(src: &str) -> (u32, u32) {
-    let mut cols = 0u32;
-    let mut max_cell = 0u32;
-    for line in src.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("<!--") {
+/// 去掉表格源码里 HTML 注释（可跨行）后的非空行。
+/// 整行注释 / 多行注释 / 表与注释间的空行都不算表格行（R-14.3）；
+/// 单元格内联注释只删注释文字，不删整行。
+fn table_clean_lines(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_comment = false;
+    for raw in src.lines() {
+        let line = raw.trim_end_matches('\r');
+        let mut cleaned = String::new();
+        let mut i = 0usize;
+        while i < line.len() {
+            if in_comment {
+                match line[i..].find("-->") {
+                    Some(pos) => {
+                        i += pos + 3;
+                        in_comment = false;
+                    }
+                    None => i = line.len(),
+                }
+                continue;
+            }
+            if line[i..].starts_with("<!--") {
+                in_comment = true;
+                i += 4;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        }
+        if !cleaned.trim().is_empty() {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Markdown Table 的统计：table_rows = 表头 + 数据行（不含分隔行 / 注释）；
+/// 超出表头列数的 ragged 单元格按 comrak 语义忽略。
+fn markdown_table_info(src: &str) -> TableInfo {
+    let lines = table_clean_lines(src);
+    let mut info = TableInfo {
+        lines: lines.len() as u32,
+        ..TableInfo::default()
+    };
+    if lines.is_empty() {
+        return info;
+    }
+    let delim_pos = if lines.len() >= 2 && super::defs::is_table_delimiter(lines[1].trim()) {
+        Some(1usize)
+    } else {
+        lines
+            .iter()
+            .position(|l| super::defs::is_table_delimiter(l.trim()))
+    };
+    let mut cols = delim_pos.map_or(0, |dp| split_table_cells(&lines[dp]).len());
+    if cols == 0 {
+        cols = split_table_cells(&lines[0]).len();
+    }
+    info.cols = cols as u32;
+    info.col_chars = vec![0u32; cols];
+    for (i, line) in lines.iter().enumerate() {
+        if Some(i) == delim_pos {
             continue;
         }
         let cells = split_table_cells(line);
-        if super::defs::is_table_delimiter(t) {
-            if cols == 0 {
-                cols = cells.len() as u32;
+        let mut row_max = 0u32;
+        let mut row_br = 0u32;
+        for (c, slot) in info.col_chars.iter_mut().enumerate() {
+            let cell = cells.get(c).copied().unwrap_or("");
+            let n = estimate_inline_visible(cell);
+            let br = count_br_tags(cell);
+            if n > info.max_cell {
+                info.max_cell = n;
             }
-            continue;
+            if n > row_max {
+                row_max = n;
+            }
+            if br > row_br {
+                row_br = br;
+            }
+            if n > *slot {
+                *slot = n;
+            }
         }
-        for c in cells {
-            let n = estimate_inline_visible(c);
-            if n > max_cell {
-                max_cell = n;
+        info.row_chars.push(row_max);
+        info.row_breaks.push(row_br);
+    }
+    info.rows = info.row_chars.len() as u32;
+    info
+}
+
+/// 统计源码里的 `<br>` / `<br/>` / `<br />`（大小写不敏感；只认标签名恰为 `br`）。
+fn count_br_tags(s: &str) -> u32 {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut n = 0u32;
+    while i < b.len() {
+        if b[i] == b'<'
+            && i + 2 < b.len()
+            && b[i + 1].eq_ignore_ascii_case(&b'b')
+            && b[i + 2].eq_ignore_ascii_case(&b'r')
+        {
+            let after = b.get(i + 3).copied();
+            let boundary = matches!(
+                after,
+                None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+            );
+            if boundary {
+                if let Some(end) = s[i..].find('>') {
+                    n += 1;
+                    i += end + 1;
+                    continue;
+                }
             }
+        }
+        i += 1;
+    }
+    n
+}
+
+fn starts_with_ci(s: &str, prefix_lower: &str) -> bool {
+    let p = prefix_lower.as_bytes();
+    s.len() >= p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p)
+}
+
+fn find_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+/// 从 `<` 找标签结束（`>` 之后的位置），属性引号里的 `>` 不算。
+fn find_tag_end(src: &str, lt: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if b.get(lt) != Some(&b'<') {
+        return None;
+    }
+    let mut i = lt + 1;
+    let mut quote = 0u8;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+struct HtmlTag<'a> {
+    name: &'a str,
+    closing: bool,
+    self_closing: bool,
+    end: usize,
+}
+
+fn parse_html_tag<'a>(src: &'a str, i: usize) -> Option<HtmlTag<'a>> {
+    let b = src.as_bytes();
+    if b.get(i) != Some(&b'<') {
+        return None;
+    }
+    let mut k = i + 1;
+    let closing = b.get(k) == Some(&b'/');
+    if closing {
+        k += 1;
+    }
+    let ns = k;
+    if !b.get(k).is_some_and(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'-' || b[k] == b':') {
+        k += 1;
+    }
+    let end = find_tag_end(src, i)?;
+    let self_closing = src[i..end].trim_end().ends_with("/>");
+    Some(HtmlTag {
+        name: &src[ns..k],
+        closing,
+        self_closing,
+        end,
+    })
+}
+
+fn is_void_html_tag(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_raw_text_html_tag(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "script" | "style" | "textarea" | "title"
+    )
+}
+
+/// `src[i..]` 以 `<script` / `<style` / `<textarea` / `<title` 开标签开始时，
+/// 返回其闭标签结束位置（这些元素的内容不是标签，不能被 `</div>` 等误闭）。
+fn skip_raw_text_element(src: &str, i: usize) -> Option<usize> {
+    let t = parse_html_tag(src, i)?;
+    if t.closing || t.self_closing || !is_raw_text_html_tag(t.name) {
+        return None;
+    }
+    let needle = format!("</{}", t.name.to_ascii_lowercase());
+    let pos = find_ci(&src[t.end..], &needle)?;
+    find_tag_end(src, t.end + pos)
+}
+
+/// 行首围栏开标记：`(围栏字符, 长度)`。前导缩进 ≤ 3 空格；反引号围栏 info 不能含反引号。
+fn fence_opens(line: &str) -> Option<(u8, usize)> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i > 3 || i >= b.len() {
+        return None;
+    }
+    let ch = b[i];
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let mut run = 0usize;
+    while i + run < b.len() && b[i + run] == ch {
+        run += 1;
+    }
+    if run < 3 {
+        return None;
+    }
+    if ch == b'`' && line[i + run..].contains('`') {
+        return None;
+    }
+    Some((ch, run))
+}
+
+/// 行首是否是闭合围栏（同字符、长度不短于开围栏、后面只有空白）。
+fn fence_closes(line: &str, ch: u8, min_len: usize) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i > 3 {
+        return false;
+    }
+    let mut run = 0usize;
+    while i + run < b.len() && b[i + run] == ch {
+        run += 1;
+    }
+    run >= min_len && line[i + run..].trim_matches([' ', '\t', '\r']).is_empty()
+}
+
+/// 找 `from` 之后与 `tag` 匹配的闭标签结束位置（深度感知：嵌套同名标签、注释、
+/// 引号内属性、`<script>/<style>` 内容、行内代码与围栏代码里的标签都不算）。
+/// 比如 `<details>` 里围栏代码中的 `</details>` 不会提前闭合。
+fn find_matching_html_close(src: &str, from: usize, tag: &str) -> Option<usize> {
+    let b = src.as_bytes();
+    let mut i = from;
+    let mut depth = 1usize;
+    let mut fence: Option<(u8, usize)> = None;
+    while i < b.len() {
+        if i == 0 || b[i - 1] == b'\n' {
+            let line_end = src[i..].find('\n').map_or(b.len(), |p| i + p);
+            let line = &src[i..line_end];
+            if let Some((fc, fl)) = fence {
+                if fence_closes(line, fc, fl) {
+                    fence = None;
+                }
+                i = line_end + 1;
+                continue;
+            }
+            if let Some((fc, fl)) = fence_opens(line) {
+                fence = Some((fc, fl));
+                i = line_end + 1;
+                continue;
+            }
+        }
+        match b[i] {
+            b'`' => {
+                // 行内代码跨度：只在同一行内配对，防未配对的单个反引号跳过真正的闭标签。
+                let mut run = 0usize;
+                while i + run < b.len() && b[i + run] == b'`' {
+                    run += 1;
+                }
+                let mut j = i + run;
+                let mut found = None;
+                while j < b.len() && b[j] != b'\n' {
+                    if b[j] == b'`' {
+                        let mut r = 0usize;
+                        while j + r < b.len() && b[j + r] == b'`' {
+                            r += 1;
+                        }
+                        if r == run {
+                            found = Some(j + r);
+                            break;
+                        }
+                        j += r;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = found.unwrap_or(i + run);
+            }
+            b'<' => {
+                if src[i..].starts_with("<!--") {
+                    let e = src[i + 4..].find("-->")?;
+                    i = i + 4 + e + 3;
+                    continue;
+                }
+                if src[i..].starts_with("<![CDATA[") {
+                    let e = src[i + 9..].find("]]>")?;
+                    i = i + 9 + e + 3;
+                    continue;
+                }
+                if src[i..].starts_with("<!") || src[i..].starts_with("<?") {
+                    let e = src[i..].find('>')?;
+                    i = i + e + 1;
+                    continue;
+                }
+                if let Some(end) = skip_raw_text_element(src, i) {
+                    i = end;
+                    continue;
+                }
+                if let Some(t) = parse_html_tag(src, i) {
+                    if t.closing {
+                        if t.name.eq_ignore_ascii_case(tag) {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(t.end);
+                            }
+                        }
+                    } else if t.name.eq_ignore_ascii_case(tag)
+                        && !t.self_closing
+                        && !is_void_html_tag(t.name)
+                    {
+                        depth += 1;
+                    }
+                    i = t.end;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
-    (cols, max_cell)
+    None
+}
+
+/// 顶层 `HtmlBlock` 源码是否以块级容器开标签开始：`(小写标签名, 开标签结束偏移)`。
+fn container_open(src: &str) -> Option<(String, usize)> {
+    const CONTAINER_TAGS: &[&str] = &[
+        "details",
+        "div",
+        "section",
+        "article",
+        "aside",
+        "figure",
+        "figcaption",
+        "table",
+        "blockquote",
+        "ul",
+        "ol",
+        "li",
+        "dl",
+        "dt",
+        "dd",
+        "header",
+        "footer",
+        "main",
+        "nav",
+        "form",
+        "fieldset",
+        "dialog",
+        "center",
+        "pre",
+    ];
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let t = parse_html_tag(src, i)?;
+    if t.closing || t.self_closing {
+        return None;
+    }
+    let name = t.name.to_ascii_lowercase();
+    if !CONTAINER_TAGS.contains(&name.as_str()) {
+        return None;
+    }
+    Some((name, t.end))
+}
+
+/// 容器 HTML 并块（UX2-04）：`<details>` / `<div>` 等块级容器里含空行时，
+/// comrak 的 HTML block 会在空行处截断 → `<details>`、正文段、`</details>` 被拆成
+/// 多个顶层块（折叠失效、`</details>` 变幽灵块）。这里对每个以容器开标签开始的
+/// HtmlBlock 做深度感知扫描，找到匹配闭标签；若闭标签跨过后续顶层块，就把
+/// `[start_byte, 闭标签所在块末尾)` 合并为一个 HtmlBlock。
+///
+/// 找不到匹配闭标签时**不合并**：未闭合容器若一路吞到文末，会把整篇文档变成
+/// 一个巨型块（虚拟化/编辑都废了）；只处理「确实闭合」的容器。
+fn merge_html_containers(blocks: &mut Vec<Block>, text: &str) {
+    let mut i = 0usize;
+    while i < blocks.len() {
+        let b = blocks[i];
+        if b.kind != BlockKind::HtmlBlock {
+            i += 1;
+            continue;
+        }
+        let src = &text[b.start_byte..b.end_byte];
+        let Some((tag, open_end)) = container_open(src) else {
+            i += 1;
+            continue;
+        };
+        // 块内已经闭合 → 不需要跨块合并（也避免未闭合容器每次把扫描拖到文末）。
+        if find_matching_html_close(src, open_end, &tag).is_some() {
+            i += 1;
+            continue;
+        }
+        let Some(close_end) = find_matching_html_close(text, b.start_byte + open_end, &tag) else {
+            i += 1;
+            continue;
+        };
+        // 闭标签所在（或跨到的最后一个）顶层块：起点早于闭标签末尾的都并进来。
+        let mut j = i;
+        while j + 1 < blocks.len() && blocks[j + 1].start_byte < close_end {
+            j += 1;
+        }
+        // 闭标签后同一 comrak 块里的尾随内容（如尾随注释）属于这一块，块尾不切进去。
+        let end = close_end.max(blocks[j].end_byte);
+        if j > i || end > blocks[i].end_byte {
+            blocks[i].start_line = idx_line_of_byte(text, blocks[i].start_byte);
+            blocks[i].end_byte = end;
+            blocks[i].end_line = idx_line_of_byte(text, end);
+            if j > i {
+                blocks.drain(i + 1..=j);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 从开标签源码里解析 `colspan`（大小写不敏感；缺省/非法为 1，上限 1000）。
+fn parse_colspan(tag: &str) -> u32 {
+    let lower = tag.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find("colspan") {
+        let at = from + pos;
+        let before_ok = at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'\n' | b'\r');
+        let mut j = at + 7;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if before_ok && j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                j += 1;
+            }
+            let ns = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > ns {
+                if let Ok(v) = lower[ns..j].parse::<u32>() {
+                    return v.clamp(1, 1000);
+                }
+            }
+        }
+        from = at + 7;
+    }
+    1
+}
+
+/// 从 cell 开标签之后找同名闭标签：返回 `(内容结束, 后续扫描位置)`。
+/// 跳过注释与嵌套 `<table>`；当前 cell 未闭合就碰到 `</tr>`/`</table>` 时提前结束
+/// 且不消费该闭标签。
+fn find_html_cell_end(src: &str, from: usize, cell: &str) -> (usize, usize) {
+    let b = src.as_bytes();
+    let mut i = from;
+    let mut table_depth = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            match src[i + 4..].find("-->") {
+                Some(e) => {
+                    i = i + 4 + e + 3;
+                    continue;
+                }
+                None => return (src.len(), src.len()),
+            }
+        }
+        let Some(t) = parse_html_tag(src, i) else {
+            i += 1;
+            continue;
+        };
+        if t.name.eq_ignore_ascii_case("table") {
+            if t.closing {
+                if table_depth == 0 {
+                    return (i, i);
+                }
+                table_depth -= 1;
+            } else if !t.self_closing {
+                table_depth += 1;
+            }
+            i = t.end;
+            continue;
+        }
+        if table_depth == 0 {
+            if t.closing && t.name.eq_ignore_ascii_case(cell) {
+                return (i, t.end);
+            }
+            if t.closing
+                && (t.name.eq_ignore_ascii_case("tr")
+                    || t.name.eq_ignore_ascii_case("td")
+                    || t.name.eq_ignore_ascii_case("th"))
+            {
+                return (i, i);
+            }
+        }
+        i = t.end;
+    }
+    (src.len(), src.len())
+}
+
+/// 轻量扫描 HTML `<table>`：只收最外层表的顶层 `<tr>` 行与直接 `<td>/<th>` 单元格
+/// （嵌套内层表整段跳过）；`colspan` 近似成视觉列；`<br>` 计换行；单元格文字用
+/// `count_visible_plain`（标签/注释不算、实体算 1）。
+fn html_table_info(src: &str) -> Option<TableInfo> {
+    let b = src.as_bytes();
+    let start = src.len() - src.trim_start().len();
+    if !starts_with_ci(&src[start..], "<table") {
+        return None;
+    }
+    match b.get(start + 6) {
+        Some(&c) if c.is_ascii_alphanumeric() || c == b'-' => return None,
+        None => return None,
+        _ => {}
+    }
+    let open_end = find_tag_end(src, start)?;
+    if src[start..open_end].trim_end().ends_with("/>") {
+        return None;
+    }
+    let table_end = find_matching_html_close(src, open_end, "table")?;
+    // 每行：cells = [(colspan, 可见字符, <br> 数)]
+    let mut rows: Vec<Vec<(u32, u32, u32)>> = Vec::new();
+    let mut cur: Option<Vec<(u32, u32, u32)>> = None;
+    let mut i = open_end;
+    while i < table_end {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            match src[i + 4..].find("-->") {
+                Some(e) => {
+                    i = i + 4 + e + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let Some(t) = parse_html_tag(src, i) else {
+            i += 1;
+            continue;
+        };
+        let eq = |n: &str| t.name.eq_ignore_ascii_case(n);
+        if eq("table") {
+            i = t.end;
+            continue;
+        }
+        if !t.closing && eq("tr") && !t.self_closing {
+            if let Some(r) = cur.take() {
+                rows.push(r);
+            }
+            cur = Some(Vec::new());
+            i = t.end;
+            continue;
+        }
+        if t.closing && eq("tr") {
+            if let Some(r) = cur.take() {
+                rows.push(r);
+            }
+            i = t.end;
+            continue;
+        }
+        if !t.closing && (eq("td") || eq("th")) && !t.self_closing {
+            let cell_name = if eq("td") { "td" } else { "th" };
+            let (inner_end, next_i) = find_html_cell_end(src, t.end, cell_name);
+            let inner = &src[t.end..inner_end];
+            let colspan = parse_colspan(&src[i..t.end]);
+            let chars = count_visible_plain(inner);
+            let breaks = count_br_tags(inner);
+            cur.get_or_insert_with(Vec::new)
+                .push((colspan, chars, breaks));
+            i = next_i.max(t.end);
+            continue;
+        }
+        i = t.end;
+    }
+    if let Some(r) = cur.take() {
+        rows.push(r);
+    }
+    let mut info = TableInfo::default();
+    for cells in &rows {
+        let mut vcols = 0u32;
+        let mut row_max = 0u32;
+        let mut row_br = 0u32;
+        for &(span, chars, br) in cells {
+            vcols = vcols.saturating_add(span.max(1));
+            row_max = row_max.max(chars);
+            row_br = row_br.max(br);
+        }
+        info.cols = info.cols.max(vcols);
+        info.max_cell = info.max_cell.max(row_max);
+        info.row_chars.push(row_max);
+        info.row_breaks.push(row_br);
+    }
+    info.rows = info.row_chars.len() as u32;
+    let cols = info.cols as usize;
+    info.col_chars = vec![0u32; cols];
+    for cells in &rows {
+        let mut vcol = 0usize;
+        for &(span, chars, _) in cells {
+            let span_n = span.max(1) as usize;
+            // colspan 单元格的字符按覆盖的视觉列均摊（近似：长合并格不把每列都撑满）。
+            let share = chars.div_ceil(span_n as u32);
+            for k in 0..span_n {
+                if vcol + k < cols && share > info.col_chars[vcol + k] {
+                    info.col_chars[vcol + k] = share;
+                }
+            }
+            vcol += span_n;
+        }
+    }
+    Some(info)
+}
+
+/// 图片语法结束位置：`![alt](url)` / `![alt][ref]`（快捷引用 `![alt]` 不算真实图片）。
+fn image_syntax_end(src: &str, bang: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if b.get(bang) != Some(&b'!') || b.get(bang + 1) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = bang + 2;
+    let mut close = None;
+    while j < b.len() {
+        match b[j] {
+            b'\\' if j + 1 < b.len() && b[j + 1].is_ascii_punctuation() => j += 2,
+            b'[' => {
+                depth += 1;
+                j += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    let close = close?;
+    matches!(b.get(close + 1), Some(b'(') | Some(b'[')).then_some(close + 1)
+}
+
+/// 块源码在代码之外是否含真实图片：Markdown `![…](…)` / `![…][ref]` 或 `<img …>`。
+/// 跳过围栏代码、行内代码跨度、反斜杠转义、HTML 注释与 `<script>/<style>` 内容。
+fn has_media(src: &str) -> bool {
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let mut fence: Option<(u8, usize)> = None;
+    while i < b.len() {
+        if i == 0 || b[i - 1] == b'\n' {
+            let line_end = src[i..].find('\n').map_or(b.len(), |p| i + p);
+            let line = &src[i..line_end];
+            if let Some((fc, fl)) = fence {
+                if fence_closes(line, fc, fl) {
+                    fence = None;
+                }
+                i = line_end + 1;
+                continue;
+            }
+            if let Some((fc, fl)) = fence_opens(line) {
+                fence = Some((fc, fl));
+                i = line_end + 1;
+                continue;
+            }
+        }
+        match b[i] {
+            b'\\' => i = (i + 2).min(b.len()),
+            b'`' => {
+                let mut run = 0usize;
+                while i + run < b.len() && b[i + run] == b'`' {
+                    run += 1;
+                }
+                let mut j = i + run;
+                let mut found = None;
+                while j < b.len() && b[j] != b'\n' {
+                    if b[j] == b'`' {
+                        let mut r = 0usize;
+                        while j + r < b.len() && b[j + r] == b'`' {
+                            r += 1;
+                        }
+                        if r == run {
+                            found = Some(j + r);
+                            break;
+                        }
+                        j += r;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = found.unwrap_or(i + run);
+            }
+            b'<' => {
+                if src[i..].starts_with("<!--") {
+                    match src[i + 4..].find("-->") {
+                        Some(e) => {
+                            i = i + 4 + e + 3;
+                            continue;
+                        }
+                        None => return false,
+                    }
+                }
+                if let Some(end) = skip_raw_text_element(src, i) {
+                    i = end;
+                    continue;
+                }
+                if starts_with_ci(&src[i..], "<img")
+                    && matches!(
+                        b.get(i + 4),
+                        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+                    )
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            b'!' if b.get(i + 1) == Some(&b'[') => {
+                if image_syntax_end(src, i).is_some() {
+                    return true;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// 代码块源码是不是围栏块；是则返回 `Some(是否闭合)`。
@@ -1033,13 +2053,9 @@ fn fence_state(src: &str) -> Option<bool> {
     let last = src.trim_end_matches(['\r', '\n']).rsplit('\n').next()?;
     let tail = last.trim_start();
     let close_len = tail.chars().take_while(|&c| c == ch).count();
-    let closed = close_len >= open_len
-        && tail[close_len..].trim_matches([' ', '\t']).is_empty();
+    let closed = close_len >= open_len && tail[close_len..].trim_matches([' ', '\t']).is_empty();
     Some(closed)
 }
-
-#[cfg(test)]
-use comrak::nodes::AstNode;
 
 /// 节点结构签名：**只含语义，不含位置**。
 /// 用于「单块重解析 == 整篇解析」的一致性断言（md-bench 结论的自动化版）。
@@ -1857,6 +2873,887 @@ fn main() {
             "max_cell_chars",
         ] {
             assert!(json.contains(&format!("\"{k}\":")), "serde 输出缺 {k}: {json}");
+        }
+    }
+
+    /// UX2-04：`<details>` / `<div>` 等容器含空行时合并为单个 HtmlBlock；
+    /// 渲染仍是一个完整容器（正文在闭标签内），根有 data-src、无 data-sourcepos；
+    /// `</details>` 不再成为幽灵块。
+    #[test]
+    fn details与div含空行合并为单个HTML块() {
+        let cases = [
+            (
+                "<details>\n<summary>标题</summary>\n\n内容一段\n\n</details>",
+                "<p",
+                "</details>",
+            ),
+            (
+                "<details open>\n<summary>S</summary>\n\n- a\n- b\n\n</details>",
+                "<ul",
+                "</details>",
+            ),
+            ("<div>\n\n段落 **粗**\n\n</div>", "<p", "</div>"),
+        ];
+        for (src, body_tag, close_tag) in cases {
+            let doc = Document::new(src);
+            let idx = BlockIndex::build(&doc);
+            assert_eq!(idx.len(), 1, "{src:?} 应合并为 1 块：{:?}", idx.blocks);
+            let b = idx.blocks[0];
+            assert_eq!(b.kind, BlockKind::HtmlBlock, "{src:?}");
+            assert_eq!(b.start_byte, 0);
+            assert_eq!(b.end_byte, src.len());
+            assert_eq!(b.source(&doc), src);
+            assert_eq!(b.start_line, 1, "{src:?}");
+            assert_eq!(b.end_line, src.lines().count(), "{src:?} 行号按文本算");
+            let html = render_block(&doc, &b, &DocDefs::scan(src));
+            assert!(!html.contains("data-sourcepos"), "{src:?}: {html}");
+            assert!(
+                html.contains("data-src=\"0:"),
+                "{src:?} 根缺 data-src：{html}"
+            );
+            assert!(
+                !html.contains("md-html-block"),
+                "{src:?} 单根容器不该被包 div：{html}"
+            );
+            let close = html.find(close_tag).expect("缺闭标签");
+            let body = html
+                .find(body_tag)
+                .unwrap_or_else(|| panic!("缺正文 {body_tag}: {html}"));
+            assert!(body < close, "{src:?} 正文应在闭标签内：{html}");
+            assert_eq!(
+                html.matches(close_tag).count(),
+                1,
+                "{src:?} 只应有一个闭标签：{html}"
+            );
+            // 块表里没有 `</details>` / `</div>` 幽灵块
+            assert!(
+                idx.blocks
+                    .iter()
+                    .all(|b| !matches!(b.source(&doc).trim(), "</details>" | "</div>")),
+                "{:?}",
+                idx.blocks
+            );
+        }
+        // `<details open>` 属性保留
+        let src = "<details open>\n<summary>S</summary>\n\n- a\n\n</details>";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let html = render_block(&doc, &idx.blocks[0], &DocDefs::scan(src));
+        assert!(
+            html.contains("<details data-src=\"0:") && html.contains("open>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<li") && html.contains("</details>"),
+            "{html}"
+        );
+    }
+
+    /// 嵌套同名容器、注释 / 引号属性里的闭标签、围栏代码里的 `</details>` 都不误闭；
+    /// 后面的段落仍独立成块（不会被容器吞掉）。
+    #[test]
+    fn 嵌套容器与围栏内闭标签不误闭() {
+        let nested = "<details>\n<summary>外</summary>\n\n<details>\n<summary>内</summary>\n\n内文\n\n</details>\n\n外文\n\n</details>\n\n后文\n";
+        let tail_at = nested.find("\n\n后文\n").unwrap();
+        let doc = Document::new(nested);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 2, "{:?}", idx.blocks);
+        assert_eq!(idx.blocks[0].kind, BlockKind::HtmlBlock);
+        assert_eq!(idx.blocks[0].source(&doc), &nested[..tail_at]);
+        assert_eq!(idx.blocks[1].source(&doc), "后文");
+        let html = render_block(&doc, &idx.blocks[0], &DocDefs::scan(nested));
+        assert_eq!(html.matches("<details").count(), 2, "{html}");
+        assert_eq!(html.matches("</details>").count(), 2, "{html}");
+        assert!(!html.contains("data-sourcepos"), "{html}");
+
+        // 围栏里的 `</details>` 是代码，不是闭标签
+        let fenced =
+            "<details>\n<summary>s</summary>\n\n```\n</details>\n```\n\n正文\n\n</details>\n";
+        let doc = Document::new(fenced);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+        let html = render_block(&doc, &idx.blocks[0], &DocDefs::scan(fenced));
+        assert!(html.contains("&lt;/details&gt;"), "{html}");
+        assert!(
+            html.contains("正文") && html.contains("data-src=\"0:"),
+            "{html}"
+        );
+
+        // 注释里的 `</div>` 不闭
+        let commented = "<div>\n\n<!-- </div> -->\n\n段落\n\n</div>\n";
+        let doc = Document::new(commented);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+
+        // 引号属性里的 `>` 不提前结束开标签
+        let quoted = "<div title=\"a > b\">\n\n段落\n\n</div>\n";
+        let doc = Document::new(quoted);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+
+        // 未闭合容器不合并（不能把整篇文档吞成一个巨型块）
+        let unclosed = "<div>\n\n第一段\n\n第二段\n";
+        let doc = Document::new(unclosed);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 3, "{:?}", idx.blocks);
+    }
+
+    /// 闭标签后同一 comrak 块里的尾随注释留在合并块内，块尾不切进注释中间。
+    #[test]
+    fn 容器闭标签后的尾随注释留在合并块内() {
+        let src =
+            "<details>\n<summary>s</summary>\n\n正文\n\n</details>\n<!-- 尾随注释 -->\n\n后文\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 2, "{:?}", idx.blocks);
+        let b = idx.blocks[0];
+        assert_eq!(b.kind, BlockKind::HtmlBlock);
+        assert_eq!(b.end_line, 7, "{:?}", idx.blocks);
+        assert!(
+            b.source(&doc).ends_with("<!-- 尾随注释 -->"),
+            "{:?}",
+            b.source(&doc)
+        );
+        let html = render_block(&doc, &b, &DocDefs::scan(src));
+        assert!(
+            html.contains("尾随注释") && html.contains("</details>"),
+            "{html}"
+        );
+        assert!(html.contains("data-src=\"0:"), "{html}");
+        assert_eq!(idx.blocks[1].source(&doc), "后文");
+    }
+
+    /// CRLF 文档的 `<details>` 同样并块、渲染完整、保留原始 `\r\n` 字节。
+    #[test]
+    fn CRLF的details也合并为单块() {
+        let src = "<details>\r\n<summary>标题</summary>\r\n\r\n内容一段\r\n\r\n</details>\r\n";
+        let doc = Document::new(src);
+        assert!(doc.text().contains("\r\n"));
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+        let b = idx.blocks[0];
+        assert_eq!(b.source(&doc), doc.text().trim_end_matches("\r\n"));
+        assert_eq!(b.end_line, 6);
+        let html = render_block(&doc, &b, &DocDefs::scan(src));
+        assert!(
+            html.contains("<details data-src=\"0:") && html.contains("内容一段"),
+            "{html}"
+        );
+        assert!(html.contains("</details>"), "{html}");
+        assert!(!html.contains("data-sourcepos"), "{html}");
+    }
+
+    /// 编辑 `<details>` 内部（增删字符/空行、插入列表、删闭标签）后：
+    /// 增量索引与整篇重建逐块一致、无重叠、单调；撤销/重做逐步一致。
+    #[test]
+    fn details编辑后增量与重建一致且撤销恢复() {
+        use crate::doc::edit::Editor;
+        fn key(b: &Block) -> (BlockKind, usize, usize, usize, usize) {
+            (b.kind, b.start_byte, b.end_byte, b.start_line, b.end_line)
+        }
+        fn check(e: &Editor, what: &str) {
+            let fresh = BlockIndex::build(&Document::new(e.doc.text()));
+            let got: Vec<_> = e.index.blocks.iter().map(key).collect();
+            let want: Vec<_> = fresh.blocks.iter().map(key).collect();
+            assert_eq!(
+                got,
+                want,
+                "{what}: 增量索引与重建不一致：{:?}",
+                e.doc.text()
+            );
+            for w in e.index.blocks.windows(2) {
+                assert!(
+                    w[0].end_byte <= w[1].start_byte,
+                    "{what}: 块重叠：{:?} / {:?}",
+                    w[0],
+                    w[1]
+                );
+                assert!(
+                    w[0].end_line < w[1].start_line,
+                    "{what}: 行区间重叠：{:?} / {:?}",
+                    w[0],
+                    w[1]
+                );
+            }
+            assert_eq!(e.meta_all().len(), e.index.len(), "{what}");
+        }
+        fn u16_at(e: &Editor, byte: usize) -> u32 {
+            e.doc.byte_to_utf16(byte) as u32
+        }
+
+        let base = "<details>\n<summary>标题</summary>\n\n内容一段\n\n</details>\n\n后文\n";
+        let mut e = Editor::new(base);
+        check(&e, "初始");
+        assert_eq!(e.index.len(), 2);
+
+        // 1) 正文里插入字符
+        let at = e.doc.text().find("内容一段").unwrap();
+        let out = e.edit(u16_at(&e, at), u16_at(&e, at), "新");
+        check(&e, "插入字符");
+        assert_eq!(e.index.len(), 2, "{:?}", e.index.blocks);
+        assert!(e.doc.text().contains("新内容一段"));
+        assert!(
+            out.meta.iter().any(|m| m.kind == kind::HTML),
+            "窗口 meta 应含 HTML 块：{:?}",
+            out.meta
+        );
+        assert_eq!(out.meta.len(), out.win_new_len as usize);
+        assert!(
+            out.full,
+            "整篇只有两块时编辑 details 应走全量/窗口替换且不 panic"
+        );
+
+        // 2) 正文里增空行 + 第二段：仍是一个 details 块
+        let at = e.doc.text().find("新内容一段").unwrap() + "新内容一段".len();
+        let out = e.edit(u16_at(&e, at), u16_at(&e, at), "\n\n第二段");
+        check(&e, "插入空行第二段");
+        assert_eq!(e.index.len(), 2, "{:?}", e.index.blocks);
+        assert_eq!(
+            out.meta.iter().filter(|m| m.kind == kind::HTML).count(),
+            1,
+            "{:?}",
+            out.meta
+        );
+
+        // 3) 正文里插入列表
+        let at = e.doc.text().find("\n\n</details>").unwrap();
+        e.edit(u16_at(&e, at), u16_at(&e, at), "\n\n- a\n- b");
+        check(&e, "插入列表");
+        assert_eq!(e.index.len(), 2, "{:?}", e.index.blocks);
+        let html = render_block(&e.doc, &e.index.blocks[0], &e.defs);
+        assert!(
+            html.contains("<ul") && html.contains("<li") && html.contains("</details>"),
+            "{html}"
+        );
+
+        // 4) 删掉 summary 后的空行（summary 与正文合并段）：仍然只有 1 个 details 块
+        let at = e.doc.text().find("</summary>\n\n").unwrap() + "</summary>\n".len();
+        e.edit(u16_at(&e, at), u16_at(&e, at + 1), "");
+        check(&e, "删 summary 后空行");
+        assert_eq!(e.index.len(), 2, "{:?}", e.index.blocks);
+
+        // 5) 补回空行
+        let at = e.doc.text().find("</summary>\n新内容").unwrap() + "</summary>\n".len();
+        e.edit(u16_at(&e, at), u16_at(&e, at), "\n");
+        check(&e, "补回空行");
+        assert_eq!(e.index.len(), 2, "{:?}", e.index.blocks);
+        assert_eq!(e.index.blocks[0].end_line, 11, "{:?}", e.index.blocks);
+
+        // 6) 删掉闭标签 → 容器不再闭合，应拆回多块；增量仍与重建一致、无重叠
+        let at = e.doc.text().find("\n\n</details>").unwrap();
+        e.edit(u16_at(&e, at), u16_at(&e, at + "\n\n</details>".len()), "");
+        check(&e, "删闭标签");
+        assert!(
+            e.index.len() > 2,
+            "闭标签删掉后应拆回多块：{:?}",
+            e.index.blocks
+        );
+
+        // 7) 连续撤销回初始：每步都与整篇重建一致
+        let mut steps = 0;
+        while e.undo().is_some() {
+            check(&e, "撤销");
+            steps += 1;
+            assert!(steps < 32, "撤销帧数异常");
+        }
+        assert_eq!(e.doc.text(), base, "撤销应回到初始文本");
+        assert_eq!(e.index.len(), 2, "{:?}", e.index.blocks);
+        assert_eq!(
+            e.index.blocks[0].source(&e.doc),
+            base.trim_end_matches("\n\n后文\n")
+        );
+
+        // 8) 重做一遍仍一致
+        let mut redos = 0;
+        while e.redo().is_some() {
+            check(&e, "重做");
+            redos += 1;
+            assert!(redos < 32);
+        }
+        assert_eq!(redos, steps, "重做帧数应与撤销帧数一致");
+        assert!(e
+            .index
+            .blocks
+            .iter()
+            .all(|b| b.source(&e.doc).trim() != "</details>"));
+    }
+
+    /// R-14.1：Heading 的 `est_chars` 不计 ATX `#` 前缀 / 尾部 `##` / Setext 下划线；
+    /// `chars` 仍保留原始语义。
+    #[test]
+    fn 标题估算不计ATX与Setext标记() {
+        for (src, want) in [
+            ("# 标题", 2),
+            ("## 标题 ##", 2),
+            ("标题\n===", 2),
+            ("### **粗** `c` ###", 3),
+            ("标题\n第二行\n---", 6),
+            ("#", 0),
+            ("# 标题#", 3),
+        ] {
+            let doc = Document::new(src);
+            let idx = BlockIndex::build(&doc);
+            assert_eq!(idx.len(), 1, "{src:?}: {:?}", idx.blocks);
+            let m = meta_of(&doc, &idx.blocks[0]);
+            assert_eq!(m.est_chars, want, "{src:?}: {m:?}");
+        }
+        let doc = Document::new("## 标题 ##");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.chars, 8, "chars 保持原始语义");
+    }
+
+    /// R-14.2：列表项统计不把围栏 / 缩进代码里的 `- x` 当项；裸 `-` 计项；
+    /// `* * *` 主题分隔不误计；松散列表 / 每顶层项字符 / 列表内代码行数。
+    #[test]
+    fn 列表项统计不数围栏内标记且支持裸中横线() {
+        let doc = Document::new("- item\n  ```\n  - not item\n  ```\n- b\n");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!((m.list_items, m.list_depth), (2, 1), "{m:?}");
+        assert_eq!(m.list_code_lines, 1, "{m:?}");
+        assert_eq!(m.list_item_chars, vec![4, 1], "{m:?}");
+        assert!(!m.list_loose, "{m:?}");
+
+        // 裸 `-` 也是列表项（comrak 认）
+        let doc = Document::new("-\n- b\n");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!((m.list_items, m.list_depth), (2, 1), "{m:?}");
+        assert_eq!(m.list_item_chars, vec![0, 1], "{m:?}");
+
+        // 列表项里的主题分隔 `* * *` 不是列表项
+        let doc = Document::new("- a\n  * * *\n- b\n");
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.kind, kind::LIST);
+        assert_eq!((m.list_items, m.list_depth), (2, 1), "{m:?}");
+
+        // 嵌套项计入深度与父项文字
+        let doc = Document::new("- a\n  - b\n    - c\n- d");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!((m.list_items, m.list_depth), (4, 3), "{m:?}");
+        assert_eq!(m.list_item_chars, vec![3, 1], "{m:?}");
+        assert!(!m.list_loose, "{m:?}");
+
+        // 松散列表（项间空行）
+        let doc = Document::new("- a\n\n- b\n");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert!(m.list_loose, "{m:?}");
+        assert_eq!(m.list_item_chars, vec![1, 1], "{m:?}");
+        assert_eq!(m.list_code_lines, 0, "{m:?}");
+
+        // 多段项也是松散
+        let doc = Document::new("- a\n\n  a2\n- b\n");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert!(m.list_loose, "{m:?}");
+
+        // 任务项 + 嵌套
+        let src = "- [ ] 任务一\n- [x] 任务二\n  - 嵌套";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!((m.list_items, m.list_depth), (3, 2), "{m:?}");
+        assert_eq!(m.list_item_chars, vec![3, 5], "{m:?}");
+
+        // 围栏代码行只进 list_code_lines，不进 item_chars
+        let src = "- item\n  ```bash\n  echo hi\n  echo ho\n  ```\n- b";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.list_item_chars, vec![4, 1], "{m:?}");
+        assert_eq!(m.list_code_lines, 2, "{m:?}");
+
+        // 列表内缩进代码（空行 + 内容缩进 +4）同样只进 list_code_lines；列表变松散
+        let src = "- item\n\n      code line\n      code 2\n\n- b";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!((m.list_items, m.list_depth), (2, 1), "{m:?}");
+        assert!(m.list_loose, "{m:?}");
+        assert_eq!(m.list_code_lines, 2, "{m:?}");
+        assert_eq!(m.list_item_chars, vec![4, 1], "{m:?}");
+    }
+
+    /// R-14.3：多行 `mo-cols` 注释并回表格块，但不被当成表格单元格正文；
+    /// `est_chars` / `max_cell_chars` / 行/列字符统计都不含注释。
+    #[test]
+    fn 多行mo_cols注释不算表格单元格正文() {
+        let src = "| a | b |\n| --- | --- |\n| 1 | 2 |\n<!--\nmo-cols: 180,0\n-->\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+        let b = idx.blocks[0];
+        assert_eq!(b.kind, BlockKind::Table, "多行注释应并回 Table：{:?}", b);
+        let m = meta_of(&doc, &b);
+        assert_eq!(m.table_cols, 2, "{m:?}");
+        assert_eq!(m.max_cell_chars, 1, "{m:?}");
+        assert_eq!(m.est_chars, 1, "多行注释正文不算可见字符：{m:?}");
+        assert_eq!(m.table_rows, 2, "{m:?}");
+        assert_eq!(m.table_row_chars, vec![1, 1], "{m:?}");
+        assert_eq!(m.table_row_breaks, vec![0, 0], "{m:?}");
+        assert_eq!(m.table_col_chars, vec![1, 1], "{m:?}");
+        assert_eq!(m.lines, 3, "lines 不含注释行：{m:?}");
+        let html = render_block(&doc, &b, &DocDefs::scan(src));
+        assert!(html.contains("<table"), "{html}");
+        assert!(html.contains("mo-cols: 180,0"), "{html}");
+        assert!(!html.contains("data-sourcepos"), "{html}");
+        assert!(html.contains("data-src=\"0:"), "{html}");
+
+        // 单元格内的 mo-cols 注释文字也不算可见字符（不删行）
+        let src = "| a | b |\n| --- | --- |\n| <!-- mo-cols: 111,222 --> | 2 |";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.table_rows, 2, "{m:?}");
+        assert_eq!(m.max_cell_chars, 1, "{m:?}");
+        assert_eq!(m.est_chars, 1, "{m:?}");
+    }
+
+    /// 多行注释被编辑（改数字 / 删 `-->`）后增量索引与重建一致、无重叠。
+    #[test]
+    fn 多行mo_cols注释编辑后增量与重建一致() {
+        use crate::doc::edit::Editor;
+        fn keys(e: &Editor) -> Vec<(BlockKind, usize, usize, usize, usize)> {
+            e.index
+                .blocks
+                .iter()
+                .map(|b| (b.kind, b.start_byte, b.end_byte, b.start_line, b.end_line))
+                .collect()
+        }
+        let base = "| a | b |\n| --- | --- |\n| 1 | 2 |\n<!--\nmo-cols: 180,0\n-->\n";
+        let mut e = Editor::new(base);
+        let at = e.doc.text().find("180").unwrap();
+        e.edit(
+            e.doc.byte_to_utf16(at) as u32,
+            e.doc.byte_to_utf16(at + 3) as u32,
+            "200",
+        );
+        let fresh = BlockIndex::build(&Document::new(e.doc.text()));
+        let want: Vec<_> = fresh
+            .blocks
+            .iter()
+            .map(|b| (b.kind, b.start_byte, b.end_byte, b.start_line, b.end_line))
+            .collect();
+        assert_eq!(keys(&e), want, "text={:?}", e.doc.text());
+        assert_eq!(e.index.len(), 1, "{:?}", e.index.blocks);
+        let m = e.meta_all().remove(0);
+        assert_eq!(m.max_cell_chars, 1, "{m:?}");
+
+        // 删掉 `-->`：注释不再完整 → 注释变独立块，不能与表重叠
+        let at = e.doc.text().find("-->").unwrap();
+        e.edit(
+            e.doc.byte_to_utf16(at) as u32,
+            e.doc.byte_to_utf16(at + 3) as u32,
+            "",
+        );
+        let fresh = BlockIndex::build(&Document::new(e.doc.text()));
+        let want: Vec<_> = fresh
+            .blocks
+            .iter()
+            .map(|b| (b.kind, b.start_byte, b.end_byte, b.start_line, b.end_line))
+            .collect();
+        assert_eq!(keys(&e), want, "text={:?}", e.doc.text());
+        for w in e.index.blocks.windows(2) {
+            assert!(w[0].end_byte <= w[1].start_byte, "{:?}", e.index.blocks);
+        }
+    }
+
+    /// 新字段：Markdown 表 / HTML 表（含 colspan、`<br>`、嵌套内层表）；
+    /// `table_rows` 含表头、ragged 超列按 comrak 忽略；HTML 表 est_chars 取最大格。
+    #[test]
+    fn 新元数据字段_表格与HTML表() {
+        let src = "| a | b |\n| --- | --- |\n| 长文本 | x<br>y |\n| c | d | 这一格超出列数 |\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.table_cols, 2, "{m:?}");
+        assert_eq!(m.table_rows, 3, "表头 + 2 数据行（不含分隔行）：{m:?}");
+        assert_eq!(m.table_row_chars, vec![1, 3, 1], "ragged 超列忽略：{m:?}");
+        assert_eq!(m.table_row_breaks, vec![0, 1, 0], "{m:?}");
+        assert_eq!(m.table_col_chars, vec![3, 2], "{m:?}");
+        assert_eq!(m.max_cell_chars, 3, "{m:?}");
+        assert_eq!(m.est_chars, 3, "{m:?}");
+        assert!(!m.html_table, "{m:?}");
+
+        // 数据行全 `---` 也按数据行算（只有第二行是分隔行）
+        let src = "| a | b |\n| --- | --- |\n| --- | --- |\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.table_rows, 2, "{m:?}");
+        assert_eq!(m.table_row_chars, vec![1, 3], "{m:?}");
+        assert_eq!(m.table_col_chars, vec![3, 3], "{m:?}");
+
+        // HTML 合并表：colspan 近似视觉列、<br> 计数、列/行字符
+        let src = "<table>\n<thead><tr><th colspan=\"2\">AB</th><th>C</th></tr></thead>\n<tbody>\n<tr><td>1</td><td><br>x<br/>y</td><td>长文本</td></tr>\n<tr><td>a</td><td>b</td><td>c</td></tr>\n</tbody>\n</table>\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.kind, kind::HTML);
+        assert!(m.html_table, "{m:?}");
+        assert_eq!(m.table_cols, 3, "colspan=2 算 2 个视觉列：{m:?}");
+        assert_eq!(m.table_rows, 3, "{m:?}");
+        assert_eq!(m.table_row_chars, vec![2, 3, 1], "{m:?}");
+        assert_eq!(m.table_row_breaks, vec![0, 2, 0], "{m:?}");
+        assert_eq!(m.table_col_chars, vec![1, 2, 3], "{m:?}");
+        assert_eq!(m.max_cell_chars, 3, "{m:?}");
+        assert_eq!(m.est_chars, 3, "HTML 表 est_chars 取最大单元格：{m:?}");
+        let html = render_block(&doc, &idx.blocks[0], &DocDefs::scan(src));
+        assert!(
+            html.contains("data-src=\"0:") && !html.contains("data-sourcepos"),
+            "{html}"
+        );
+
+        // 嵌套内层表：只数最外层表的行
+        let src = "<table>\n<tr><td>out</td><td><table><tr><td>in1</td></tr><tr><td>in2</td></tr></table></td></tr>\n<tr><td>a</td><td>b</td></tr>\n</table>\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert!(m.html_table, "{m:?}");
+        assert_eq!(m.table_rows, 2, "内层表的行不算：{m:?}");
+        assert_eq!(m.table_cols, 2, "{m:?}");
+        assert_eq!(m.table_row_chars, vec![6, 1], "{m:?}");
+
+        // 非表 HTML 块不标 html_table
+        let doc = Document::new("<div>你好</div>\n");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert!(!m.html_table, "{m:?}");
+        assert_eq!(
+            (m.table_cols, m.table_rows, m.max_cell_chars),
+            (0, 0, 0),
+            "{m:?}"
+        );
+        assert!(m.table_row_chars.is_empty() && m.table_col_chars.is_empty());
+
+        // 含空行的手写 HTML 表也合并成 1 块并统计
+        let src = "<table>\n\n<thead><tr><th>A</th></tr></thead>\n\n<tbody><tr><td>1</td></tr></tbody>\n\n</table>\n";
+        let doc = Document::new(src);
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(idx.len(), 1, "{:?}", idx.blocks);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert!(m.html_table, "{m:?}");
+        assert_eq!(m.table_rows, 2, "{m:?}");
+        assert_eq!(m.table_cols, 1, "{m:?}");
+    }
+
+    /// 新字段：front matter、Quote/Alert 段落可见字符、has_media（代码/注释/转义不算）。
+    #[test]
+    fn 新元数据字段_引用段落媒体与front_matter() {
+        let doc = Document::new("> 引用\n> 第二行\n>\n> 第二段");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.para_chars, vec![6, 3], "`>` 空行分段：{m:?}");
+
+        let doc = Document::new("> [!NOTE]\n> 提示内容\n>\n> 第二段");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.kind, kind::ALERT);
+        assert_eq!(m.para_chars, vec![4, 3], "Alert 不含标题：{m:?}");
+
+        let doc = Document::new("> [!NOTE]\n> 提示内容");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.para_chars, vec![4], "{m:?}");
+
+        let doc = Document::new("> [!NOTE]");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.kind, kind::ALERT);
+        assert!(m.para_chars.is_empty(), "Alert 无正文应为空：{m:?}");
+
+        let doc = Document::new("> [!TIP]\n> - a\n> - b");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.para_chars, vec![3], "非段落块按一个段落近似：{m:?}");
+
+        // front matter：kind 仍 CODE，front_matter=true；普通代码块 false
+        let doc = Document::new("---\ntitle: x\n---\n\n正文\n");
+        let idx = BlockIndex::build(&doc);
+        let m = meta_of(&doc, &idx.blocks[0]);
+        assert_eq!(m.kind, kind::CODE);
+        assert!(m.front_matter, "{m:?}");
+        let m2 = meta_of(&doc, &idx.blocks[1]);
+        assert!(!m2.front_matter, "{m2:?}");
+        let doc = Document::new("```yaml\na: 1\n```\n");
+        let idx = BlockIndex::build(&doc);
+        assert!(!meta_of(&doc, &idx.blocks[0]).front_matter);
+
+        // has_media
+        for (src, want) in [
+            ("前文 ![图](https://e.com/a.png) 后文", true),
+            ("![a](u) 后文", true),
+            ("![a][ref] 后文\n\n[ref]: u", true),
+            ("前 <img src=\"x.png\"> 后", true),
+            ("前 <IMG SRC=x.png> 后", true),
+            ("`![不是图](x)` 与 ` <img>`", false),
+            ("前 \\![不是图](x) 后", false),
+            ("前 ```![x](y)``` 后", false),
+            ("```\n![x](y)\n<img src=x>\n```", false),
+            ("<!-- ![x](y) -->", false),
+            ("<script>var s = '![a](b)';</script>", false),
+            ("[![alt](img.png)](https://e.com)", true),
+            ("普通段落", false),
+        ] {
+            let doc = Document::new(src);
+            let idx = BlockIndex::build(&doc);
+            let m = meta_of(&doc, &idx.blocks[0]);
+            assert_eq!(m.has_media, want, "{src:?}: {m:?}");
+        }
+
+        // script/style 内容不算可见字符（纯这类块 est_chars=0）
+        for src in [
+            "<style>\n.x { color: red; }\n</style>",
+            "<script>\nvar x = 1;\n</script>",
+        ] {
+            let doc = Document::new(src);
+            let idx = BlockIndex::build(&doc);
+            assert_eq!(meta_of(&doc, &idx.blocks[0]).est_chars, 0, "{src:?}");
+        }
+        let doc = Document::new("<style>.x{}</style>外部文字");
+        let idx = BlockIndex::build(&doc);
+        assert_eq!(meta_of(&doc, &idx.blocks[0]).est_chars, 4);
+    }
+
+    /// 新字段的 serde 形状：标量始终输出（默认 false/0），Vec 空时省略、非空按 snake_case 输出。
+    #[test]
+    fn 新元数据字段serde形状() {
+        let doc = Document::new("| a | b |\n| --- | --- |\n| c | d |\n");
+        let idx = BlockIndex::build(&doc);
+        let json = serde_json::to_string(&meta_of(&doc, &idx.blocks[0])).unwrap();
+        for k in [
+            "table_rows",
+            "table_row_chars",
+            "table_row_breaks",
+            "table_col_chars",
+            "html_table",
+            "front_matter",
+            "list_loose",
+            "list_code_lines",
+            "has_media",
+        ] {
+            assert!(
+                json.contains(&format!("\"{k}\":")),
+                "serde 输出缺 {k}: {json}"
+            );
+        }
+        assert!(json.contains("\"table_rows\":2"), "{json}");
+        assert!(json.contains("\"table_row_chars\":[1,1]"), "{json}");
+        assert!(json.contains("\"table_col_chars\":[1,1]"), "{json}");
+        assert!(json.contains("\"html_table\":false"), "{json}");
+        assert!(json.contains("\"front_matter\":false"), "{json}");
+        assert!(json.contains("\"has_media\":false"), "{json}");
+        assert!(!json.contains("\"para_chars\""), "空 Vec 应省略：{json}");
+        assert!(
+            !json.contains("\"list_item_chars\""),
+            "空 Vec 应省略：{json}"
+        );
+
+        let doc = Document::new("- a\n\n- b\n");
+        let idx = BlockIndex::build(&doc);
+        let json = serde_json::to_string(&meta_of(&doc, &idx.blocks[0])).unwrap();
+        assert!(json.contains("\"list_loose\":true"), "{json}");
+        assert!(json.contains("\"list_item_chars\":[1,1]"), "{json}");
+        assert!(json.contains("\"list_code_lines\":0"), "{json}");
+
+        let doc = Document::new("> 第一段\n>\n> 第二段\n");
+        let idx = BlockIndex::build(&doc);
+        let json = serde_json::to_string(&meta_of(&doc, &idx.blocks[0])).unwrap();
+        assert!(json.contains("\"para_chars\":[3,3]"), "{json}");
+
+        let doc = Document::new("![图](x.png) 后文\n");
+        let idx = BlockIndex::build(&doc);
+        let json = serde_json::to_string(&meta_of(&doc, &idx.blocks[0])).unwrap();
+        assert!(json.contains("\"has_media\":true"), "{json}");
+    }
+
+    /// 部分窗口编辑（full=false）时 `EditOut.meta` 带出的新字段与 `meta_all`
+    /// 对应窗口逐字段一致；HTML 表/详情块的窗口 meta 不丢新字段。
+    #[test]
+    fn 窗口编辑的meta带出新字段() {
+        use crate::doc::edit::Editor;
+        let src = "前言一\n\n前言二\n\n前言三\n\n前言四\n\n<details>\n<summary>s</summary>\n\n| a | b |\n| --- | --- |\n| 长文本 | x<br>y |\n\n</details>\n\n尾一\n\n尾二\n\n尾三\n\n尾四\n";
+        let mut e = Editor::new(src);
+        assert_eq!(e.index.len(), 9, "{:?}", e.index.blocks);
+        let at = e.doc.text().find("长文本").unwrap();
+        let u = e.doc.byte_to_utf16(at) as u32;
+        let out = e.edit(u, u, "超");
+        assert!(!out.full, "多块文档里编辑 details 应走窗口替换");
+        assert_eq!(out.meta.len(), out.win_new_len as usize);
+        let all = e.meta_all();
+        let win = &all[out.win_from as usize..out.win_from as usize + out.win_new_len as usize];
+        let got: Vec<_> = out
+            .meta
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        let want: Vec<_> = win
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        assert_eq!(got, want, "窗口 meta 应与 meta_all 对应窗口一致");
+        let hm = out
+            .meta
+            .iter()
+            .find(|m| m.kind == kind::HTML)
+            .expect("窗口 meta 缺 HTML 详情块");
+        assert!(!hm.html_table, "details 块本身不是表：{hm:?}");
+        assert!(!hm.has_media, "{hm:?}");
+
+        // 纯 HTML 表在窗口里：新字段随 EditOut 带出且数值正确
+        let src2 = "甲一\n\n甲二\n\n甲三\n\n甲四\n\n<table>\n<tr><td>a</td><td><br>b</td></tr>\n<tr><td>c</td><td>d</td></tr>\n</table>\n\n丙一\n\n丙二\n\n丙三\n\n丙四\n";
+        let mut e2 = Editor::new(src2);
+        assert_eq!(e2.index.len(), 9, "{:?}", e2.index.blocks);
+        let at = src2.find(">a<").unwrap() + 1;
+        let u = e2.doc.byte_to_utf16(at) as u32;
+        let out = e2.edit(u, u + 1, "长文本");
+        assert!(!out.full, "应走窗口替换：{:?}", out);
+        let m = out
+            .meta
+            .iter()
+            .find(|m| m.kind == kind::HTML)
+            .expect("窗口 meta 缺 HTML 表");
+        assert!(m.html_table, "{m:?}");
+        assert_eq!(m.table_rows, 2, "{m:?}");
+        assert_eq!(m.table_cols, 2, "{m:?}");
+        assert_eq!(m.table_row_chars, vec![3, 1], "{m:?}");
+        assert_eq!(m.table_row_breaks, vec![1, 0], "{m:?}");
+        assert_eq!(m.table_col_chars, vec![3, 1], "{m:?}");
+        assert_eq!(m.max_cell_chars, 3, "{m:?}");
+        let all = e2.meta_all();
+        let win = &all[out.win_from as usize..out.win_from as usize + out.win_new_len as usize];
+        let got: Vec<_> = out
+            .meta
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        let want: Vec<_> = win
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// 随机编辑 fuzz（details / div / 表 / 多行 mo-cols 新语料）：随机插入/替换
+    /// （含换行、开闭标签、围栏、注释片段）与 undo/redo；每步增量索引必须与整篇
+    /// 重建逐块一致、无重叠、meta 的 u16_start 单调。固定种子，可复现。
+    #[test]
+    fn 容器编辑fuzz增量始终等于全量() {
+        use crate::doc::edit::Editor;
+        fn next_rnd(seed: &mut u64) -> usize {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*seed >> 33) as usize
+        }
+        fn key(b: &Block) -> (BlockKind, usize, usize, usize, usize) {
+            (b.kind, b.start_byte, b.end_byte, b.start_line, b.end_line)
+        }
+        fn check(e: &Editor, what: &str) {
+            let fresh = BlockIndex::build(&Document::new(e.doc.text()));
+            let got: Vec<_> = e.index.blocks.iter().map(key).collect();
+            let want: Vec<_> = fresh.blocks.iter().map(key).collect();
+            assert_eq!(
+                got,
+                want,
+                "{what}: 增量与重建不一致 text={:?}",
+                e.doc.text()
+            );
+            for w in e.index.blocks.windows(2) {
+                assert!(
+                    w[0].end_byte <= w[1].start_byte,
+                    "{what}: 块重叠 {:?} text={:?}",
+                    w,
+                    e.doc.text()
+                );
+                assert!(
+                    w[0].end_line < w[1].start_line,
+                    "{what}: 行区间重叠 {:?} text={:?}",
+                    w,
+                    e.doc.text()
+                );
+            }
+            let metas = e.meta_all();
+            assert_eq!(metas.len(), e.index.len(), "{what}");
+            for w in metas.windows(2) {
+                assert!(
+                    w[0].u16_start < w[1].u16_start,
+                    "{what}: u16_start 非单调：{:?} / {:?}",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+        const CORPUSES: &[&str] = &[
+            "<details>\n<summary>标题</summary>\n\n内容一段\n\n</details>\n\n后文\n",
+            "前\n\n<div>\n\n段落 **粗**\n\n- a\n- b\n\n</div>\n\n后\n",
+            "<details open>\n<summary>外</summary>\n\n<details>\n<summary>内</summary>\n\n内文\n\n</details>\n\n外文\n\n</details>\n",
+            "<table>\n\n<tr><td>a</td><td><br>b</td></tr>\n\n</table>\n",
+            "| a | b |\n| --- | --- |\n| 1 | 2 |\n<!--\nmo-cols: 180,0\n-->\n",
+        ];
+        const TOKENS: &[&str] = &[
+            "x",
+            "\n",
+            "\n\n",
+            "</details>",
+            "</div>",
+            "<details>",
+            "<div>",
+            "```\n",
+            "- ",
+            "中",
+            "<!--",
+            "-->",
+            " ",
+            "<br>",
+        ];
+        let mut seed = 0x1234_5678u64;
+        for corpus in CORPUSES {
+            let mut e = Editor::new(corpus);
+            check(&e, "初始");
+            for step in 0..50 {
+                let text = e.doc.text().to_string();
+                let chars: Vec<char> = text.chars().collect();
+                let n = chars.len();
+                let mode = next_rnd(&mut seed) % 10;
+                if mode < 6 {
+                    let a = if n == 0 {
+                        0
+                    } else {
+                        next_rnd(&mut seed) % (n + 1)
+                    };
+                    let b = if a == n || !next_rnd(&mut seed).is_multiple_of(3) {
+                        a
+                    } else {
+                        (a + 1 + next_rnd(&mut seed) % 4).min(n)
+                    };
+                    let tok = TOKENS[next_rnd(&mut seed) % TOKENS.len()];
+                    let ua: u32 = chars[..a].iter().map(|c| c.len_utf16() as u32).sum();
+                    let ub: u32 = chars[..b].iter().map(|c| c.len_utf16() as u32).sum();
+                    e.edit(ua, ub, tok);
+                    check(&e, &format!("corpus={corpus:?} step={step} edit"));
+                } else if mode < 8 {
+                    let _ = e.undo();
+                    check(&e, &format!("corpus={corpus:?} step={step} undo"));
+                } else {
+                    let _ = e.redo();
+                    check(&e, &format!("corpus={corpus:?} step={step} redo"));
+                }
+            }
+            // 全部撤销：每步仍与重建一致
+            let mut k = 0;
+            while e.undo().is_some() {
+                check(&e, "撤销到底");
+                k += 1;
+                assert!(k < 64, "撤销帧数异常");
+            }
         }
     }
 }

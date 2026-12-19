@@ -49,6 +49,27 @@ export type BlockMeta = {
   list_depth?: number
   table_cols?: number
   max_cell_chars?: number
+  /**
+   * 以下为 round-3 新增的「渲染后」估算字段（旧后端没有时全部可选，公式回退旧行为）：
+   * - front_matter：块是 front matter（kind 仍为 CODE；默认折叠 ≈27px）。
+   * - list_loose / list_item_chars / list_code_lines：列表是否松散、每个顶层项可见字符、列表内代码行数。
+   * - table_rows / table_row_chars / table_row_breaks / table_col_chars：表格渲染行数（含表头）、
+   *   每行单格最大可见字符、每行单格最大 <br> 数、每视觉列最大可见字符。
+   * - html_table：HtmlBlock 是一张 <table>（同样填 table_* 字段）。
+   * - para_chars：Quote / Alert 每个直接段落的可见字符数（Alert 不含标题）。
+   * - has_media：块源码含图片；只用于标定时排除媒体段（高度仍按可见文本估）。
+   */
+  front_matter?: boolean
+  list_loose?: boolean
+  list_item_chars?: number[]
+  list_code_lines?: number
+  table_rows?: number
+  table_row_chars?: number[]
+  table_row_breaks?: number[]
+  table_col_chars?: number[]
+  html_table?: boolean
+  para_chars?: number[]
+  has_media?: boolean
 }
 
 /**
@@ -164,6 +185,105 @@ export const DEFAULT_METRICS: EstimateMetrics = {
 }
 const OVERSCAN_PX = 1500 // 视口上下各多挂载多少 px
 
+// 表格固定 14.5px/1.7、单元格 padding 7+7 + 底边 1px；块底 margin 22。
+const TABLE_FONT = 14.5
+const TABLE_LINE_H = TABLE_FONT * 1.7
+const TABLE_ROW_PAD = 14 + 1
+const TABLE_MARGIN = 22
+// 原始 HTML 文本继承 body 15px/1.5、无段距。
+const HTML_FONT = 15
+const HTML_LINE_H = HTML_FONT * 1.5
+
+/**
+ * 按内容比例估每列可容纳的字符数（复刻 Chrome auto table layout 的列宽分配）：
+ * - 各列 max-content 之和 ≤ 表宽：剩余宽按 max-content 占比分给每列；
+ * - 放不下：从 min-content（1 个汉字 + 内边距）起，按 (max-min) 占比压缩。
+ * 旧后端没有 table_col_chars 时退回等宽列。
+ */
+function tableColumnCpl(b: BlockMeta, cols: number, colW: number): number[] {
+  const equal = Math.max(4, (colW / cols - (28 * (cols - 1)) / cols) / TABLE_FONT)
+  const colChars = b.table_col_chars
+  if (!colChars || colChars.length !== cols) return Array.from({ length: cols }, () => equal)
+  const rows = b.table_rows ?? 0
+  const rowChars = b.table_row_chars ?? []
+  const rowBreaks = b.table_row_breaks ?? []
+  const pad = (i: number) => (i === 0 ? 0 : 28)
+  // max-content 取列内最宽的一行：带 <br> 的单元格最宽行 ≈ 总字符 / 行数（有普通单元格时不缩）。
+  const maxChars = colChars.map((max, i) => {
+    let hasPlain = false
+    let brPeak = 0
+    for (let r = 0; r < rows && r < rowChars.length; r++) {
+      if (rowChars[r] !== max || max <= 0) continue
+      const br = rowBreaks[r] ?? 0
+      if (br > 0) brPeak = Math.max(brPeak, Math.ceil(max / (br + 1)))
+      else hasPlain = true
+    }
+    return !hasPlain && brPeak > 0 ? brPeak : Math.max(0, max)
+  })
+  const maxOuter = maxChars.map((n, i) => n * TABLE_FONT + pad(i))
+  const minOuter = colChars.map((n, i) => (n > 0 ? TABLE_FONT : 0) + pad(i))
+  const sumMax = maxOuter.reduce((a, v) => a + v, 0)
+  const sumMin = minOuter.reduce((a, v) => a + v, 0)
+  let widths: number[]
+  if (sumMax <= colW) {
+    widths = maxOuter.map((v) => (sumMax > 0 ? v + ((colW - sumMax) * v) / sumMax : colW / cols))
+  } else if (sumMin >= colW) {
+    widths = minOuter.map((v) => (sumMin > 0 ? (v / sumMin) * colW : colW / cols))
+  } else {
+    const room = colW - sumMin
+    const span = sumMax - sumMin
+    widths = maxOuter.map((v, i) => (span > 0 ? minOuter[i] + (room * (v - minOuter[i])) / span : colW / cols))
+  }
+  return widths.map((w, i) => Math.max(1, (w - pad(i)) / TABLE_FONT))
+}
+
+/**
+ * 表格高度：有新字段时逐行估算（每行用能容纳该行最长单元格的列宽折行），
+ * 否则退回旧的「等宽列 + 全局最长单元格套每一行」公式（兼容旧后端与旧单测）。
+ */
+function estimateTableHeight(b: BlockMeta, m: EstimateMetrics): number {
+  const colW = m.colW ?? 744
+  const cols = Math.max(1, b.table_cols || b.table_col_chars?.length || 2)
+  const rowChars = b.table_row_chars
+  if (!b.table_rows || !rowChars || rowChars.length === 0) {
+    const maxCell = Math.max(1, b.max_cell_chars ?? Math.max(0, b.est_chars ?? b.chars))
+    const cellCpl = Math.max(4, (colW / cols - (28 * (cols - 1)) / cols) / TABLE_FONT)
+    const cellLines = Math.max(1, Math.ceil(maxCell / cellCpl))
+    const bodyRows = Math.max(0, b.lines - 2)
+    return TABLE_LINE_H + TABLE_ROW_PAD + bodyRows * (cellLines * TABLE_LINE_H + TABLE_ROW_PAD) + TABLE_MARGIN
+  }
+  const rowBreaks = b.table_row_breaks ?? []
+  const colCpl = tableColumnCpl(b, cols, colW)
+  const colChars = b.table_col_chars && b.table_col_chars.length === cols ? b.table_col_chars : null
+  let total = 0
+  for (let r = 0; r < rowChars.length; r++) {
+    const rc = rowChars[r] ?? 0
+    const br = rowBreaks[r] ?? 0
+    if (rc <= 0 && br <= 0) {
+      // 空行没有行盒，只剩 padding + 底边（表头/数据行均如此）。
+      total += TABLE_ROW_PAD
+      continue
+    }
+    let driverCpl = colCpl[0]
+    if (colChars) {
+      let exact = -1
+      let capable = -1
+      for (let i = 0; i < cols; i++) {
+        const peak = colChars[i] ?? 0
+        // 行最大单元格的字符数通常等于它所在列的峰值：优先取「峰值恰等于本行」的列（取最窄的）。
+        if (peak === rc && (exact < 0 || colCpl[i] < colCpl[exact])) exact = i
+        // 否则取能容纳它的最窄列。
+        if (peak >= rc && (capable < 0 || peak < (colChars[capable] ?? 0) || (peak === colChars[capable] && colCpl[i] < colCpl[capable]))) capable = i
+      }
+      // 都不行（比任一列峰值都长：colspan 跨列单元格）→ 按整表宽折行。
+      driverCpl = exact >= 0 ? colCpl[exact] : capable >= 0 ? colCpl[capable] : Math.max(4, (colW - 28) / TABLE_FONT)
+    }
+    const lines = Math.max(1, Math.ceil(rc / driverCpl)) + br
+    total += lines * TABLE_LINE_H + TABLE_ROW_PAD
+  }
+  return total + TABLE_MARGIN
+}
+
 /**
  * 估算一个块的高度（px）。
  * 固定 px 的标题/代码/引用/表格不随正文字号缩放；正文类块使用 metrics.lineH。
@@ -179,55 +299,98 @@ export function estimateHeight(
   // 可见字符估算：长 URL / 标记 / 图片 alt 不再按原始源码长度放大折行。旧后端没有该字段时回退 chars。
   const est = Math.max(0, b.est_chars ?? b.chars)
   const visual = Math.max(1, Math.ceil(est / cpl))
-  // 引用/警告框：源码行数比折行数多出的部分按「空行分段」估（每个额外段落至少占一行）。
+  // 引用/警告框旧后端没有段落计数：源码行数比折行数多出的部分按「空行分段」估（每个额外段落至少占一行）。
   // shortcut: 只按行数差估段落数，没有段落计数字段；极端硬换行的短行引用会略高估。
   const paraBreaks = Math.max(0, b.lines - visual - 1)
   switch (b.kind) {
-    case KIND.H1:
-      return first ? 40 * 1.28 + 4 + 24 : 34 * 1.3 + 22 + 2
-    case KIND.H2:
-      return 26 * 1.35 + 26 + 14
-    case KIND.H3:
-      return 19 * 1.4 + 20 + 10
+    case KIND.H1: {
+      const fs = first ? 40 : 34
+      const lh = first ? 40 * 1.28 : 34 * 1.3
+      const lines = Math.max(1, Math.ceil(est / Math.max(1, (m.colW ?? 744) / fs)))
+      return lines * lh + (first ? 4 + 24 : 22 + 2)
+    }
+    case KIND.H2: {
+      const lines = Math.max(1, Math.ceil(est / Math.max(1, (m.colW ?? 744) / 26)))
+      return lines * (26 * 1.35) + 26 + 14
+    }
+    case KIND.H3: {
+      const lines = Math.max(1, Math.ceil(est / Math.max(1, (m.colW ?? 744) / 19)))
+      return lines * (19 * 1.4) + 20 + 10
+    }
     case KIND.H4:
-      return m.lineH + 14 + 10
+      return Math.max(1, Math.ceil(est / cpl)) * m.lineH + 14 + 10
     case KIND.CODE:
+      // front matter 默认折叠：只剩「文件开头」按钮（实测 27px）；展开后由 remeasure 用真实高度。
+      if (b.front_matter) return 27
       return b.lines * m.codeLineH + 30 + 22
-    case KIND.HTML:
+    case KIND.HTML: {
+      if (b.html_table || (b.table_rows ?? 0) > 0) {
+        if (b.table_rows && b.table_row_chars && b.table_row_chars.length > 0) return estimateTableHeight(b, m)
+        // 只有 html_table 标记、没有逐行数组：退回普通 HTML 文本折行。
+      }
+      // 没有可见文本的 HTML 块（纯注释 / style / script / 纯标签）实测高度 0。
+      if (est === 0) return 0
       // 原始 HTML 块不走 `#content p` 的字号/行高：继承 body 15px/1.5 ≈ 22.5px 行高，也没有段距 margin。
+      // body 固定 15px（不跟 `--md-font-size` 变）→ 每行容量按版心 / 15 算，不用正文校准的 cpl。
       // shortcut: 内联 style 固定高度 / 内嵌图片无法从 meta 推断（无 HTML 高度字段），只按可见字符折行估。
-      return visual * 22.5
+      const htmlCpl = Math.max(1, (m.colW ?? 744) / HTML_FONT)
+      return Math.max(1, Math.ceil(est / htmlCpl)) * HTML_LINE_H
+    }
     case KIND.LIST: {
       const items = Math.max(1, b.list_items ?? b.lines)
       const depth = Math.max(1, b.list_depth ?? 1)
-      const lines = Math.max(items, visual)
+      const itemChars = b.list_item_chars && b.list_item_chars.length > 0 ? b.list_item_chars : null
+      let lines: number
+      if (itemChars) {
+        // 逐项 ceil：每项末行浪费不能合并池化。嵌套项文字可能并进父项 → 差额按至少 1 行/项补回。
+        const topLines = itemChars.reduce((a, n) => a + Math.max(1, Math.ceil(Math.max(0, n) / cpl)), 0)
+        const extraNested = Math.max(0, items - itemChars.length)
+        lines = topLines + extraNested
+      } else {
+        lines = Math.max(items, visual)
+      }
       // li margin:2px 0（顶 2 + 项间 2）；嵌套 ul 的 margin-bottom(=gap) 冒泡到父项之间，约多一个 gap-2。
       // shortcut: 用最大嵌套深度判断是否有多层，嵌套在最后一项时 margin 会与根部折叠，可能高估一个 gap-2。
-      const nested = depth > 1 ? Math.max(0, m.gap - 2) : 0
-      return lines * m.lineH + items * 2 + m.gap + nested
+      // loose list 里嵌套 ul 的 margin 被外层 p/li 的间距吞掉（实测无额外冒泡），不再加。
+      const nested = depth > 1 && !b.list_loose ? Math.max(0, m.gap - 2) : 0
+      // loose list 的 li 里有 <p>（margin-bottom=gap）：项间间距变成 gap（li 的 2px 折叠掉），末项 margin 也留在 ul 内。
+      // list_code_lines：每个代码块在项内占 (lines*codeLineH + 30 padding) 且 pre 底 margin 22 取代项间 18 → 多 4（30+22=52 里已含）。
+      // shortcut: 只按总代码行数加一次块开销；一个列表里有多个代码块时会少算 (块数-1)*52。
+      const codeLines = b.list_code_lines ?? 0
+      const codeH = codeLines > 0 ? codeLines * m.codeLineH + 30 + 22 : 0
+      const base = b.list_loose
+        ? lines * m.lineH + items * m.gap + 2 + nested
+        : lines * m.lineH + items * 2 + m.gap + nested
+      return base + codeH
     }
-    case KIND.QUOTE:
+    case KIND.QUOTE: {
       // blockquote 固定 padding 2/2 + margin-bottom 22；内部 p 用正文字号/行高 + 段距。
+      if (b.para_chars && b.para_chars.length > 0) {
+        // 逐段 ceil：每段末行浪费不合并（para_chars 是渲染后的段落，不是源码行）。
+        const paras = b.para_chars.length
+        const lines = b.para_chars.reduce((a, n) => a + Math.max(1, Math.ceil(Math.max(0, n) / cpl)), 0)
+        return lines * m.lineH + paras * m.gap + 4 + 22
+      }
       return (visual + paraBreaks) * m.lineH + (1 + paraBreaks) * m.gap + 4 + 22
+    }
     case KIND.RULE:
       return 1 + 34
-    case KIND.TABLE: {
-      // 表格固定 14.5px/1.7，单元格 padding 7+7、行底 1px 边；按列宽估单元格折行（默认每列 ≈ 版心/列数）。
-      const cols = Math.max(1, b.table_cols ?? 2)
-      const maxCell = Math.max(1, b.max_cell_chars ?? est)
-      const colW = m.colW ?? 744
-      const cellCpl = Math.max(4, (colW / cols - (28 * (cols - 1)) / cols) / 14.5)
-      const cellLines = Math.max(1, Math.ceil(maxCell / cellCpl))
-      // 源码行 = 表头 + 分隔行 + 数据行；表头按 1 行估，数据行按最长单元格折行。
-      const bodyRows = Math.max(0, b.lines - 2)
-      const headerH = 14.5 * 1.7 + 14 + 1
-      return headerH + bodyRows * (cellLines * 14.5 * 1.7 + 14 + 1) + 22
-    }
+    case KIND.TABLE:
+      return estimateTableHeight(b, m)
     case KIND.ALERT: {
-      // 警告框固定 14.5px：padding 11+11 + margin 22 + 标题行 14.5×1.6 + 标题 margin 4（被 p margin:0 覆盖，实际无）；
-      // 正文每行 14.5×1.7；多段 p 无段距（margin:0），只加视觉行。
-      const bodyLines = visual + paraBreaks
-      return bodyLines * (14.5 * 1.7) + 22 + 23.2 + 22
+      // 警告框固定 14.5px：padding 11+11 + margin 22；标题 p 与正文 p 同为 14.5×1.7=24.65
+      // （`.markdown-alert p` 的 margin:0/line-height 覆盖标题样式）；正文多段无段距。
+      // Alert 内容宽度比正文窄 25px（padding 14*2 + border-left 3），行容量单独折算。
+      const alertWidth = Math.max(1, (m.colW ?? 744) - 25)
+      const alertCpl = Math.max(4, alertWidth / TABLE_FONT)
+      let bodyLines: number
+      if (b.para_chars && b.para_chars.length > 0) {
+        bodyLines = b.para_chars.reduce((a, n) => a + Math.max(1, Math.ceil(Math.max(0, n) / alertCpl)), 0)
+      } else {
+        // 只有 `[!NOTE]` 标题、没有正文的 Alert：est=0/lines=0，不能按 1 行正文算。
+        bodyLines = est === 0 && b.lines === 0 ? 0 : visual + paraBreaks
+      }
+      return (1 + bodyLines) * TABLE_LINE_H + 22 + 22
     }
     default:
       return visual * m.lineH + m.gap
@@ -236,26 +399,66 @@ export function estimateHeight(
 
 /**
  * 从首屏实测的段落块反推 charsPerLine（每行多少字）。
- * 只做一次、样本够多、且与初始混排样例偏差 ≥8% 才接受；结果限制在初始值的 0.5–2 倍防跑飞。
+ *
+ * 不能用 `(h-gap)/lineH` 的简单均值：短段的末行不满，会系统性把 cpl 拉低
+ * （3×70 字 + 2×280 字曾把 45 拉到 38.6）；含图段落的固定高度更会把 cpl 拉到 27。
+ * 改为「整数行交集」：
+ * - 每个样本先取 `L = round((h-gap)/lineH)`，偏离整数 >0.25 的（图片/混排/异常）丢弃；
+ * - 按 fallback 允许的 cpl 范围（0.5–2×）过滤离群：L 明显大于/小于该字符数可能占的行数就丢；
+ * - L 行容纳 chars 个字符 ⇒ `(L-1)*cpl < chars ≤ L*cpl`，即 cpl ∈ [chars/L, chars/(L-1))（L=1 时只有下界）；
+ * - 交集非空：fallback 落在交集中就保持 fallback（返回 null，不改）；否则取离 fallback 最近的交集合法值。
+ * - 交集为空（样本有噪声）：退回去掉离群后的整数行均值 chars/ΣL。
+ *
+ * 仍只做一次、样本总行数 ≥6、与 fallback 偏差 ≥8% 才接受；结果限制在 0.5–2 倍防跑飞。
  */
 export function deriveCharsPerLine(
   samples: { chars: number; h: number }[],
   m: EstimateMetrics,
   fallback: number,
 ): number | null {
+  if (!(fallback > 0) || !(m.lineH > 0)) return null
+  const loClamp = fallback * 0.5
+  const hiClamp = fallback * 2
   let chars = 0
   let lines = 0
+  let used = 0
+  let low = 0
+  let high = Infinity
   for (const s of samples) {
-    const l = (s.h - m.gap) / m.lineH
-    if (l < 1 || s.chars <= 0) continue
+    if (!(s.chars > 0) || !(s.h > 0)) continue
+    const raw = (s.h - m.gap) / m.lineH
+    if (raw < 0.75) continue
+    const L = Math.round(raw)
+    // 高度不是行高 + 段距的整数倍：含图/媒体/自定义样式的段落不入样。
+    if (Math.abs(raw - L) > 0.25) continue
+    // 离群过滤：按允许的 cpl 范围，这段字符数最多/最少能占多少行；差太远就是离群（如含图段落）。
+    const minL = Math.ceil(s.chars / hiClamp)
+    const maxL = Math.ceil(s.chars / loClamp)
+    if (L < minL - 1 || L > maxL + 1) continue
     chars += s.chars
-    lines += l
+    lines += L
+    used++
+    const lower = s.chars / L
+    if (lower > low) low = lower
+    if (L > 1) {
+      const upper = s.chars / (L - 1)
+      if (upper < high) high = upper
+    }
   }
-  if (lines < 6 || chars <= 0) return null
-  const cpl = chars / lines
+  if (used === 0 || lines < 6 || chars <= 0) return null
+  let cpl: number
+  if (low <= high) {
+    // fallback 自洽（该字符数在 L 行内放得下，且上一行放不下）→ 短段不拉低/不抬高 cpl。
+    if (fallback >= low && fallback < high) return null
+    cpl = fallback < low ? low : high
+  } else {
+    // 交集为空：样本噪声，用去掉离群后的整数行均值（不再把末行小数计入）。
+    cpl = chars / lines
+  }
   if (!Number.isFinite(cpl) || cpl <= 0) return null
+  cpl = Math.min(hiClamp, Math.max(loClamp, cpl))
   if (Math.abs(cpl - fallback) / fallback < 0.08) return null
-  return Math.min(fallback * 2, Math.max(fallback * 0.5, cpl))
+  return cpl
 }
 
 /**
@@ -581,7 +784,10 @@ export class Virtualizer {
     for (const m of measured) {
       const meta = this.meta[m.i]
       // 用可见字符数反推：长 URL / 标记不再把 cpl 抬高。
-      if (meta && meta.kind === KIND.PARAGRAPH) samples.push({ chars: meta.est_chars ?? meta.chars, h: m.h })
+      // 含图段落的高度主要是图片（est_chars 不含图片），会把 cpl 拉低 → 不入样。
+      if (meta && meta.kind === KIND.PARAGRAPH && !meta.has_media) {
+        samples.push({ chars: meta.est_chars ?? meta.chars, h: m.h })
+      }
     }
     const cpl = deriveCharsPerLine(samples, this.metrics, this.charsPerLine)
     // 样本不够/偏差很小也记一次，避免每次滚动都重试。
